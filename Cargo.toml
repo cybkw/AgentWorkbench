@@ -1,0 +1,40 @@
+[package]
+name = "agent-workbench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+base64 = "0.22"
+rune = { git = "https://github.com/anomalyco/rune", rev = "02042d8e7cf1dea94eb3e84879b228e8de6b8324", features = ["native-file-dialog", "segmenter-dictionaries"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vt100 = "0.18.1"
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "02042d8e7cf1dea94eb3e84879b228e8de6b8324" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "02042d8e7cf1dea94eb3e84879b228e8de6b8324" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "02042d8e7cf1dea94eb3e84879b228e8de6b8324" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "02042d8e7cf1dea94eb3e84879b228e8de6b8324" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "02042d8e7cf1dea94eb3e84879b228e8de6b8324" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "02042d8e7cf1dea94eb3e84879b228e8de6b8324" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "02042d8e7cf1dea94eb3e84879b228e8de6b8324" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "02042d8e7cf1dea94eb3e84879b228e8de6b8324" }
