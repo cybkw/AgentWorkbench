@@ -61,9 +61,10 @@ impl TerminalSession {
         cwd: &Path,
         cols: u16,
         rows: u16,
+        codex_home: Option<&Path>,
     ) -> io::Result<Self> {
         let size = geometry(cols, rows)?;
-        let command = ChildCommand::new(program, args, cwd)?;
+        let command = ChildCommand::new(program, args, cwd, codex_home)?;
         let (input_read, input_write) = pipe()?;
         let (output_read, output_write) = pipe()?;
         // SAFETY: INVALID_HANDLE_VALUE creates a new standalone completion port.
@@ -505,7 +506,12 @@ struct ChildCommand {
 }
 
 impl ChildCommand {
-    fn new(program: &Path, args: &[OsString], cwd: &Path) -> io::Result<Self> {
+    fn new(
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        codex_home: Option<&Path>,
+    ) -> io::Result<Self> {
         let mut command_line = Vec::new();
         push_arg(&mut command_line, program.as_os_str())?;
         for arg in args {
@@ -517,7 +523,7 @@ impl ChildCommand {
             program: nul_terminated(program.as_os_str())?,
             command_line,
             cwd: nul_terminated(cwd.as_os_str())?,
-            environment: child_environment(),
+            environment: child_environment(codex_home),
         })
     }
 
@@ -739,16 +745,22 @@ fn push_arg(command: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-fn child_environment() -> Vec<u16> {
+fn child_environment(codex_home: Option<&Path>) -> Vec<u16> {
     // An independently hosted CLI must not report existing global hooks to an enclosing Herdr.
     let mut variables: Vec<_> = std::env::vars_os()
         .filter(|(key, _)| {
             let key = key.to_string_lossy().to_ascii_uppercase();
-            !key.starts_with("HERDR_") && !matches!(key.as_str(), "TERM" | "COLORTERM")
+            !key.starts_with("HERDR_")
+                && !matches!(key.as_str(), "TERM" | "COLORTERM")
+                && !(codex_home.is_some()
+                    && matches!(key.as_str(), "CODEX_HOME" | "CODEX_SQLITE_HOME"))
         })
         .collect();
     variables.push(("TERM".into(), "xterm-256color".into()));
     variables.push(("COLORTERM".into(), "truecolor".into()));
+    if let Some(home) = codex_home {
+        variables.push(("CODEX_HOME".into(), home.as_os_str().to_owned()));
+    }
     variables.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
     let mut block = Vec::new();
     for (key, value) in variables {
@@ -776,7 +788,15 @@ mod tests {
         let system_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         let program = system_root.join("System32/WindowsPowerShell/v1.0/powershell.exe");
         let args = ["-NoLogo", "-NoProfile", "-Command", script].map(OsString::from);
-        TerminalSession::spawn(&program, &args, &std::env::current_dir().unwrap(), 80, 24).unwrap()
+        TerminalSession::spawn(
+            &program,
+            &args,
+            &std::env::current_dir().unwrap(),
+            80,
+            24,
+            None,
+        )
+        .unwrap()
     }
 
     fn wait_until(
@@ -933,7 +953,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let absent = cwd.join("definitely-does-not-exist-conpty-test.exe");
         assert!(matches!(
-            TerminalSession::spawn(&absent, &[], &cwd, 80, 24),
+            TerminalSession::spawn(&absent, &[], &cwd, 80, 24, None),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         ));
     }

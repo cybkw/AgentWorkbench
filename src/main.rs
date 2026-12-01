@@ -2,9 +2,13 @@
 
 mod agent_icons;
 mod agent_status;
+mod antigravity_history;
 mod app;
+mod codex_preflight;
 mod conpty;
 mod launch;
+#[cfg(windows)]
+mod platform;
 mod projects;
 mod terminal_view;
 mod ui;
@@ -24,5 +28,8 @@ fn main() {
             ui::view,
         )
     };
-    rune::App::new(spec).on_ime(app::State::ime).run();
+    let app = rune::App::new(spec).on_ime(app::State::ime);
+    #[cfg(windows)]
+    let app = app.on_window(platform::minimize_on_close);
+    app.run();
 }

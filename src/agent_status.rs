@@ -126,23 +126,108 @@ pub fn status(agent: Agent, previous: Status, live_screen: &str) -> Status {
     let lines = &mut tail[..count];
     lines.reverse();
 
+    let observed = if agent == Agent::Antigravity {
+        antigravity_live_status(lines)
+    } else {
+        None
+    }
+    .or_else(|| status_from_text(agent, lines));
+
+    match (observed, previous) {
+        (Some(Status::Ready), Status::Working | Status::Blocked) => Status::Done,
+        (None | Some(Status::Ready), _) => previous,
+        (Some(status), _) => status,
+    }
+}
+
+fn status_from_text(agent: Agent, lines: &[&str]) -> Option<Status> {
+    let count = lines.len();
     let prompt = current_prompt(agent, lines);
     let dialog = &lines[prompt.unwrap_or_else(|| count.saturating_sub(14))..];
     if blocked(agent, dialog) {
-        return Status::Blocked;
+        return Some(Status::Blocked);
     }
 
     // A live spinner can be immediately above a still-visible composer. Bound this
     // region so a prior turn's status in the transcript does not reach the next one.
     let activity = &lines[prompt.map_or(count.saturating_sub(8), |row| row.saturating_sub(4))..];
     if working(agent, activity) {
-        return Status::Working;
+        return Some(Status::Working);
     }
 
-    match (prompt, previous) {
-        (Some(_), Status::Working | Status::Blocked) => Status::Done,
-        _ => previous,
+    prompt.map(|_| Status::Ready)
+}
+
+fn antigravity_live_status(lines: &[&str]) -> Option<Status> {
+    let (&footer, body) = lines.split_last()?;
+    let can_cancel = starts_with(footer, "esc to cancel");
+    if antigravity_live_dialog(lines) {
+        return Some(Status::Blocked);
     }
+
+    // The composer placeholder can be absent or truncated. The footer belongs
+    // to the live composer when it follows its horizontal divider.
+    let (&bottom, composer) = body.split_last()?;
+    let divider = |line: &str| strip_edges(line).starts_with("──");
+    let top = composer.iter().rposition(|line| divider(line));
+    let input = &composer[top.map_or(0, |row| row + 1)..];
+    if !divider(bottom)
+        || !input.iter().any(|line| {
+            let line = strip_edges(line);
+            line == ">" || line.starts_with("> ")
+        })
+    {
+        return None;
+    }
+
+    if can_cancel {
+        return Some(Status::Working);
+    }
+    starts_with(footer, "? for shortcuts").then(|| {
+        if top.is_some_and(|row| {
+            composer[..row]
+                .iter()
+                .rev()
+                .take(6)
+                .any(|line| antigravity_review_badge(line))
+        }) {
+            Status::Blocked
+        } else if antigravity_background_work(footer) {
+            Status::Working
+        } else {
+            Status::Ready
+        }
+    })
+}
+
+fn antigravity_live_dialog(lines: &[&str]) -> bool {
+    let controls = &lines[lines.len().saturating_sub(3)..];
+    let question_menu = controls.iter().any(|help| {
+        starts_with(help, "↑/↓ Navigate")
+            && contains(help, "enter Select")
+            && contains(help, "esc Skip")
+    }) && lines
+        .iter()
+        .any(|line| line.eq_ignore_ascii_case("Question"));
+    let workspace_trust = has(controls, "↑/↓ Navigate · enter Confirm")
+        && has(lines, "do you trust the contents of this project?")
+        && has(lines, "yes, i trust this folder");
+    let artifact_review = has(controls, "esc Done")
+        && has(controls, "y/n Approve/reject")
+        && lines
+            .iter()
+            .any(|line| starts_with(line, "Action required ("));
+    question_menu || workspace_trust || artifact_review
+}
+
+fn antigravity_review_badge(line: &str) -> bool {
+    let Some((label, action)) = line.rsplit_once('·') else {
+        return false;
+    };
+    let mut words = label.split_whitespace().rev();
+    action.trim().eq_ignore_ascii_case("/artifact to review")
+        && matches!(words.next(), Some("artifact" | "artifacts"))
+        && matches!(words.next().and_then(|n| n.parse::<u32>().ok()), Some(1..))
 }
 
 fn current_prompt(agent: Agent, lines: &[&str]) -> Option<usize> {
@@ -303,11 +388,7 @@ fn working(agent: Agent, activity: &[&str]) -> bool {
                         && word
                             .get(word.len() - 3..)
                             .is_some_and(|end| end.eq_ignore_ascii_case("ing"))
-                }) || line.split_once('·').is_some_and(|(_, suffix)| {
-                    let mut parts = suffix.split_whitespace();
-                    matches!(parts.next().and_then(|n| n.parse::<u32>().ok()), Some(1..))
-                        && parts.next().is_some_and(|part| part.starts_with("task"))
-                })
+                }) || antigravity_background_work(line)
             }
             Agent::OpenCode => {
                 has_any(
@@ -338,6 +419,14 @@ fn working(agent: Agent, activity: &[&str]) -> bool {
                         && has_any(&[line], &[" agents running]", " agent running]"]))
             }
         })
+}
+
+fn antigravity_background_work(line: &str) -> bool {
+    line.split('·').skip(1).any(|suffix| {
+        let mut parts = suffix.split_whitespace();
+        matches!(parts.next().and_then(|n| n.parse::<u32>().ok()), Some(1..))
+            && parts.next().is_some_and(|part| part.starts_with("task"))
+    })
 }
 
 fn codex_working(line: &str) -> bool {
@@ -513,6 +602,88 @@ mod tests {
         assert_eq!(
             status(Agent::Codex, Status::Working, &above_tail),
             Status::Done
+        );
+    }
+
+    #[test]
+    fn antigravity_uses_the_live_footer_when_the_mode_hint_is_missing() {
+        let narrow = "────────────────\n> Auto mode: edits & safe commands auto-approved (sh...\n────────────────";
+        let wide = "────────────────\n>\n────────────────";
+        for composer in [narrow, wide] {
+            let active =
+                format!("⣾ Generating...\n{composer}\nesc to cancel   auto · Gemini 4 Neon · high");
+            let finishing = format!(
+                "Finished the test\n{composer}\nesc to cancel   auto · Gemini 4 Neon · high"
+            );
+            let done = format!(
+                "Finished the test\n{composer}\n? for shortcuts   auto · Gemini 4 Neon · high"
+            );
+            assert_eq!(
+                status(Agent::Antigravity, Status::Ready, &active),
+                Status::Working
+            );
+            assert_eq!(
+                status(Agent::Antigravity, Status::Done, &finishing),
+                Status::Working
+            );
+            assert_eq!(
+                status(Agent::Antigravity, Status::Working, &done),
+                Status::Done
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_question_menu_waits_for_human_input() {
+        let panel = "? Which color would you like to use?\nQuestion\n────────────────\nQuestion 1/1: Which color would you like to use?\n> 1. Red\n2. Blue\n3. Write-in...\n↑/↓ Navigate · enter Select · esc Skip\nesc to cancel   auto · Gemini 4 Neon · high";
+        assert_eq!(
+            status(Agent::Antigravity, Status::Working, panel),
+            Status::Blocked
+        );
+        let reply = format!(
+            "{panel}\nThanks.\n────────────────\n>\n────────────────\n? for shortcuts   auto · Gemini 4 Neon · high"
+        );
+        assert_eq!(
+            status(Agent::Antigravity, Status::Blocked, &reply),
+            Status::Done
+        );
+    }
+
+    #[test]
+    fn antigravity_reports_pending_artifacts_until_review_is_submitted() {
+        let badge = "1 artifact · /artifact to review";
+        let composer = "────────────────\n>\n────────────────";
+        let pending = format!("{badge}\n{composer}\n? for shortcuts   plan · Gemini 4 Neon · high");
+        let active = format!("{badge}\n{composer}\nesc to cancel   plan · Gemini 4 Neon · high");
+        let review = format!(
+            "{badge}\n{composer}\nAction required (1 left)\n› □ new implementation_plan.md   open  approve reject\nKeyboard: ↑/↓ Navigate  y/n Approve/reject  shift+a Approve all  p Preview  ctrl+g open in editor\nesc Done\nplan · Gemini 4 Neon · high"
+        );
+        let finished =
+            format!("Review submitted\n{composer}\n? for shortcuts   plan · Gemini 4 Neon · high");
+        assert_eq!(
+            status(Agent::Antigravity, Status::Working, &active),
+            Status::Working
+        );
+        assert_eq!(
+            status(Agent::Antigravity, Status::Working, &pending),
+            Status::Blocked
+        );
+        assert_eq!(
+            status(Agent::Antigravity, Status::Blocked, &review),
+            Status::Blocked
+        );
+        assert_eq!(
+            status(Agent::Antigravity, Status::Blocked, &finished),
+            Status::Done
+        );
+    }
+
+    #[test]
+    fn antigravity_recognizes_the_workspace_trust_confirmation() {
+        let trust = "Do you trust the contents of this project?\nAntigravity CLI requires permission to read, edit, and execute files here.\n> Yes, I trust this folder\nNo, exit\n↑/↓ Navigate · enter Confirm\nGemini 4 Neon · high";
+        assert_eq!(
+            status(Agent::Antigravity, Status::Ready, trust),
+            Status::Blocked
         );
     }
 

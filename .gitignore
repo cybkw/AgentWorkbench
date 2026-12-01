@@ -1,1 +1,7 @@
 /target/
+/.agents-go/
+/.codex/hooks.json
+/.agents/skills/project-resume/
+/.claude/settings.local.json
+/.claude/skills/project-resume/
+/.agents/hooks.json

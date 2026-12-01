@@ -1,9 +1,14 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU16;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
-use rune::{Color, El, GridRow, Key, KeyEvent, Mods, Span, TextStyle, el, grid};
+use rune::{
+    Color, Cursor, Drag, El, GridRow, GrowthSpec, Key, KeyEvent, Mods, Phase, PopupItem, PopupMenu,
+    ScrollSpec, Span, TextStyle, WheelEvent, col, el, grid, row, text,
+};
 
 pub fn terminal_key(id: u64) -> String {
     format!("terminal-{id}")
@@ -11,34 +16,198 @@ pub fn terminal_key(id: u64) -> String {
 
 const ROW_HEIGHT: f32 = 19.0;
 const VIEW_INSET: f32 = 12.0;
+const SCROLLBAR_WIDTH: f32 = 12.0;
+const SCROLLBAR_THUMB_MIN: f32 = 28.0;
+const SCROLLBAR_THUMB_MAX: f32 = 72.0;
+const SCROLL_BADGE_WIDTH: f32 = 52.0;
+const SCROLL_BADGE_HEIGHT: f32 = 24.0;
+const SCROLL_BADGE_GAP: f32 = 6.0;
+const COMMAND_LIST_WIDTH: f32 = 168.0;
+const COMMAND_ROW_HEIGHT: f32 = 24.0;
+const COMMAND_LIMIT: usize = 2_000;
+const COMMAND_CONTEXT_LIMIT: usize = 8 * 1024 * 1024;
+const COMMAND_FRAME_LIMIT: usize = 128;
 const FONT: TextStyle = TextStyle::new(14.0, 400.0)
     .mono()
     .lh(ROW_HEIGHT)
     .features("'liga' 0, 'clig' 0, 'calt' 0");
+// Native Windows Terminal (Campbell) default dark background & foreground, in linear sRGB.
 const BACKGROUND: Color = Color {
-    r: 0.0052,
-    g: 0.0075,
-    b: 0.0123,
+    r: 0.003677,
+    g: 0.003677,
+    b: 0.003677,
     a: 1.0,
 };
 const FOREGROUND: Color = Color {
-    r: 0.694,
-    g: 0.753,
-    b: 0.807,
+    r: 0.603827,
+    g: 0.603827,
+    b: 0.603827,
     a: 1.0,
 };
+const SURFACE_MUTED: Color = Color {
+    r: 0.013702,
+    g: 0.013702,
+    b: 0.019382,
+    a: 1.0,
+};
+const ACCENT: Color = Color {
+    r: 0.104616,
+    g: 0.527115,
+    b: 0.514918,
+    a: 1.0,
+};
+const MUTED: Color = Color {
+    r: 0.266356,
+    g: 0.266356,
+    b: 0.287441,
+    a: 1.0,
+};
+const SELECTION: Color = Color {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.22,
+};
+
+#[derive(Clone, Copy)]
+struct Selection {
+    // Endpoints are cell boundaries in (row, column) order.
+    anchor: (u16, u16),
+    end: (u16, u16),
+}
+
+impl Selection {
+    fn bounds(self) -> ((u16, u16), (u16, u16)) {
+        (self.anchor.min(self.end), self.anchor.max(self.end))
+    }
+
+    fn columns_in(self, row: u16, cols: u16) -> Option<Range<u16>> {
+        let ((first, start), (last, end)) = self.bounds();
+        if !(first..=last).contains(&row) {
+            return None;
+        }
+        let start = if row == first { start } else { 0 };
+        let end = if row == last { end } else { cols };
+        (start < end).then_some(start..end)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScrollThumb {
+    top: f32,
+    height: f32,
+    travel: f32,
+}
+
+impl ScrollThumb {
+    fn new(track_height: f32, visible_rows: usize, history: usize, offset: usize) -> Self {
+        let total = (visible_rows + history).max(1) as f32;
+        let ratio = (visible_rows as f32 / total).clamp(0.0, 1.0);
+        let max_height = (track_height * 0.45)
+            .clamp(SCROLLBAR_THUMB_MIN, SCROLLBAR_THUMB_MAX)
+            .min(track_height.max(0.0));
+        let height = (track_height * ratio)
+            .clamp(SCROLLBAR_THUMB_MIN, max_height)
+            .min(track_height.max(0.0));
+        let travel = (track_height - height).max(0.0);
+        let progress = if history == 0 {
+            1.0
+        } else {
+            (history - offset.min(history)) as f32 / history as f32
+        };
+        Self {
+            top: travel * progress,
+            height,
+            travel,
+        }
+    }
+
+    fn offset(&self, thumb_top: f32, history: usize) -> usize {
+        if self.travel <= 0.0 || history == 0 {
+            return 0;
+        }
+        let progress = (thumb_top / self.travel).clamp(0.0, 1.0);
+        ((1.0 - progress) * history as f32).round() as usize
+    }
+
+    fn badge_top(&self, track_height: f32) -> f32 {
+        let max_top = (track_height - SCROLL_BADGE_HEIGHT).max(0.0);
+        (self.top + (self.height - SCROLL_BADGE_HEIGHT) * 0.5).clamp(0.0, max_top)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AltScroll {
+    offset: f32,
+    extent: f32,
+    pending_history_load: bool,
+}
+
+impl AltScroll {
+    const MIN_EXTENT: f32 = 24.0;
+    const MAX_EXTENT: f32 = 2_000.0;
+    const LOAD_HEADROOM: f32 = 12.0;
+
+    fn reset(&mut self) {
+        self.offset = 0.0;
+        self.extent = 0.0;
+        self.pending_history_load = false;
+    }
+
+    fn effective_extent(self) -> f32 {
+        self.extent.max(Self::MIN_EXTENT)
+    }
+
+    fn record_wheel(&mut self, lines: i32) {
+        self.offset = (self.offset + lines as f32).clamp(0.0, Self::MAX_EXTENT);
+        if lines > 0 {
+            self.pending_history_load = true;
+            if self.offset > self.extent {
+                self.extent = self.offset;
+            }
+        } else if lines < 0 {
+            self.pending_history_load = false;
+        }
+    }
+
+    fn note_history_loaded(&mut self) {
+        if !self.pending_history_load || self.offset <= 0.0 {
+            return;
+        }
+        self.pending_history_load = false;
+        let current_extent = self.effective_extent();
+        if self.offset >= current_extent * 0.72
+            || self.offset + Self::LOAD_HEADROOM > current_extent
+        {
+            let expanded = (self.offset * 1.35)
+                .max(self.offset + Self::LOAD_HEADROOM)
+                .min(Self::MAX_EXTENT);
+            self.extent = self.extent.max(expanded);
+        }
+    }
+
+    fn jump_to_bottom(&mut self) {
+        self.offset = 0.0;
+        self.pending_history_load = false;
+    }
+}
 
 pub struct TerminalDisplay {
     parser: vt100::Parser<ShellMetadata>,
     rows: Vec<CachedRow>,
     copy_text: Rc<str>,
+    selection: Option<Selection>,
     dirty: bool,
+    turns: TurnIndex,
+    context: Option<CommandContext>,
+    alt_scroll: AltScroll,
 }
 
 #[derive(Default)]
 struct ShellMetadata {
     cwd: Option<PathBuf>,
     prompt_epoch: u64,
+    discarded_rows: usize,
 }
 
 impl vt100::Callbacks for ShellMetadata {
@@ -58,6 +227,299 @@ impl vt100::Callbacks for ShellMetadata {
             }
         }
     }
+
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.discarded_rows += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct TurnIndex {
+    lines: BTreeMap<usize, String>,
+    indexed_history_end: usize,
+    codex: bool,
+    selected: Option<usize>,
+    commands: Rc<VecDeque<Command>>,
+    next_number: usize,
+    alternate_visible: Option<Vec<String>>,
+    alternate_submitted: bool,
+    alternate_draft: Option<String>,
+    frames: VecDeque<Rc<CommandFrame>>,
+    frame_bytes: usize,
+    selected_command: Option<usize>,
+}
+
+#[derive(Clone)]
+struct Command {
+    number: usize,
+    preview: Rc<str>,
+    line: Option<usize>,
+    context: Option<(Weak<CommandFrame>, u16)>,
+}
+
+struct CommandFrame {
+    size: (NonZeroU16, NonZeroU16),
+    contents: String,
+}
+
+impl CommandFrame {
+    fn capture(screen: &vt100::Screen) -> Self {
+        Self {
+            size: screen.size(),
+            contents: screen.contents_formatted(),
+        }
+    }
+}
+
+struct CommandContext {
+    frame: Rc<CommandFrame>,
+    parser: vt100::Parser,
+    prompt_row: usize,
+    summary_only: bool,
+}
+
+impl CommandContext {
+    fn new(
+        frame: Rc<CommandFrame>,
+        prompt_row: u16,
+        summary_only: bool,
+        size: (NonZeroU16, NonZeroU16),
+    ) -> Self {
+        let mut context = Self {
+            parser: Self::viewport(&frame, size),
+            frame,
+            prompt_row: usize::from(prompt_row),
+            summary_only,
+        };
+        let top = context.prompt_row.saturating_sub(2);
+        context.set_top(top);
+        context
+    }
+
+    fn viewport(frame: &CommandFrame, (rows, cols): (NonZeroU16, NonZeroU16)) -> vt100::Parser {
+        let (source_rows, source_cols) = frame.size;
+        let mut parser =
+            vt100::Parser::new(source_rows, source_cols, usize::from(source_rows.get()));
+        parser.process(frame.contents.as_bytes());
+        // Put the captured viewport in a local scrollback buffer, leaving the live application alone.
+        parser.process(format!("\x1b[{}S\x1b[H", source_rows).as_bytes());
+        parser.set_size(rows, cols);
+        parser
+    }
+
+    fn top(&self) -> usize {
+        let screen = self.parser.screen();
+        screen.scrollback_len() - screen.scrollback()
+    }
+
+    fn set_top(&mut self, top: usize) {
+        let screen = self.parser.screen_mut();
+        screen.set_scrollback(screen.scrollback_len().saturating_sub(top));
+    }
+
+    fn resize(&mut self, size: (NonZeroU16, NonZeroU16)) {
+        let top = self.top();
+        self.parser = Self::viewport(&self.frame, size);
+        self.set_top(top);
+    }
+}
+
+impl TurnIndex {
+    fn record(
+        &mut self,
+        preview: &str,
+        line: Option<usize>,
+        context: Option<(Weak<CommandFrame>, u16)>,
+    ) {
+        self.next_number += 1;
+        let commands = Rc::make_mut(&mut self.commands);
+        if commands.len() == COMMAND_LIMIT {
+            commands.pop_front();
+        }
+        commands.push_back(Command {
+            number: self.next_number,
+            preview: Rc::from(preview),
+            line,
+            context,
+        });
+    }
+
+    fn capture(&mut self, screen: &vt100::Screen) -> Weak<CommandFrame> {
+        let frame = Rc::new(CommandFrame::capture(screen));
+        let anchor = Rc::downgrade(&frame);
+        self.frame_bytes += frame.contents.len();
+        self.frames.push_back(frame);
+        while self.frame_bytes > COMMAND_CONTEXT_LIMIT || self.frames.len() > COMMAND_FRAME_LIMIT {
+            self.frame_bytes -= self.frames.pop_front().unwrap().contents.len();
+        }
+        anchor
+    }
+
+    fn update_alternate(&mut self, screen: &vt100::Screen) {
+        if self.alternate_visible.is_some() && !self.alternate_submitted {
+            return;
+        }
+        let observed: Vec<_> = (0..screen.size().0.get())
+            .filter_map(|row| codex_turn_preview(screen, row).map(|preview| (row, preview)))
+            .collect();
+        if observed.is_empty() {
+            return;
+        }
+        let (rows, visible): (Vec<_>, Vec<_>) = observed.into_iter().unzip();
+        let start = if let Some(previous) = &self.alternate_visible {
+            let overlap = (1..=previous.len().min(visible.len()))
+                .rev()
+                .find(|&n| previous.ends_with(&visible[..n]))
+                .unwrap_or(0);
+            if overlap == visible.len() {
+                // A full redraw can put a repeated message on the same row.
+                let draft = self.alternate_draft.as_deref();
+                if draft != visible.last().map(String::as_str)
+                    || codex_composer_preview(screen).as_deref() == draft
+                {
+                    return;
+                }
+                visible.len() - 1
+            } else if overlap == 0 {
+                visible.len() - 1
+            } else {
+                overlap
+            }
+        } else {
+            0
+        };
+        let frame = self.capture(screen);
+        for (&row, preview) in rows[start..].iter().zip(&visible[start..]) {
+            self.record(preview, None, Some((frame.clone(), row)));
+        }
+        self.alternate_submitted = false;
+        self.alternate_draft = None;
+        self.alternate_visible = Some(visible);
+    }
+
+    fn remove(&mut self, line: usize) {
+        self.lines.remove(&line);
+        if self.selected == Some(line) {
+            self.selected = None;
+        }
+    }
+
+    fn update(&mut self, screen: &mut vt100::Screen, oldest: usize, codex: bool, resized: bool) {
+        if screen.alternate_screen() {
+            if codex && !resized {
+                self.update_alternate(screen);
+            }
+            return;
+        }
+        self.alternate_visible = None;
+        self.alternate_submitted = false;
+        self.alternate_draft = None;
+        let live_top = oldest + screen.scrollback_len();
+        let rows = usize::from(screen.size().0.get());
+        if live_top < self.indexed_history_end && !resized {
+            // A terminal reset can replace the entire screen without emitting discard callbacks.
+            self.lines.clear();
+            self.selected = None;
+        }
+        let start = if (codex && !self.codex) || (resized && !self.lines.is_empty()) {
+            oldest
+        } else {
+            self.indexed_history_end.clamp(oldest, live_top)
+        };
+        self.codex = codex;
+        self.indexed_history_end = live_top;
+        while self
+            .lines
+            .first_key_value()
+            .is_some_and(|(&line, _)| line < oldest)
+        {
+            self.lines.pop_first();
+        }
+        while self
+            .lines
+            .last_key_value()
+            .is_some_and(|(&line, _)| line >= live_top + rows)
+        {
+            self.lines.pop_last();
+        }
+        if !codex && self.lines.is_empty() {
+            self.selected = None;
+            return;
+        }
+
+        let offset = screen.scrollback();
+        let mut line = start;
+        while line < live_top {
+            screen.set_scrollback(live_top - line);
+            let count = rows.min(live_top - line);
+            self.scan(screen, line, count, !resized);
+            line += count;
+        }
+        screen.set_scrollback(0);
+        self.scan(screen, live_top, rows, !resized);
+        screen.set_scrollback(offset);
+        self.selected = self.selected.filter(|&line| {
+            self.lines.contains_key(&line) || (line >= oldest && line < live_top + rows)
+        });
+    }
+
+    fn scan(&mut self, screen: &vt100::Screen, start: usize, count: usize, record: bool) {
+        for row in 0..count {
+            let line = start + row;
+            if !self.codex && !self.lines.contains_key(&line) {
+                continue;
+            }
+            if let Some(preview) = codex_turn_preview(screen, row as u16) {
+                if record && self.lines.get(&line) != Some(&preview) {
+                    self.record(&preview, Some(line), None);
+                }
+                self.lines.insert(line, preview);
+            } else {
+                self.lines.remove(&line);
+            }
+        }
+    }
+}
+
+fn codex_turn_preview(screen: &vt100::Screen, row: u16) -> Option<String> {
+    // Codex inline history dims the user-message chevron. The active composer
+    // uses a bold chevron, or dims both chevron and placeholder when disabled.
+    let marker = screen.cell(row, 0)?;
+    if marker.contents() != "›" || !marker.dim() {
+        return None;
+    }
+    codex_message_preview(screen, row)
+}
+
+fn codex_composer_preview(screen: &vt100::Screen) -> Option<String> {
+    let (row, col) = screen.cursor_position();
+    let marker = screen.cell(row, 0)?;
+    if col < 2 || marker.contents() != "›" || marker.dim() {
+        return None;
+    }
+    codex_message_preview(screen, row)
+}
+
+fn codex_message_preview(screen: &vt100::Screen, row: u16) -> Option<String> {
+    let cols = screen.size().1.get();
+    if !(2..cols).any(|col| {
+        screen
+            .cell(row, col)
+            .is_some_and(|cell| !cell.dim() && !cell.contents().trim().is_empty())
+    }) {
+        return None;
+    }
+    let content = screen
+        .rows(2, cols.saturating_sub(2))
+        .nth(usize::from(row))?;
+    let mut chars = content.trim().chars();
+    let mut preview: String = chars.by_ref().take(64).collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    (!preview.is_empty()).then_some(preview)
 }
 
 struct CachedRow {
@@ -73,7 +535,11 @@ impl TerminalDisplay {
             parser: vt100::Parser::new_with_callbacks(rows, cols, 2_000, ShellMetadata::default()),
             rows: Vec::new(),
             copy_text: Rc::from(""),
+            selection: None,
             dirty: true,
+            turns: TurnIndex::default(),
+            context: None,
+            alt_scroll: AltScroll::default(),
         };
         display.refresh();
         display
@@ -81,9 +547,179 @@ impl TerminalDisplay {
 
     pub fn process(&mut self, bytes: &[u8]) {
         if !bytes.is_empty() {
+            let was_alt = self.parser.screen().alternate_screen();
+            let before = (was_alt && self.alt_scroll.pending_history_load)
+                .then(|| self.parser.screen().contents());
             self.parser.process(bytes);
-            self.dirty = true;
+            if was_alt != self.parser.screen().alternate_screen() {
+                self.alt_scroll.reset();
+            } else if let Some(before) = before
+                && self.parser.screen().contents() != before
+            {
+                self.alt_scroll.note_history_loaded();
+            }
+            self.dirty |= self.context.is_none();
         }
+    }
+
+    pub fn index_turns(&mut self, codex: bool) -> bool {
+        let previous = self.turns.next_number;
+        self.update_turns(codex, false);
+        self.turns.next_number != previous
+    }
+
+    pub fn note_codex_submit(&mut self) {
+        let screen = self.parser.screen();
+        if screen.alternate_screen() {
+            self.turns.alternate_submitted = true;
+            self.turns.alternate_draft = codex_composer_preview(screen);
+            self.alt_scroll.jump_to_bottom();
+        }
+    }
+
+    pub fn preserve_final_screen(&mut self) {
+        let screen = self.parser.screen_mut();
+        screen.set_scrollback(0);
+        let (rows, cols) = screen.size();
+        let alternate = screen.alternate_screen();
+        let discarded = screen.scrollback_len();
+        let contents = screen.contents_formatted();
+        // Recreate the final viewport without retaining the former scrollback or parser buffers.
+        let mut metadata = std::mem::take(self.parser.callbacks_mut());
+        let lines = if alternate {
+            BTreeMap::new()
+        } else {
+            metadata.discarded_rows += discarded;
+            self.turns.lines.split_off(&metadata.discarded_rows)
+        };
+        self.turns = TurnIndex {
+            lines,
+            commands: std::mem::take(&mut self.turns.commands),
+            next_number: self.turns.next_number,
+            ..TurnIndex::default()
+        };
+        self.parser = vt100::Parser::new_with_callbacks(rows, cols, 0, metadata);
+        self.parser.process(contents.as_bytes());
+        self.parser.process(b"\x1b[?25l");
+        self.context = None;
+        self.alt_scroll.reset();
+        self.clear_selection();
+        self.dirty = true;
+    }
+
+    fn update_turns(&mut self, codex: bool, resized: bool) {
+        let oldest = self.parser.callbacks().discarded_rows;
+        self.turns
+            .update(self.parser.screen_mut(), oldest, codex, resized);
+    }
+
+    fn jump_to_turn(&mut self, line: usize, preview: &str) -> bool {
+        if self.parser.screen().alternate_screen()
+            || self.turns.lines.get(&line).map(String::as_str) != Some(preview)
+        {
+            return false;
+        }
+        let oldest = self.parser.callbacks().discarded_rows;
+        let screen = self.parser.screen_mut();
+        let live_top = oldest + screen.scrollback_len();
+        let previous = screen.scrollback();
+        let rows = usize::from(screen.size().0.get());
+        if line < oldest || line >= live_top + rows {
+            self.turns.remove(line);
+            return false;
+        }
+        let context = 2.min(rows - 1);
+        let offset = live_top.saturating_sub(line.saturating_sub(context));
+        screen.set_scrollback(offset);
+        let row = line - (live_top - screen.scrollback());
+        let valid = codex_turn_preview(screen, row as u16).as_deref() == Some(preview);
+        screen.set_scrollback(previous);
+        if !valid {
+            self.turns.remove(line);
+            return false;
+        }
+        self.turns.selected = Some(line);
+        self.scroll_to(offset);
+        true
+    }
+
+    fn jump_to_command(&mut self, number: usize) {
+        let Some(command) = self
+            .turns
+            .commands
+            .front()
+            .and_then(|first| number.checked_sub(first.number))
+            .and_then(|index| self.turns.commands.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        self.leave_command_context();
+        self.turns.selected_command = Some(number);
+        if let Some(line) = command.line
+            && self.jump_to_turn(line, &command.preview)
+        {
+            return;
+        }
+        self.turns.selected = None;
+
+        let screen = self.parser.screen();
+        let size = screen.size();
+        let mut captured = command
+            .context
+            .as_ref()
+            .and_then(|(frame, row)| Some((frame.upgrade()?, *row)));
+        // Prefer newer output for a unique message still visible on the live alternate screen.
+        if screen.alternate_screen()
+            && command.context.is_some()
+            && self
+                .turns
+                .commands
+                .iter()
+                .filter(|other| other.preview == command.preview)
+                .count()
+                == 1
+        {
+            let mut hits = (0..size.0.get()).filter(|&row| {
+                codex_turn_preview(screen, row).as_deref() == Some(command.preview.as_ref())
+            });
+            if let Some(row) = hits.next()
+                && hits.next().is_none()
+            {
+                captured = Some((Rc::new(CommandFrame::capture(screen)), row));
+            }
+        }
+        let summary_only = captured.is_none();
+        let (frame, row) = captured.unwrap_or_else(|| {
+            let frame = CommandFrame {
+                size: (NonZeroU16::MIN, size.1),
+                contents: format!("› {}", command.preview),
+            };
+            (Rc::new(frame), 0)
+        });
+        self.context = Some(CommandContext::new(frame, row, summary_only, size));
+        self.clear_selection();
+        self.dirty = true;
+        self.refresh();
+    }
+
+    pub fn showing_command_context(&self) -> bool {
+        self.context.is_some()
+    }
+
+    fn leave_command_context(&mut self) {
+        if self.context.take().is_some() {
+            self.turns.selected_command = None;
+            self.clear_selection();
+            self.dirty = true;
+            self.refresh();
+        }
+    }
+
+    fn view_screen(&self) -> &vt100::Screen {
+        self.context
+            .as_ref()
+            .map_or_else(|| self.parser.screen(), |context| context.parser.screen())
     }
 
     /// Publish the current visible rows. Hidden terminals can keep parsing output without a grid rebuild.
@@ -91,10 +727,14 @@ impl TerminalDisplay {
         if !std::mem::take(&mut self.dirty) {
             return false;
         }
-        let screen = self.parser.screen();
+        let screen = self
+            .context
+            .as_ref()
+            .map_or_else(|| self.parser.screen(), |context| context.parser.screen());
         let (rows, cols) = screen.size();
         let (rows, cols) = (rows.get(), cols.get());
         let mut changed = self.rows.len() != usize::from(rows);
+        let mut selection_changed = false;
         self.rows.truncate(usize::from(rows));
         for row in 0..rows {
             let index = usize::from(row);
@@ -114,6 +754,22 @@ impl TerminalDisplay {
             let cells: Vec<_> = (0..cols)
                 .map(|col| screen.cell(row, col).cloned())
                 .collect();
+            if let Some(selection) = self.selection
+                && let Some(columns) = selection.columns_in(row, cols)
+                && let Some(prior) = self.rows.get(index)
+            {
+                // Keep the highlight when unrelated output, cursor movement, or a repaint arrives.
+                selection_changed |= prior.wrapped != wrapped
+                    || columns.into_iter().any(|col| {
+                        let col = usize::from(col);
+                        prior
+                            .cells
+                            .get(col)
+                            .and_then(Option::as_ref)
+                            .map(vt100::Cell::contents)
+                            != cells[col].as_ref().map(vt100::Cell::contents)
+                    });
+            }
             let rendered = Rc::new(render_row(&cells, wrapped));
             let current = CachedRow {
                 cells,
@@ -127,6 +783,9 @@ impl TerminalDisplay {
             }
             changed = true;
         }
+        if selection_changed {
+            self.clear_selection();
+        }
         if changed {
             self.copy_text = self.text().into();
         }
@@ -137,6 +796,11 @@ impl TerminalDisplay {
         let (rows, cols) = grid_size(cols, rows);
         if self.parser.screen().size() != (rows, cols) {
             self.parser.set_size(rows, cols);
+            self.update_turns(self.turns.codex, true);
+            if let Some(context) = &mut self.context {
+                context.resize((rows, cols));
+            }
+            self.clear_selection();
             self.dirty = true;
             self.refresh();
         }
@@ -144,22 +808,174 @@ impl TerminalDisplay {
 
     /// Positive lines move back in history. Zero returns to live output when typing resumes.
     pub fn scroll(&mut self, lines: i32) {
-        let screen = self.parser.screen_mut();
-        let current = screen.scrollback();
+        if lines == 0 && self.showing_command_context() {
+            self.leave_command_context();
+            return;
+        }
         let target = if lines == 0 {
             0
         } else {
-            current.saturating_add_signed(lines as isize)
+            self.view_screen()
+                .scrollback()
+                .saturating_add_signed(lines as isize)
         };
-        screen.set_scrollback(target);
+        self.scroll_to(target);
+    }
+
+    fn scroll_to(&mut self, offset: usize) {
+        let (screen, offset) = if let Some(context) = &mut self.context {
+            (context.parser.screen_mut(), offset.max(1))
+        } else {
+            (self.parser.screen_mut(), offset)
+        };
+        let current = screen.scrollback();
+        screen.set_scrollback(offset);
         if screen.scrollback() != current {
+            self.clear_selection();
             self.dirty = true;
             self.refresh();
         }
     }
 
+    fn drag_scrollbar_track(&mut self, drag: &mut Drag) {
+        let screen = self.view_screen();
+        let history = screen.scrollback_len();
+        let visible_rows = usize::from(screen.size().0.get());
+        if drag.cancelled() || history == 0 || drag.h <= 0.0 {
+            return;
+        }
+        let thumb = ScrollThumb::new(drag.h, visible_rows, history, screen.scrollback());
+        if thumb.travel <= 0.0 {
+            return;
+        }
+        if drag.phase == Phase::Down {
+            drag.data = if (thumb.top..=thumb.top + thumb.height).contains(&drag.y) {
+                drag.y - thumb.top
+            } else {
+                thumb.height * 0.5
+            };
+        }
+        self.scroll_to(thumb.offset(drag.y - drag.data, history));
+    }
+
+    fn drag_scroll_badge(&mut self, drag: &mut Drag, track_height: f32) {
+        let screen = self.view_screen();
+        let history = screen.scrollback_len();
+        let visible_rows = usize::from(screen.size().0.get());
+        if drag.cancelled() || history == 0 || track_height <= 0.0 {
+            return;
+        }
+        let thumb = ScrollThumb::new(track_height, visible_rows, history, screen.scrollback());
+        if thumb.travel <= 0.0 {
+            return;
+        }
+        if drag.phase == Phase::Down {
+            drag.data = thumb.top;
+        }
+        self.scroll_to(thumb.offset(drag.data + drag.dy, history));
+    }
+
+    fn alt_wheel_enabled(&self) -> bool {
+        !self.showing_command_context()
+            && self.parser.screen().alternate_screen()
+            && self.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+    }
+
+    fn drag_alt_scroll(&mut self, drag: &mut Drag, track_height: f32, from_badge: bool) -> Vec<u8> {
+        if drag.cancelled() || !self.alt_wheel_enabled() || track_height <= 0.0 {
+            return Vec::new();
+        }
+        let screen = self.parser.screen();
+        let visible_rows = usize::from(screen.size().0.get());
+        let extent = self.alt_scroll.effective_extent().round() as usize;
+        let current_offset = self.alt_scroll.offset.round() as usize;
+        let thumb = ScrollThumb::new(track_height, visible_rows, extent, current_offset);
+        if thumb.travel <= 0.0 {
+            return Vec::new();
+        }
+        let target_top = if from_badge {
+            if drag.phase == Phase::Down {
+                drag.data = thumb.top;
+            }
+            drag.data + drag.dy
+        } else {
+            if drag.phase == Phase::Down {
+                drag.data = if (thumb.top..=thumb.top + thumb.height).contains(&drag.y) {
+                    drag.y - thumb.top
+                } else {
+                    thumb.height * 0.5
+                };
+            }
+            drag.y - drag.data
+        };
+        let target_offset = thumb.offset(target_top, extent) as i32;
+        let cur = self.alt_scroll.offset.round() as i32;
+        let mut delta = target_offset - cur;
+        // Allow pulling slightly past the top edge to request older history chunks.
+        if delta == 0 && target_top < -8.0 {
+            delta = 3;
+            if from_badge {
+                drag.data = (drag.data + 8.0).min(thumb.travel);
+            }
+        }
+        if delta == 0 {
+            return Vec::new();
+        }
+        self.alt_scroll.record_wheel(delta);
+        encode_alt_wheel_steps(self.parser.screen(), delta)
+    }
+
     pub fn text(&self) -> String {
-        self.parser.screen().contents()
+        self.view_screen().contents()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|s| s.anchor != s.end)
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let ((first, start), (last, end)) = self.selection.filter(|s| s.anchor != s.end)?.bounds();
+        Some(self.view_screen().contents_between(first, start, last, end))
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    fn selection_point(&self, x: f32, y: f32, cell_width: f32) -> (u16, u16) {
+        let screen = self.view_screen();
+        let (rows, cols) = screen.size();
+        let (rows, cols) = (rows.get(), cols.get());
+        if y < 0.0 {
+            return (0, 0);
+        }
+        if y >= f32::from(rows) * ROW_HEIGHT {
+            return (rows - 1, cols);
+        }
+        let row = (y / ROW_HEIGHT).floor() as u16;
+        let x = (x / cell_width).clamp(0.0, f32::from(cols));
+        let mut col = x.round() as u16;
+        // A wide glyph can be selected as a unit from either half of its display cells.
+        if screen
+            .cell(row, col)
+            .is_some_and(vt100::Cell::is_wide_continuation)
+        {
+            col = if x < f32::from(col) { col - 1 } else { col + 1 };
+        }
+        (row, col)
+    }
+
+    fn drag_selection(&mut self, drag: &Drag, cell_width: f32) {
+        if drag.cancelled() {
+            self.clear_selection();
+            return;
+        }
+        let end = self.selection_point(drag.x, drag.y, cell_width);
+        if drag.phase == Phase::Down {
+            self.selection = Some(Selection { anchor: end, end });
+        } else if let Some(selection) = &mut self.selection {
+            selection.end = end;
+        }
     }
 
     pub fn cwd(&self) -> Option<&Path> {
@@ -335,23 +1151,24 @@ fn terminal_color(color: vt100::Color, fallback: Color) -> Color {
         vt100::Color::Default => fallback,
         vt100::Color::Rgb(r, g, b) => rgb(r, g, b),
         vt100::Color::Idx(index) => PALETTE.get_or_init(|| {
+            // Standard Windows Terminal (Campbell) 16-color ANSI palette.
             let base = [
-                (36, 43, 53),
-                (232, 95, 108),
-                (134, 200, 139),
-                (230, 193, 115),
-                (116, 169, 250),
-                (200, 141, 226),
-                (112, 199, 208),
-                (210, 218, 229),
-                (119, 133, 151),
-                (255, 129, 139),
-                (171, 233, 166),
-                (254, 224, 154),
-                (155, 194, 255),
-                (230, 173, 250),
-                (147, 226, 230),
-                (248, 250, 252),
+                (12, 12, 12),
+                (197, 15, 31),
+                (19, 161, 14),
+                (193, 156, 0),
+                (0, 55, 218),
+                (136, 23, 152),
+                (58, 150, 221),
+                (204, 204, 204),
+                (118, 118, 118),
+                (231, 72, 86),
+                (22, 198, 12),
+                (249, 241, 165),
+                (59, 120, 255),
+                (180, 0, 158),
+                (97, 214, 214),
+                (242, 242, 242),
             ];
             let levels = [0, 95, 135, 175, 215, 255];
             std::array::from_fn(|i| {
@@ -379,14 +1196,17 @@ pub fn terminal_view<S: 'static>(
     input: impl Fn(&mut S, Vec<u8>) + Copy + 'static,
     resize: impl Fn(&mut S, u16, u16) + Copy + 'static,
     scroll: impl Fn(&mut S, i32) + Copy + 'static,
+    display_mut: impl Fn(&mut S) -> Option<&mut TerminalDisplay> + Copy + 'static,
 ) -> El {
-    let screen = display.parser.screen();
+    let screen = display.view_screen();
     let (rows, cols) = screen.size();
     let (rows, cols) = (rows.get(), cols.get());
     let (cursor_row, cursor_col) = screen.cursor_position();
     let cursor_col = cursor_col.min(cols - 1);
     let cursor_row = cursor_row.min(rows - 1);
-    let history = screen.scrollback() != 0;
+    let viewing_context = display.showing_command_context();
+    let history = screen.scrollback() != 0 || viewing_context;
+    let alternate_screen = screen.alternate_screen();
     let caret_visible = !history && !screen.hide_cursor();
     let cell_width = (rune::text::advance("MMMM", FONT) / 4.0).max(1.0);
     let app_cursor = screen.application_cursor();
@@ -395,31 +1215,79 @@ pub fn terminal_view<S: 'static>(
     let projected = display.rows.iter().map(|row| Rc::clone(&row.row)).collect();
     let mut terminal = grid(cols, cell_width, ROW_HEIGHT, projected)
         .key(terminal_key(id))
-        .label("终端")
-        .w_full()
+        .label(if viewing_context {
+            "对话上下文"
+        } else {
+            "终端"
+        })
         .grow(1.0)
+        .min_w(0.0)
+        .h_full()
         .min_h(0.0)
         .focusable(true)
+        .cursor(Cursor::Text)
         .no_focus_ring()
+        .drag_threshold(0.0)
+        .on_drag(move |s: &mut S, drag, tx| {
+            if let Some(display) = display_mut(s) {
+                display.drag_selection(drag, cell_width);
+                if drag.phase == Phase::Down {
+                    tx.focus(terminal_key(id), false);
+                }
+                tx.instant();
+            }
+        })
+        .on_secondary_press(move |s: &mut S, press, tx| {
+            let selected = display_mut(s)
+                .and_then(|display| display.selected_text())
+                .filter(|text| !text.is_empty());
+            let menu = PopupMenu::new().item(
+                PopupItem::new("copy-terminal-selection", "复制选中文本")
+                    .enabled(selected.is_some()),
+            );
+            tx.popup_menu(menu, press, move |_: &mut S, picked, tx| {
+                if picked == Some("copy-terminal-selection")
+                    && let Some(text) = selected
+                {
+                    tx.copy(text);
+                }
+            });
+        })
         .on_layout(move |s: &mut S, [_, _, w, h]| {
             let next_cols = (w / cell_width).floor().clamp(2.0, 320.0) as u16;
             let next_rows = (h / ROW_HEIGHT).floor().clamp(1.0, 160.0) as u16;
             resize(s, next_cols, next_rows);
         })
-        .on_wheel(move |s: &mut S, event, tx| {
-            if event.dy == 0.0 {
-                return false;
-            }
-            let lines = (event.dy.abs() / ROW_HEIGHT).ceil().clamp(1.0, 20.0) as i32;
-            scroll(s, if event.dy > 0.0 { lines } else { -lines });
-            tx.focus(terminal_key(id), false);
-            true
-        })
         .on_key(move |s: &mut S, event, tx| {
             let ctrl = event.mods.ctrl || event.mods.cmd;
             let shift = event.mods.shift;
-            if ctrl && shift && !event.mods.alt && event.is_command('c') {
-                tx.copy(copy_text.as_ref());
+            if ctrl && !event.mods.alt && event.is_command('c') {
+                if let Some(selected) = display_mut(s).and_then(|display| display.selected_text()) {
+                    if !selected.is_empty() {
+                        tx.copy(selected);
+                        return true;
+                    }
+                    if shift {
+                        return true;
+                    }
+                } else if shift {
+                    tx.copy(copy_text.as_ref());
+                    return true;
+                }
+            }
+            if viewing_context {
+                let page = i32::from(rows.saturating_sub(1).max(1));
+                let lines = match event.key {
+                    Key::Escape | Key::End => 0,
+                    Key::PageUp => page,
+                    Key::PageDown => -page,
+                    Key::Up => 1,
+                    Key::Down => -1,
+                    Key::Home => i32::MAX,
+                    _ => return false,
+                };
+                scroll(s, lines);
+                tx.instant();
                 return true;
             }
             if (ctrl && !event.mods.alt && event.is_command('v'))
@@ -437,7 +1305,11 @@ pub fn terminal_view<S: 'static>(
                 });
                 return true;
             }
-            if shift && !ctrl && !event.mods.alt && matches!(event.key, Key::PageUp | Key::PageDown)
+            if !alternate_screen
+                && shift
+                && !ctrl
+                && !event.mods.alt
+                && matches!(event.key, Key::PageUp | Key::PageDown)
             {
                 let lines = i32::from(rows.saturating_sub(1).max(1));
                 scroll(
@@ -448,6 +1320,7 @@ pub fn terminal_view<S: 'static>(
                         -lines
                     },
                 );
+                tx.instant();
                 return true;
             }
             let Some(bytes) = key_bytes(event, app_cursor) else {
@@ -459,6 +1332,51 @@ pub fn terminal_view<S: 'static>(
             input(s, bytes);
             true
         });
+
+    if let Some(selection) = display.selection.filter(|_| display.has_selection()) {
+        let ((first, _), (last, _)) = selection.bounds();
+        terminal = terminal.children((first..=last).filter_map(|row| {
+            let columns = selection.columns_in(row, cols)?;
+            Some(
+                el().key(format!("terminal-selection-{row}"))
+                    .absolute(
+                        f32::from(columns.start) * cell_width,
+                        f32::from(row) * ROW_HEIGHT,
+                    )
+                    .size(
+                        f32::from(columns.end - columns.start) * cell_width,
+                        ROW_HEIGHT,
+                    )
+                    .fill(SELECTION)
+                    .inert()
+                    .a11y_hidden(),
+            )
+        }));
+    }
+
+    let highlight = if let Some(context) = &display.context {
+        context.prompt_row.checked_sub(context.top())
+    } else if !alternate_screen {
+        let view_start = display.parser.callbacks().discarded_rows + screen.scrollback_len()
+            - screen.scrollback();
+        display
+            .turns
+            .selected
+            .and_then(|line| line.checked_sub(view_start))
+    } else {
+        None
+    };
+    if let Some(row) = highlight.filter(|&row| row < usize::from(rows)) {
+        terminal = terminal.child(
+            el().key("terminal-turn-highlight")
+                .pin(Some(0.0), Some(row as f32 * ROW_HEIGHT), Some(0.0), None)
+                .h(ROW_HEIGHT)
+                .fill(ACCENT.alpha(0.10))
+                .border_sides([0.0, 0.0, 0.0, 2.0], ACCENT)
+                .inert()
+                .a11y_hidden(),
+        );
+    }
 
     if caret_visible {
         terminal = terminal.grid_caret(cursor_col, cursor_row);
@@ -478,13 +1396,475 @@ pub fn terminal_view<S: 'static>(
             caret
         });
     }
-    rune::col()
+    let (scrollbar_track, scroll_badge) =
+        terminal_edge_scrollbar(display, id, input, scroll, display_mut);
+    let terminal_pane = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .gap(4.0)
+        .child(terminal)
+        .child(scrollbar_track)
+        .child(scroll_badge)
+        .on_wheel(move |s: &mut S, event, tx| {
+            let Some(lines) = wheel_lines(event) else {
+                return false;
+            };
+            if let Some(bytes) = display_mut(s).and_then(|display| {
+                let bytes = (!display.showing_command_context())
+                    .then(|| alternate_screen_wheel(display.parser.screen(), event, cell_width))
+                    .flatten();
+                if bytes.is_some() {
+                    display.alt_scroll.record_wheel(lines);
+                }
+                bytes
+            }) {
+                input(s, bytes);
+            } else {
+                scroll(s, lines);
+            }
+            tx.focus(terminal_key(id), false);
+            tx.instant();
+            true
+        });
+    row()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .padding(VIEW_INSET)
+        .gap(8.0)
         .fill(BACKGROUND)
-        .child(terminal)
+        .child(terminal_pane)
+        .child(command_list(display, id, display_mut))
+}
+
+fn terminal_edge_scrollbar<S: 'static>(
+    display: &TerminalDisplay,
+    id: u64,
+    input: impl Fn(&mut S, Vec<u8>) + Copy + 'static,
+    scroll: impl Fn(&mut S, i32) + Copy + 'static,
+    display_mut: impl Fn(&mut S) -> Option<&mut TerminalDisplay> + Copy + 'static,
+) -> (El, El) {
+    let screen = display.view_screen();
+    let alt_wheel = display.alt_wheel_enabled();
+    let (history, offset) = if alt_wheel {
+        (
+            display.alt_scroll.effective_extent().round() as usize,
+            display.alt_scroll.offset.round() as usize,
+        )
+    } else {
+        (screen.scrollback_len(), screen.scrollback())
+    };
+    let rows = screen.size().0.get();
+    let track_key = format!("terminal-scrollbar-{id}");
+    let track_height = rune::memo::layout_size(&track_key)
+        .map(|[_, height]| height)
+        .unwrap_or((f32::from(rows) * ROW_HEIGHT).max(0.0));
+    let thumb = ScrollThumb::new(track_height, usize::from(rows), history, offset);
+    let scrollable = (history > 0 || alt_wheel) && thumb.travel > 0.0;
+    let active = offset > 0;
+    let mut track = el()
+        .key(track_key.clone())
+        .w(SCROLLBAR_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .child(
+            el().pin(Some(4.0), Some(0.0), Some(4.0), Some(0.0))
+                .radius(2.0)
+                .fill(SURFACE_MUTED)
+                .inert()
+                .a11y_hidden(),
+        )
+        .child(
+            el().key(format!("terminal-scroll-thumb-{id}"))
+                .pin(Some(3.0), Some(thumb.top), Some(3.0), None)
+                .h(thumb.height)
+                .instant_changes()
+                .radius(3.0)
+                .fill(if active { ACCENT } else { ACCENT.alpha(0.55) })
+                .inert()
+                .a11y_hidden(),
+        );
+    if scrollable {
+        track = track
+            .role("scrollbar")
+            .label("终端滚动条")
+            .help("拖动或点击轨道查看终端上下文")
+            .range_value((history.saturating_sub(offset)) as f64, 0.0, history as f64)
+            .focusable(true)
+            .focus_ring(1.0, 0.0, ACCENT)
+            .cursor(Cursor::Grab)
+            .drag_threshold(0.0)
+            .on_drag(move |s: &mut S, drag, tx| {
+                let bytes = if let Some(display) = display_mut(s) {
+                    if display.alt_wheel_enabled() {
+                        let h = drag.h.max(1.0);
+                        display.drag_alt_scroll(drag, h, false)
+                    } else {
+                        display.drag_scrollbar_track(drag);
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if !bytes.is_empty() {
+                    input(s, bytes);
+                }
+                if drag.phase == Phase::Down {
+                    tx.focus(track_key.clone(), false);
+                }
+                tx.instant();
+            })
+            .on_key(move |s: &mut S, event, tx| {
+                let page = i32::from(rows.saturating_sub(1).max(1));
+                let lines = match event.key {
+                    Key::Up => 1,
+                    Key::Down => -1,
+                    Key::PageUp => page,
+                    Key::PageDown => -page,
+                    Key::Home => i32::MAX,
+                    Key::End => 0,
+                    _ => return false,
+                };
+                if let Some(display) = display_mut(s)
+                    && display.alt_wheel_enabled()
+                {
+                    let delta = if lines == 0 {
+                        -(display.alt_scroll.offset.round() as i32)
+                    } else {
+                        lines.clamp(-page, page)
+                    };
+                    if delta != 0 {
+                        display.alt_scroll.record_wheel(delta);
+                        let bytes = encode_alt_wheel_steps(display.parser.screen(), delta);
+                        if !bytes.is_empty() {
+                            input(s, bytes);
+                        }
+                    }
+                } else {
+                    scroll(s, lines);
+                }
+                tx.instant();
+                true
+            });
+    }
+    let percent = (history.saturating_sub(offset) * 100)
+        .checked_div(history)
+        .unwrap_or(100);
+    let badge_text =
+        if screen.alternate_screen() && !alt_wheel && !display.showing_command_context() {
+            "—".to_owned()
+        } else {
+            format!("{percent}%")
+        };
+    let badge_top = thumb.badge_top(track_height);
+    let badge_key = format!("terminal-scroll-badge-{id}");
+    let badge_track_key = format!("terminal-scrollbar-{id}");
+    let badge_bg = Color {
+        r: 0.032,
+        g: 0.035,
+        b: 0.044,
+        a: 0.94,
+    };
+    let badge_hover = Color {
+        r: 0.052,
+        g: 0.058,
+        b: 0.072,
+        a: 0.98,
+    };
+    let mut badge = row()
+        .key(badge_key)
+        .paint_order(2)
+        .pin(
+            None,
+            Some(badge_top),
+            Some(SCROLLBAR_WIDTH + SCROLL_BADGE_GAP),
+            None,
+        )
+        .size(SCROLL_BADGE_WIDTH, SCROLL_BADGE_HEIGHT)
+        .instant_changes()
+        .center()
+        .radius(8.0)
+        .continuous_corners()
+        .fill(badge_bg)
+        .border(
+            1.0,
+            if active {
+                ACCENT.alpha(0.85)
+            } else if scrollable {
+                ACCENT.alpha(0.45)
+            } else {
+                MUTED.alpha(0.38)
+            },
+        )
+        .child(
+            text(badge_text)
+                .font(TextStyle::new(11.0, 600.0))
+                .color(if active || scrollable {
+                    FOREGROUND
+                } else {
+                    MUTED
+                })
+                .a11y_hidden(),
+        );
+    if scrollable {
+        badge = badge
+            .role("slider")
+            .label(format!("滚动位置 {percent}%"))
+            .help("按住上下拉动可滚动查看终端上下文")
+            .range_value((history.saturating_sub(offset)) as f64, 0.0, history as f64)
+            .focusable(true)
+            .cursor(Cursor::Grab)
+            .hover(badge_hover)
+            .drag_threshold(0.0)
+            .on_drag(move |s: &mut S, drag, tx| {
+                let h = rune::memo::layout_size(&badge_track_key)
+                    .map(|[_, height]| height)
+                    .unwrap_or((f32::from(rows) * ROW_HEIGHT).max(0.0));
+                let bytes = if let Some(display) = display_mut(s) {
+                    if display.alt_wheel_enabled() {
+                        display.drag_alt_scroll(drag, h, true)
+                    } else {
+                        display.drag_scroll_badge(drag, h);
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                if !bytes.is_empty() {
+                    input(s, bytes);
+                }
+                tx.instant();
+            });
+    } else {
+        badge = badge
+            .label(if screen.alternate_screen() {
+                "全屏应用管理滚动位置"
+            } else {
+                "已位于最新输出 100%"
+            })
+            .inert();
+    }
+    (track, badge)
+}
+
+fn command_list<S: 'static>(
+    display: &TerminalDisplay,
+    id: u64,
+    display_mut: impl Fn(&mut S) -> Option<&mut TerminalDisplay> + Copy + 'static,
+) -> El {
+    let commands = Rc::clone(&display.turns.commands);
+    let keys = Rc::clone(&commands);
+    let selected = display.turns.selected_command;
+    let version = (id, display.turns.next_number);
+    let list = col()
+        .key(format!("terminal-command-rows-{id}"))
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            commands.len(),
+            COMMAND_ROW_HEIGHT,
+            move |_: &S, i| format!("terminal-command-{id}-{}", keys[i].number).into(),
+            move |_: &S, i| {
+                let Command {
+                    number, preview, ..
+                } = &commands[i];
+                let number = *number;
+                row()
+                    .w_full()
+                    .h(COMMAND_ROW_HEIGHT)
+                    .gap(6.0)
+                    .px(5.0)
+                    .center_y()
+                    .radius(8.0)
+                    .continuous_corners()
+                    .role("button")
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .hover(SURFACE_MUTED)
+                    .fill(if selected == Some(number) {
+                        SURFACE_MUTED
+                    } else {
+                        BACKGROUND
+                    })
+                    .label(format!("{number}. {preview}"))
+                    .help(preview.as_ref())
+                    .child(
+                        text(number.to_string())
+                            .font(TextStyle::new(11.0, 600.0))
+                            .color(ACCENT)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(preview.as_ref())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(FOREGROUND)
+                            .min_w(0.0)
+                            .truncate()
+                            .a11y_hidden(),
+                    )
+                    .on_press_tx(move |s: &mut S, tx| {
+                        if let Some(display) = display_mut(s) {
+                            display.jump_to_command(number);
+                            tx.focus(terminal_key(id), false);
+                            tx.instant();
+                        }
+                    })
+            },
+        )
+        .virtual_rows_version(version);
+    let mut header = row()
+        .w_full()
+        .h(24.0)
+        .px(4.0)
+        .center_y()
+        .justify_between()
+        .child(
+            text("对话目录")
+                .font(TextStyle::new(11.0, 600.0))
+                .color(MUTED),
+        );
+    if let Some(context) = &display.context {
+        let tip = if context.summary_only {
+            "原始上下文已超出保留范围，点击返回实时终端"
+        } else {
+            "点击返回实时终端"
+        };
+        header = header.child(
+            el().key(format!("terminal-live-{id}"))
+                .role("button")
+                .label("回到最新输出")
+                .help(tip)
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .px(6.0)
+                .h(20.0)
+                .center()
+                .radius(6.0)
+                .continuous_corners()
+                .hover(SURFACE_MUTED)
+                .child(
+                    text(if context.summary_only {
+                        "摘要 · 返回"
+                    } else {
+                        "返回"
+                    })
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(ACCENT)
+                    .a11y_hidden(),
+                )
+                .on_press_tx(move |s: &mut S, tx| {
+                    if let Some(display) = display_mut(s) {
+                        display.scroll(0);
+                    }
+                    tx.focus(terminal_key(id), false);
+                    tx.instant();
+                }),
+        );
+    }
+    col()
+        .key(format!("terminal-commands-{id}"))
+        .w(COMMAND_LIST_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .pl(8.0)
+        .border_sides([0.0, 0.0, 0.0, 1.0], SURFACE_MUTED)
+        .child(header)
+        .child(
+            col()
+                .key(format!("terminal-command-scroll-{id}"))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(list),
+        )
+}
+
+fn wheel_lines(event: WheelEvent) -> Option<i32> {
+    if event.dy == 0.0 {
+        return None;
+    }
+    // Rune reports content motion, so a positive delta exposes earlier lines.
+    let lines = (event.dy.abs() / ROW_HEIGHT).ceil().clamp(1.0, 20.0) as i32;
+    Some(if event.dy > 0.0 { lines } else { -lines })
+}
+
+fn encode_mouse_button(
+    encoding: vt100::MouseProtocolEncoding,
+    button: u8,
+    column: u16,
+    row: u16,
+) -> Vec<u8> {
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => format!("\x1b[<{button};{column};{row}M").into_bytes(),
+        vt100::MouseProtocolEncoding::Utf8 => {
+            let encoded = |coord| char::from_u32(u32::from(coord) + 32).unwrap_or('\u{fffd}');
+            format!(
+                "\x1b[M{}{}{}",
+                char::from(button + 32),
+                encoded(column),
+                encoded(row)
+            )
+            .into_bytes()
+        }
+        vt100::MouseProtocolEncoding::Default => vec![
+            b'\x1b',
+            b'[',
+            b'M',
+            button + 32,
+            column.min(223) as u8 + 32,
+            row.min(223) as u8 + 32,
+        ],
+    }
+}
+
+fn encode_alt_wheel_steps(screen: &vt100::Screen, delta: i32) -> Vec<u8> {
+    let steps = delta.unsigned_abs().min(24);
+    if steps == 0
+        || !screen.alternate_screen()
+        || screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None
+    {
+        return Vec::new();
+    }
+    let (rows, cols) = screen.size();
+    let column = (cols.get() / 2).max(1);
+    let row = (rows.get() / 2).max(1);
+    let button = if delta > 0 { 64u8 } else { 65u8 };
+    let seq = encode_mouse_button(screen.mouse_protocol_encoding(), button, column, row);
+    let mut out = Vec::with_capacity(seq.len() * steps as usize);
+    for _ in 0..steps {
+        out.extend_from_slice(&seq);
+    }
+    out
+}
+
+fn alternate_screen_wheel(
+    screen: &vt100::Screen,
+    event: WheelEvent,
+    cell_width: f32,
+) -> Option<Vec<u8>> {
+    // Full-screen TUI applications own their scroll position when they request mouse reporting.
+    if !screen.alternate_screen() || screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None
+    {
+        return None;
+    }
+    let (rows, cols) = screen.size();
+    let column = (event.x / cell_width).floor() as u16;
+    let row = (event.y / ROW_HEIGHT).floor() as u16;
+    let column = column.min(cols.get() - 1) + 1;
+    let row = row.min(rows.get() - 1) + 1;
+    let button = 64
+        + u8::from(event.dy < 0.0)
+        + 4 * u8::from(event.mods.shift)
+        + 8 * u8::from(event.mods.alt)
+        + 16 * u8::from(event.mods.ctrl);
+    Some(encode_mouse_button(
+        screen.mouse_protocol_encoding(),
+        button,
+        column,
+        row,
+    ))
 }
 
 fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
@@ -636,6 +2016,531 @@ mod tests {
         display.resize(14, 4);
         assert_eq!(display.parser.screen().size(), grid_size(14, 4));
         assert_eq!(display.rows.len(), 4);
+    }
+
+    fn user_turn(display: &mut TerminalDisplay, prompt: &str) {
+        display.process(format!("\x1b[2m›\x1b[22m {prompt}\r\n").as_bytes());
+    }
+
+    #[test]
+    fn inline_codex_turns_follow_scrollback_and_ignore_unsubmitted_text() {
+        let mut display = TerminalDisplay::new(40, 8);
+        user_turn(&mut display, "相同问题");
+        display.process(b"answer\r\nmore\r\n");
+        user_turn(&mut display, "相同问题");
+        display.process(
+            "plain › quote\r\n\x1b[1m›\x1b[22m draft\r\n\x1b[2m› Input disabled\x1b[22m\r\n"
+                .as_bytes(),
+        );
+        display.index_turns(false);
+        assert!(display.turns.lines.is_empty());
+        display.index_turns(true);
+        let turns = display.turns.lines.clone();
+        assert_eq!(turns.keys().copied().collect::<Vec<_>>(), [0, 3]);
+        for n in 1..=20 {
+            display.process(format!("answer line {n}\r\n").as_bytes());
+        }
+        display.index_turns(true);
+        assert_eq!(display.turns.lines, turns);
+        display.jump_to_turn(3, "相同问题");
+        let offset = display.parser.screen().scrollback();
+        assert!(offset > 0);
+        assert!(display.text().starts_with("answer\nmore\n› 相同问题"));
+        display.process(b"new output\r\n");
+        display.index_turns(true);
+        assert!(display.parser.screen().scrollback() > offset);
+        assert_eq!(display.turns.selected, Some(3));
+
+        display.process(b"\x1b[?1049h");
+        user_turn(&mut display, "alternate input");
+        display.index_turns(true);
+        assert_eq!(display.turns.lines, turns);
+        display.process(b"\x1b[?1049l");
+        display.resize(26, 15);
+        display.index_turns(true);
+        assert_eq!(display.turns.lines, turns);
+        display.jump_to_turn(0, "相同问题");
+        assert!(display.text().starts_with("› 相同问题"));
+
+        for _ in 0..2_020 {
+            display.process(b"another line\r\n");
+        }
+        display.index_turns(true);
+        assert!(display.turns.lines.is_empty());
+        assert_eq!(display.turns.selected, None);
+        user_turn(&mut display, "cleared next");
+        for _ in 0..15 {
+            display.process(b"line\r\n");
+        }
+        display.index_turns(true);
+        assert_eq!(display.turns.lines.len(), 1);
+        display.process(b"\x1b[3J");
+        display.index_turns(true);
+        assert!(display.turns.lines.is_empty());
+    }
+
+    #[test]
+    fn alternate_codex_lists_observed_submissions_once_and_keeps_their_numbers() {
+        let mut display = TerminalDisplay::new(60, 12);
+        display.process(b"\x1b[?1049h");
+        user_turn(&mut display, "first instruction");
+        display.process("\x1b[1m›\x1b[22m draft\r\n".as_bytes());
+        display.index_turns(true);
+        display.index_turns(true);
+        assert_eq!(display.turns.commands.len(), 1);
+
+        display.note_codex_submit();
+        user_turn(&mut display, "first instruction");
+        display.index_turns(true);
+        display.index_turns(true);
+        display.process(b"\x1b[2J\x1b[H");
+        display.index_turns(true);
+        display.note_codex_submit();
+        user_turn(&mut display, "second instruction");
+        display.index_turns(true);
+        display.process("\x1b[1m›\x1b[22m second instruction".as_bytes());
+        display.note_codex_submit();
+        display.index_turns(true);
+        assert_eq!(display.turns.commands.len(), 3);
+        display.process(b"\x1b[2J\x1b[H");
+        user_turn(&mut display, "second instruction");
+        display.index_turns(true);
+        display.process(b"\x1b[?1049l");
+        display.index_turns(false);
+        assert_eq!(
+            display
+                .turns
+                .commands
+                .iter()
+                .map(|command| (command.number, command.preview.as_ref(), command.line))
+                .collect::<Vec<_>>(),
+            [
+                (1, "first instruction", None),
+                (2, "first instruction", None),
+                (3, "second instruction", None),
+                (4, "second instruction", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn turn_jump_checks_preview_and_supports_a_one_row_terminal() {
+        let mut display = TerminalDisplay::new(40, 1);
+        user_turn(&mut display, "current prompt");
+        display.index_turns(true);
+        display.jump_to_turn(0, "stale popup prompt");
+        assert_eq!(display.parser.screen().scrollback(), 0);
+        assert_eq!(display.turns.selected, None);
+        display.jump_to_turn(0, "current prompt");
+        assert_eq!(display.turns.selected, Some(0));
+        assert_eq!(display.text(), "› current prompt");
+    }
+
+    #[test]
+    fn numbered_commands_jump_to_their_own_prompts() {
+        fn view(display: &TerminalDisplay, _: &mut rune::Cx<TerminalDisplay>) -> El {
+            terminal_view(
+                display,
+                1,
+                |_, _| {},
+                TerminalDisplay::resize,
+                TerminalDisplay::scroll,
+                |display| Some(display),
+            )
+        }
+        let mut display = TerminalDisplay::new(40, 8);
+        user_turn(&mut display, "first question");
+        user_turn(&mut display, "adjacent question");
+        for _ in 0..20 {
+            display.process(b"answer\r\n");
+        }
+        user_turn(&mut display, "second question");
+        for _ in 0..20 {
+            display.process(b"latest\r\n");
+        }
+        display.index_turns(true);
+        display.refresh();
+        let mut runtime = rune::Runtime::new(display, view, (650.0, 220.0), rune::Env::default());
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([x, y, w, h], _) = runtime.presented("terminal-command-1-3").unwrap();
+        runtime.pointer_down(x + w / 2.0, y + h / 2.0);
+        runtime.pointer_up(x + w / 2.0, y + h / 2.0);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.turns.selected, Some(22));
+        assert!(runtime.state.text().contains("› second question"));
+
+        let ([x, y, w, h], _) = runtime.presented("terminal-command-1-1").unwrap();
+        runtime.pointer_down(x + w / 2.0, y + h / 2.0);
+        runtime.pointer_up(x + w / 2.0, y + h / 2.0);
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.turns.selected, Some(0));
+        assert!(runtime.state.text().starts_with("› first question"));
+        assert!(runtime.presented("terminal-turn-highlight").is_some());
+    }
+
+    #[test]
+    fn alternate_command_click_reveals_saved_context_without_input_to_codex() {
+        fn view(display: &TerminalDisplay, _: &mut rune::Cx<TerminalDisplay>) -> El {
+            terminal_view(
+                display,
+                1,
+                |_, _| panic!("context navigation must stay local"),
+                TerminalDisplay::resize,
+                TerminalDisplay::scroll,
+                |display| Some(display),
+            )
+        }
+
+        let mut display = TerminalDisplay::new(60, 10);
+        display.process(b"\x1b[?1049hheading\r\nprior output\r\n\r\n");
+        user_turn(&mut display, "first command");
+        display.process(b"first answer\r\n");
+        display.index_turns(true);
+        display.note_codex_submit();
+        display.process(b"\x1b[2J\x1b[H");
+        user_turn(&mut display, "second command");
+        display.process(b"new live output\r\n");
+        display.index_turns(true);
+        display.refresh();
+        let mut runtime = rune::Runtime::new(display, view, (650.0, 220.0), rune::Env::default());
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([x, y, w, h], _) = runtime.presented("terminal-command-1-1").unwrap();
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.turns.selected_command, Some(1));
+        assert!(
+            runtime
+                .state
+                .text()
+                .contains("› first command\nfirst answer")
+        );
+        assert!(runtime.presented("terminal-turn-highlight").is_some());
+        assert!(runtime.state.live_screen().contains("new live output"));
+        runtime.state.process(b"later live output\r\n");
+        runtime.state.refresh();
+        assert!(runtime.state.text().contains("first answer"));
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.showing_command_context());
+        assert!(runtime.state.text().contains("later live output"));
+
+        runtime.state.turns.frames.clear();
+        runtime.state.jump_to_command(1);
+        assert!(runtime.state.context.as_ref().unwrap().summary_only);
+        assert!(runtime.state.text().contains("first command"));
+        assert!(!runtime.state.text().contains("first answer"));
+    }
+
+    #[test]
+    fn scrolling_works_through_wheel_and_draggable_position_badge() {
+        fn view(display: &TerminalDisplay, _: &mut rune::Cx<TerminalDisplay>) -> El {
+            col().w_full().h_full().child(terminal_view(
+                display,
+                1,
+                |_, _| {},
+                TerminalDisplay::resize,
+                TerminalDisplay::scroll,
+                |display| Some(display),
+            ))
+        }
+
+        let mut display = TerminalDisplay::new(40, 8);
+        for line in 1..=45 {
+            display.process(format!("line {line:02}\r\n").as_bytes());
+        }
+        display.refresh();
+        let mut runtime = rune::Runtime::new(display, view, (650.0, 220.0), rune::Env::default());
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+
+        let ([x, y, w, h], _) = runtime.presented("terminal-1").unwrap();
+        assert!(w > 300.0 && h > 150.0);
+        let live = runtime.state.text();
+        assert!(live.contains("line 45"));
+
+        // Wheel up scrolls into history and moves the position badge upward.
+        let ([_, badge_bottom_y, _, _], _) = runtime.presented("terminal-scroll-badge-1").unwrap();
+        runtime.wheel_event(WheelEvent::new(0.0, 60.0).at(x + 15.0, y + 15.0));
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.text().contains("line 45"));
+        let ([_, badge_mid_y, _, _], _) = runtime.presented("terminal-scroll-badge-1").unwrap();
+        assert!(badge_mid_y < badge_bottom_y);
+
+        let history = runtime.state.text();
+        runtime.state.process(b"line 46\r\n");
+        runtime.state.refresh();
+        assert_eq!(runtime.state.text(), history);
+
+        // Dragging the floating position badge all the way to the top reveals line 01.
+        let ([bx, by, bw, bh], _) = runtime.presented("terminal-scroll-badge-1").unwrap();
+        let ([_, track_y, _, track_h], _) = runtime.presented("terminal-scrollbar-1").unwrap();
+        let (cx, cy) = (bx + bw * 0.5, by + bh * 0.5);
+        runtime.pointer_down(cx, cy);
+        runtime.pointer_move(cx, track_y);
+        runtime.pointer_up(cx, track_y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.text().starts_with("line 01"));
+
+        // Dragging the position badge back down returns to the latest output.
+        let ([bx, by, bw, bh], _) = runtime.presented("terminal-scroll-badge-1").unwrap();
+        let (cx, cy) = (bx + bw * 0.5, by + bh * 0.5);
+        runtime.pointer_down(cx, cy);
+        runtime.pointer_move(cx, track_y + track_h);
+        runtime.pointer_up(cx, track_y + track_h);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.text().contains("line 46"));
+
+        runtime.update(|display, tx| {
+            display.process(b"\x1b[?1049h");
+            user_turn(display, "alternate instruction");
+            display.index_turns(true);
+            display.refresh();
+            tx.instant();
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.parser.screen().scrollback_len(), 0);
+        assert!(runtime.presented("terminal-scroll-badge-1").is_some());
+        assert!(runtime.presented("terminal-command-1-1").is_some());
+    }
+
+    #[test]
+    fn alt_screen_badge_follows_wheel_and_drags_to_send_wheel_events() {
+        struct AltState {
+            display: TerminalDisplay,
+            sent: Vec<Vec<u8>>,
+        }
+        fn view(state: &AltState, _: &mut rune::Cx<AltState>) -> El {
+            col().w_full().h_full().child(terminal_view(
+                &state.display,
+                1,
+                |s: &mut AltState, bytes| s.sent.push(bytes),
+                |s: &mut AltState, cols, rows| s.display.resize(cols, rows),
+                |s: &mut AltState, lines| s.display.scroll(lines),
+                |s: &mut AltState| Some(&mut s.display),
+            ))
+        }
+        let mut display = TerminalDisplay::new(40, 8);
+        display.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        display.refresh();
+        let state = AltState {
+            display,
+            sent: Vec::new(),
+        };
+        let mut runtime = rune::Runtime::new(state, view, (650.0, 220.0), rune::Env::default());
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+
+        let ([tx, ty, _, _], _) = runtime.presented("terminal-1").unwrap();
+        let ([_, bottom_y, _, _], _) = runtime.presented("terminal-scroll-badge-1").unwrap();
+        runtime.wheel_event(WheelEvent::new(0.0, 120.0).at(tx + 20.0, ty + 20.0));
+        runtime.frame(1.0 / 60.0);
+        let ([_, after_wheel_y, _, _], _) = runtime.presented("terminal-scroll-badge-1").unwrap();
+        assert!(after_wheel_y < bottom_y);
+        assert!(!runtime.state.sent.is_empty());
+
+        runtime.state.sent.clear();
+        let ([bx, by, bw, bh], _) = runtime.presented("terminal-scroll-badge-1").unwrap();
+        let ([_, track_y, _, _], _) = runtime.presented("terminal-scrollbar-1").unwrap();
+        let (cx, cy) = (bx + bw * 0.5, by + bh * 0.5);
+        runtime.pointer_down(cx, cy);
+        runtime.pointer_move(cx, track_y);
+        runtime.pointer_up(cx, track_y);
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime
+                .state
+                .sent
+                .iter()
+                .any(|b| b.windows(5).any(|w| w == b"\x1b[<64"))
+        );
+
+        // When older history content arrives after scrolling near the top, the estimated
+        // history depth expands and the badge repositions downward to leave room to load more.
+        let ([_, top_badge_y, _, _], _) = runtime.presented("terminal-scroll-badge-1").unwrap();
+        let previous_extent = runtime.state.display.alt_scroll.effective_extent();
+        runtime.update(|state, tx| {
+            state.display.process(b"\x1b[2J\x1b[Holder history line");
+            state.display.refresh();
+            tx.instant();
+        });
+        runtime.frame(1.0 / 60.0);
+        let ([_, adjusted_badge_y, _, _], _) =
+            runtime.presented("terminal-scroll-badge-1").unwrap();
+        assert!(runtime.state.display.alt_scroll.effective_extent() > previous_extent);
+        assert!(adjusted_badge_y > top_badge_y);
+    }
+
+    #[test]
+    fn exited_terminal_releases_scrollback_and_frames_but_keeps_output_and_summaries() {
+        let mut display = TerminalDisplay::new(40, 8);
+        user_turn(&mut display, "older");
+        for _ in 0..2_100 {
+            display.process(b"output\r\n");
+        }
+        user_turn(&mut display, "newer");
+        display.process("最终输出 🦀".as_bytes());
+        display.index_turns(true);
+        // Add an alternate-style snapshot to exercise reclamation of both types of history.
+        display.turns.capture(display.parser.screen());
+        display.refresh();
+        let final_output = display.text();
+        display.scroll(50);
+        assert_eq!(display.parser.screen().scrollback_len(), 2_000);
+        assert!(!display.turns.frames.is_empty());
+
+        display.preserve_final_screen();
+        display.refresh();
+        assert_eq!(display.text(), final_output);
+        assert_eq!(display.parser.screen().scrollback_capacity(), 0);
+        assert!(display.turns.frames.is_empty());
+        assert_eq!(display.turns.commands[0].preview.as_ref(), "newer");
+        display.jump_to_command(1);
+        assert!(!display.showing_command_context());
+
+        let mut alternate = TerminalDisplay::new(40, 8);
+        alternate.process(b"\x1b[?1049h");
+        user_turn(&mut alternate, "fullscreen");
+        alternate.index_turns(true);
+        let output = alternate.text();
+        assert_eq!(alternate.turns.frames.len(), 1);
+        alternate.preserve_final_screen();
+        alternate.refresh();
+        assert_eq!(alternate.text(), output);
+        assert!(alternate.turns.frames.is_empty());
+        alternate.jump_to_command(1);
+        assert!(alternate.showing_command_context());
+        assert!(alternate.context.as_ref().unwrap().summary_only);
+    }
+
+    #[test]
+    fn alternate_screen_wheel_uses_requested_mouse_protocol() {
+        let mut display = TerminalDisplay::new(40, 8);
+        let event = WheelEvent::new(0.0, 60.0).at(21.0, 31.0);
+        assert!(alternate_screen_wheel(display.parser.screen(), event, 8.0).is_none());
+        display.process(b"\x1b[?1049h");
+        assert!(alternate_screen_wheel(display.parser.screen(), event, 8.0).is_none());
+        display.process(b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(
+            alternate_screen_wheel(display.parser.screen(), event, 8.0).unwrap(),
+            b"\x1b[<64;3;2M"
+        );
+        display.process(b"\x1b[?1006l");
+        assert_eq!(
+            alternate_screen_wheel(
+                display.parser.screen(),
+                WheelEvent::new(0.0, -60.0).at(21.0, 31.0),
+                8.0,
+            )
+            .unwrap(),
+            b"\x1b[Ma#\x22"
+        );
+    }
+
+    #[test]
+    fn selection_copies_wide_characters_and_joins_soft_wrapped_rows() {
+        let mut display = TerminalDisplay::new(5, 3);
+        display.process("ab你Cxy\r\ndone".as_bytes());
+        display.refresh();
+
+        assert_eq!(display.selection_point(27.0, 2.0, 10.0), (0, 2));
+        assert_eq!(display.selection_point(31.0, 2.0, 10.0), (0, 4));
+        display.selection = Some(Selection {
+            anchor: (2, 2),
+            end: (0, 2),
+        });
+        assert_eq!(display.selected_text().as_deref(), Some("你Cxy\ndo"));
+        assert!(display.has_selection());
+
+        display.selection = Some(Selection {
+            anchor: (1, 4),
+            end: (1, 4),
+        });
+        assert_eq!(display.selected_text(), None);
+        assert!(!display.has_selection());
+    }
+
+    #[test]
+    fn selection_survives_output_elsewhere_and_clears_when_text_is_replaced() {
+        let mut display = TerminalDisplay::new(12, 3);
+        display.process(b"first\r\nsecond");
+        display.refresh();
+        display.selection = Some(Selection {
+            anchor: (0, 1),
+            end: (0, 4),
+        });
+
+        display.process(b"\x1b[2;1HX");
+        display.refresh();
+        assert_eq!(display.selected_text().as_deref(), Some("irs"));
+
+        display.process(b"\x1b[1;2HB");
+        display.refresh();
+        assert_eq!(display.selected_text(), None);
+    }
+
+    #[test]
+    fn dragging_copies_the_selection_and_ctrl_c_interrupts_without_one() {
+        let mut display = TerminalDisplay::new(12, 2);
+        display.process("A你BCDE".as_bytes());
+        display.refresh();
+        let clipboard = rune::clipboard::memory();
+        let mut runtime = rune::Runtime::new(
+            (display, Vec::new()),
+            |state: &(TerminalDisplay, Vec<u8>), _| {
+                terminal_view(
+                    &state.0,
+                    1,
+                    |state: &mut (TerminalDisplay, Vec<u8>), bytes| state.1.extend(bytes),
+                    |_, _, _| {},
+                    |_, _| {},
+                    |state| Some(&mut state.0),
+                )
+            },
+            (400.0, 160.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+        let [x, y, _, _] = runtime.presented("terminal-1").unwrap().0;
+        let cell_width = (rune::text::advance("MMMM", FONT) / 4.0).max(1.0);
+        let (start, end, y) = (x + cell_width, x + 4.0 * cell_width, y + 5.0);
+        let ctrl_c = || KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+
+        runtime.pointer_down(start, y);
+        runtime.pointer_move(end, y);
+        runtime.pointer_up(end, y);
+        runtime.frame(0.1);
+        runtime.key(ctrl_c());
+        runtime.frame(0.2);
+        assert_eq!(clipboard.text().unwrap().as_str(), "你B");
+        runtime.update(|state, _| assert!(state.1.is_empty()));
+
+        runtime.pointer_down(start, y);
+        runtime.pointer_up(start, y);
+        runtime.frame(0.3);
+        runtime.key(ctrl_c());
+        runtime.frame(0.4);
+        runtime.update(|state, _| assert_eq!(state.1, b"\x03"));
+        assert_eq!(clipboard.text().unwrap().as_str(), "你B");
     }
 
     #[test]
