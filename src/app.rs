@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_workbench::project_context;
 use rune::{FileDialogOptions, Ime, Latest, TextEdit, Tx, Waker};
@@ -11,14 +11,27 @@ use crate::agent_icons::AgentIcons;
 use crate::agent_status::{self, Agent, Status};
 use crate::codex_preflight;
 use crate::conpty::{TerminalEvent, TerminalSession};
-use crate::launch::{ResumeSession, powershell};
+use crate::handover::{
+    HandoverDialog, HandoverDocViewer, HandoverFallback, HandoverJob, HandoverProbeOutcome,
+    HandoverStage, HandoverTask, HandoverWorkerResult, build_handover_prompt,
+    build_target_delivery_line, extract_screen_summary, generate_nonce, validate_summary,
+};
+use crate::launch::{AGENT_LAUNCH_FAILED, ResumeSession, powershell, powershell_for_agent};
 use crate::projects::{
-    Catalog, HistorySnapshot, Project, canonical_compatible_path, load_history,
-    normalized_path_len, same_path,
+    Catalog, HistorySnapshot, Project, canonical_compatible_path, delete_conversation,
+    load_history, normalized_path_len, same_path,
 };
 use crate::terminal_view::{TerminalDisplay, terminal_key};
 
 const EXITED_TERMINAL_LIMIT: usize = 8;
+const SOURCE_START_TIMEOUT: Duration = Duration::from_secs(12);
+const SOURCE_FINISH_TIMEOUT: Duration = Duration::from_secs(90);
+const LEDGER_GRACE: Duration = Duration::from_secs(4);
+const TARGET_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+const TARGET_READY_TIMEOUT: Duration = Duration::from_secs(35);
+const TARGET_BLOCKED_TIMEOUT: Duration = Duration::from_secs(120);
+const HANDOVER_PROBE_INTERVAL: Duration = Duration::from_millis(200);
+const HANDOVER_SCREEN_QUIET: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -65,12 +78,29 @@ pub struct HistoryResume {
     session: ResumeSession,
 }
 
+pub struct HistoryDeletion {
+    project_path: PathBuf,
+    agent: String,
+    session_id: String,
+    pub title: String,
+}
+
 pub struct Session {
     pub id: u64,
     pub project: usize,
     pub agent: Option<(Agent, Status)>,
     pub display: TerminalDisplay,
     pub process: Option<TerminalSession>,
+    pub handover_from: Option<u64>,
+    pub handover_generation: Option<u32>,
+    pub handover_doc: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+    last_output_at: Option<Instant>,
+    pty_pending: bool,
+    manual_input: u64,
+    handover_observed: Option<Status>,
+    handover_empty: bool,
+    handover_launch_failed: bool,
     size: (u16, u16),
     cwd: PathBuf,
     reported_cwd: Option<PathBuf>,
@@ -84,6 +114,56 @@ pub struct Session {
 impl Session {
     pub fn working_dir(&self) -> &Path {
         &self.cwd
+    }
+
+    fn handover_composer(&self, expected: Agent) -> Option<Status> {
+        if self.pty_pending || self.detected != Some(expected) || self.process.is_none() {
+            return None;
+        }
+        self.handover_observed
+    }
+
+    fn handover_can_submit(&self, expected: Agent) -> bool {
+        matches!(
+            self.agent,
+            Some((agent, Status::Ready | Status::Done)) if agent == expected
+        ) && self.handover_composer(expected) == Some(Status::Ready)
+    }
+
+    fn handover_blocked(&self, expected: Agent) -> bool {
+        self.agent == Some((expected, Status::Blocked))
+            || self.handover_composer(expected) == Some(Status::Blocked)
+    }
+
+    fn handover_can_stage(&self, expected: Agent) -> bool {
+        self.handover_empty && self.handover_can_submit(expected)
+    }
+
+    fn write_handover(&mut self, expected: Agent, bytes: Vec<u8>) -> io::Result<()> {
+        if !self.handover_can_submit(expected) {
+            return Err(io::Error::other("交接输入框当前未就绪"));
+        }
+        let submitted = bytes == b"\r";
+        let process = self
+            .process
+            .as_ref()
+            .ok_or_else(|| io::Error::other("终端已关闭"))?;
+        process.write(bytes)?;
+        if expected == Agent::Codex && submitted {
+            self.display.note_codex_submit();
+        }
+        Ok(())
+    }
+
+    fn handover_screen_summary(&mut self, nonce: &str, now: Instant) -> Option<String> {
+        if self.pty_pending
+            || self
+                .last_output_at
+                .is_none_or(|last| now.duration_since(last) < HANDOVER_SCREEN_QUIET)
+        {
+            return None;
+        }
+        extract_screen_summary(&self.display.logical_lines(200), nonce)
     }
 
     fn refresh_external_root(&mut self, project: &Project) {
@@ -130,12 +210,18 @@ impl Session {
         let prompt_epoch = self.display.prompt_epoch();
         let new_shell_prompt = self.seen_shell_prompt != prompt_epoch;
         self.seen_shell_prompt = prompt_epoch;
+        self.handover_observed = None;
+        self.handover_empty = false;
         let next = self.detected.and_then(|agent| {
             let screen = self.display.live_screen();
             let previous = self.agent.filter(|(current, _)| *current == agent);
             if (new_shell_prompt || previous.is_none()) && agent_status::shell_is_at_prompt(&screen)
             {
                 return None;
+            }
+            self.handover_observed = agent_status::handover_composer_status(agent, &screen);
+            if self.handover_observed == Some(Status::Ready) {
+                self.handover_empty = agent_status::handover_composer_empty(agent, &screen);
             }
             let previous_status = previous.map_or(Status::Ready, |(_, status)| status);
             if previous_status == Status::Ready {
@@ -144,6 +230,7 @@ impl Session {
             let mut status = agent_status::status(agent, previous_status, &screen);
             if previous.is_none()
                 && status == Status::Ready
+                && !self.handover_empty
                 && !agent_status::screen_identifies(agent, &screen)
             {
                 return None;
@@ -172,6 +259,33 @@ struct LaunchResult {
     size: (u16, u16),
     cwd: PathBuf,
     process: io::Result<TerminalSession>,
+}
+
+enum LaunchTarget {
+    Shell,
+    Resume(ResumeSession),
+    Agent {
+        agent: Agent,
+        codex_home: Option<PathBuf>,
+    },
+}
+
+struct SessionHandoverMeta {
+    from: u64,
+    generation: u32,
+    doc: PathBuf,
+}
+
+struct PendingLaunch {
+    project: usize,
+    codex_home: Option<PathBuf>,
+    handover: Option<SessionHandoverMeta>,
+}
+
+enum HandoverProgress {
+    Pending,
+    Changed,
+    Complete,
 }
 
 #[derive(Clone, Copy)]
@@ -213,7 +327,7 @@ pub struct State {
     pub project: Option<usize>,
     pub section: Section,
     pub sessions: Vec<Session>,
-    pending_launches: HashMap<u64, usize>,
+    pending_launches: HashMap<u64, PendingLaunch>,
     launch_sender: Sender<LaunchResult>,
     launch_receiver: Receiver<LaunchResult>,
     focus_on_launch: Option<u64>,
@@ -229,6 +343,9 @@ pub struct State {
     pub message_page: usize,
     pub message_detail: Option<(usize, usize)>,
     history_request: Latest<io::Result<HistorySnapshot>>,
+    pub history_deletion: Option<HistoryDeletion>,
+    pub history_delete_busy: bool,
+    history_delete_request: Latest<(PathBuf, io::Result<()>)>,
     history_fork_request: Latest<(HistoryResume, io::Result<PathBuf>)>,
     pub history_fork_busy: bool,
     recording_status: HashMap<PathBuf, RecordingStatus>,
@@ -238,6 +355,14 @@ pub struct State {
     recording_cli: Option<Result<PathBuf, String>>,
     catalog_request: Latest<io::Result<CatalogChange>>,
     pending_working_dirs: HashMap<PathBuf, Option<PathBuf>>,
+    pub handover_dialog: Option<HandoverDialog>,
+    pub handovers: Vec<HandoverJob>,
+    pub handover_fallback: Option<HandoverFallback>,
+    pub handover_doc_viewer: Option<HandoverDocViewer>,
+    next_handover_job: u64,
+    handover_worker_tx: Sender<HandoverWorkerResult>,
+    handover_worker_rx: Receiver<HandoverWorkerResult>,
+    handover_doc_request: Option<(u64, PathBuf)>,
     pub notice: Option<String>,
     waker: Option<Waker>,
 }
@@ -263,6 +388,7 @@ impl State {
             ),
         };
         let (launch_sender, launch_receiver) = mpsc::channel();
+        let (handover_worker_tx, handover_worker_rx) = mpsc::channel();
         Self {
             project: (!catalog.projects.is_empty()).then_some(0),
             catalog,
@@ -291,6 +417,9 @@ impl State {
             message_page: 0,
             message_detail: None,
             history_request: Latest::default(),
+            history_deletion: None,
+            history_delete_busy: false,
+            history_delete_request: Latest::default(),
             history_fork_request: Latest::default(),
             history_fork_busy: false,
             recording_status: HashMap::new(),
@@ -300,6 +429,14 @@ impl State {
             recording_cli: None,
             catalog_request: Latest::default(),
             pending_working_dirs: HashMap::new(),
+            handover_dialog: None,
+            handovers: Vec::new(),
+            handover_fallback: None,
+            handover_doc_viewer: None,
+            next_handover_job: 1,
+            handover_worker_tx,
+            handover_worker_rx,
+            handover_doc_request: None,
             notice,
             waker: None,
         }
@@ -307,6 +444,7 @@ impl State {
 
     pub fn setup(&mut self, waker: Waker) {
         self.history_request.set_waker(waker.clone());
+        self.history_delete_request.set_waker(waker.clone());
         self.history_fork_request.set_waker(waker.clone());
         self.recording_request.set_waker(waker.clone());
         self.catalog_request.set_waker(waker.clone());
@@ -340,6 +478,11 @@ impl State {
     #[cfg(test)]
     pub fn set_recording_status_for_test(&mut self, path: PathBuf, status: RecordingStatus) {
         self.recording_status.insert(path, status);
+    }
+
+    #[cfg(test)]
+    pub fn set_catalog_path_for_test(&mut self, path: Option<PathBuf>) {
+        self.catalog_path = path;
     }
 
     fn enqueue_recording(&mut self, path: PathBuf, force: bool) {
@@ -564,6 +707,16 @@ impl State {
             agent: None,
             display: TerminalDisplay::new(80, 24),
             process: None,
+            handover_from: None,
+            handover_generation: None,
+            handover_doc: None,
+            codex_home: None,
+            last_output_at: None,
+            pty_pending: false,
+            manual_input: 0,
+            handover_observed: None,
+            handover_empty: false,
+            handover_launch_failed: false,
             size: (80, 24),
             cwd,
             reported_cwd: None,
@@ -575,6 +728,41 @@ impl State {
         });
         self.selected_sessions.insert(project, id);
         id
+    }
+
+    #[cfg(test)]
+    pub fn set_handover_agent_for_test(&mut self, id: u64, agent: Agent, status: Status) {
+        let session = self.session_mut(id).expect("test session");
+        if session.process.is_none() {
+            let launch = powershell(None).unwrap();
+            let args = [
+                "-NoProfile".into(),
+                "-Command".into(),
+                "Start-Sleep -Seconds 60".into(),
+            ];
+            session.process = Some(
+                TerminalSession::spawn(
+                    &launch.program,
+                    &args,
+                    &std::env::current_dir().unwrap(),
+                    session.size.0,
+                    session.size.1,
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        session.agent = Some((agent, status));
+        session.detected = Some(agent);
+        session.display = TerminalDisplay::new(session.size.0, session.size.1);
+        session
+            .display
+            .process("OpenAI Codex\r\n› Ask anything\r\n".as_bytes());
+        session.handover_observed = Some(match status {
+            Status::Done => Status::Ready,
+            observed => observed,
+        });
+        session.handover_empty = matches!(status, Status::Ready | Status::Done);
     }
 
     fn change_catalog(
@@ -631,6 +819,7 @@ impl State {
 
     fn clear_history(&mut self) {
         self.history_request.cancel();
+        self.history_deletion = None;
         self.history = History::Empty;
         self.conversation = None;
         self.message_detail = None;
@@ -650,12 +839,78 @@ impl State {
             self.pump_recording_queue();
         }
         self.history = History::Loading;
+        self.history_deletion = None;
         self.conversation = None;
         self.history_page = 0;
         self.message_page = 0;
         self.message_detail = None;
+        let deletions = self.history_deletion_path();
         self.history_request
-            .request(path, |path| load_history(&path));
+            .request(path, move |path| load_history(&path, deletions.as_deref()));
+    }
+
+    fn history_deletion_path(&self) -> Option<PathBuf> {
+        Some(
+            self.catalog_path
+                .as_ref()?
+                .with_file_name("deleted-conversations.json"),
+        )
+    }
+
+    pub fn prepare_history_deletion(&self, index: usize) -> Option<HistoryDeletion> {
+        if self.section != Section::History
+            || self.history_delete_busy
+            || self.history_fork_busy
+            || self.catalog_path.is_none()
+        {
+            return None;
+        }
+        let project = self.catalog.projects.get(self.project?)?;
+        let History::Ready(snapshot) = &self.history else {
+            return None;
+        };
+        let conversation = snapshot.conversations.get(index)?;
+        Some(HistoryDeletion {
+            project_path: project.path.clone(),
+            agent: conversation.agent.clone(),
+            session_id: conversation.session_id.clone(),
+            title: conversation.title(),
+        })
+    }
+
+    pub fn ask_history_delete(&mut self, deletion: HistoryDeletion) {
+        if !self.history_delete_busy
+            && !self.history_fork_busy
+            && self.history_project(&deletion.project_path).is_some()
+            && let History::Ready(snapshot) = &self.history
+            && snapshot.conversations.iter().any(|conversation| {
+                conversation.agent == deletion.agent
+                    && conversation.session_id == deletion.session_id
+            })
+        {
+            self.history_deletion = Some(deletion);
+        }
+    }
+
+    pub fn confirm_history_delete(&mut self, _: &mut Tx) {
+        let Some(deletion) = self.history_deletion.take() else {
+            return;
+        };
+        let Some(path) = self.history_deletion_path() else {
+            return;
+        };
+        self.notice = None;
+        self.history_delete_busy = true;
+        self.history_delete_request
+            .request(deletion, move |deletion| {
+                let result = delete_conversation(
+                    &path,
+                    &deletion.project_path,
+                    deletion.agent,
+                    deletion.session_id,
+                );
+                (deletion.project_path, result)
+            });
     }
 
     pub fn prepare_history_resume(
@@ -690,27 +945,32 @@ impl State {
     }
 
     pub fn resume_history(&mut self, resume: HistoryResume, tx: &mut Tx) {
-        let Some(index) = self.history_project(&resume) else {
+        let Some(index) = self.history_project(&resume.project_path) else {
             return;
         };
         self.set_section(Section::Terminal, tx);
         self.collapsed_projects.remove(&index);
-        self.start_terminal(index, resume.cwd, Some(resume.session));
+        self.start_terminal(
+            index,
+            resume.cwd,
+            LaunchTarget::Resume(resume.session),
+            None,
+        );
     }
 
-    fn history_project(&self, resume: &HistoryResume) -> Option<usize> {
+    fn history_project(&self, path: &Path) -> Option<usize> {
         self.project.filter(|&index| {
             self.section == Section::History
                 && self
                     .catalog
                     .projects
                     .get(index)
-                    .is_some_and(|project| project.path == resume.project_path)
+                    .is_some_and(|project| project.path == path)
         })
     }
 
     pub fn fork_history(&mut self, resume: HistoryResume, profile: PathBuf) {
-        if self.history_fork_busy || self.history_project(&resume).is_none() {
+        if self.history_fork_busy || self.history_project(&resume.project_path).is_none() {
             return;
         }
         let Some(session) = resume.session.into_fork(profile) else {
@@ -758,23 +1018,41 @@ impl State {
             self.select_project(project, tx);
         }
         let cwd = self.catalog.projects[project].working_dir().to_owned();
-        self.start_terminal(project, cwd, None);
+        self.start_terminal(project, cwd, LaunchTarget::Shell, None);
     }
 
     pub fn launching(&self) -> usize {
         self.pending_launches.len()
     }
 
-    fn start_terminal(&mut self, project: usize, cwd: PathBuf, resume: Option<ResumeSession>) {
+    fn start_terminal(
+        &mut self,
+        project: usize,
+        cwd: PathBuf,
+        target: LaunchTarget,
+        handover: Option<SessionHandoverMeta>,
+    ) -> Option<u64> {
         let id = self.next_session;
         self.next_session += 1;
         let size = self.terminal_size.unwrap_or((100, 30));
         let sender = self.launch_sender.clone();
         let wake = self.waker.clone();
+        let codex_home = match &target {
+            LaunchTarget::Resume(session) => session.fork_target().map(|(path, _)| path.to_owned()),
+            LaunchTarget::Agent { codex_home, .. } => codex_home.clone(),
+            LaunchTarget::Shell => None,
+        };
         let worker = std::thread::Builder::new()
             .name("workbench-pty-launch".into())
             .spawn(move || {
-                let process = powershell(resume).and_then(|launch| {
+                let launch = match target {
+                    LaunchTarget::Shell => powershell(None),
+                    LaunchTarget::Resume(session) => powershell(Some(session)),
+                    LaunchTarget::Agent { agent, codex_home } => {
+                        powershell_for_agent(agent, codex_home)
+                    }
+                };
+                let process = launch.and_then(|launch| {
                     TerminalSession::spawn(
                         &launch.program,
                         &launch.args,
@@ -798,11 +1076,22 @@ impl State {
             });
         match worker {
             Ok(_) => {
-                self.pending_launches.insert(id, project);
+                self.pending_launches.insert(
+                    id,
+                    PendingLaunch {
+                        project,
+                        codex_home,
+                        handover,
+                    },
+                );
                 self.focus_on_launch = Some(id);
                 self.notice = None;
+                Some(id)
             }
-            Err(error) => self.notice = Some(format!("无法启动 PowerShell：{error}")),
+            Err(error) => {
+                self.notice = Some(format!("无法启动 PowerShell：{error}"));
+                None
+            }
         }
     }
 
@@ -813,7 +1102,12 @@ impl State {
             cwd,
             process,
         } = result;
-        let Some(project) = self.pending_launches.remove(&id) else {
+        let Some(PendingLaunch {
+            project,
+            codex_home,
+            handover,
+        }) = self.pending_launches.remove(&id)
+        else {
             return;
         };
         let requested_focus = self.focus_on_launch == Some(id);
@@ -827,12 +1121,26 @@ impl State {
                 }
                 process.watch_processes();
                 let index = self.sessions.partition_point(|session| session.id < id);
+                let (handover_from, handover_generation, handover_doc) = handover
+                    .map_or((None, None, None), |meta| {
+                        (Some(meta.from), Some(meta.generation), Some(meta.doc))
+                    });
                 let mut session = Session {
                     id,
                     project,
                     agent: None,
                     display: TerminalDisplay::new(size.0, size.1),
                     process: Some(process),
+                    handover_from,
+                    handover_generation,
+                    handover_doc,
+                    codex_home,
+                    last_output_at: None,
+                    pty_pending: false,
+                    manual_input: 0,
+                    handover_observed: None,
+                    handover_empty: false,
+                    handover_launch_failed: false,
                     size,
                     cwd: canonical_compatible_path(&cwd),
                     reported_cwd: None,
@@ -857,8 +1165,748 @@ impl State {
                     self.focus_terminal(tx);
                 }
             }
-            Err(error) => self.notice = Some(format!("无法启动 PowerShell：{error}")),
+            Err(error) => {
+                let reason = format!("无法启动 PowerShell：{error}");
+                if let Some(index) = self
+                    .handovers
+                    .iter()
+                    .position(|job| job.target_session_id == Some(id))
+                {
+                    let job = self.handovers.remove(index);
+                    self.fail_handover(job, reason);
+                } else {
+                    self.notice = Some(reason);
+                }
+            }
         }
+    }
+
+    pub fn can_handover_session(&self, id: u64) -> bool {
+        self.sessions
+            .iter()
+            .find(|session| session.id == id)
+            .is_some_and(|session| {
+                session
+                    .agent
+                    .is_some_and(|(agent, _)| session.handover_can_stage(agent))
+                    && self.catalog.projects.get(session.project).is_some()
+                    && !self
+                        .handovers
+                        .iter()
+                        .any(|job| job.source_session_id == id || job.target_session_id == Some(id))
+            })
+    }
+
+    pub fn open_handover_dialog(&mut self, id: u64) {
+        if self.can_handover_session(id)
+            && let Some((source_agent, _)) = self.session_mut(id).and_then(|session| session.agent)
+        {
+            self.handover_dialog = Some(HandoverDialog {
+                source_session_id: id,
+                source_agent,
+                target_agent: source_agent,
+                next_goal: TextEdit::default(),
+            });
+        }
+    }
+
+    pub fn set_handover_target(&mut self, agent: Agent) {
+        if let Some(dialog) = self.handover_dialog.as_mut() {
+            dialog.target_agent = agent;
+        }
+    }
+
+    pub fn confirm_handover(&mut self, tx: &mut Tx) {
+        let Some(dialog) = self.handover_dialog.take() else {
+            return;
+        };
+        if !self.can_handover_session(dialog.source_session_id) {
+            self.notice = Some("原会话当前无法交接，请等 Agent 就绪后重试。".into());
+            return;
+        }
+        let Some(session) = self.sessions.iter().find(|session| {
+            session.id == dialog.source_session_id
+                && session
+                    .agent
+                    .is_some_and(|(agent, _)| agent == dialog.source_agent)
+        }) else {
+            self.notice = Some("原会话中的 Agent 已切换，请重新发起交接。".into());
+            return;
+        };
+        let id = self.next_handover_job;
+        self.next_handover_job += 1;
+        let job = HandoverJob {
+            id,
+            source_session_id: session.id,
+            source_agent: dialog.source_agent,
+            target_agent: dialog.target_agent,
+            next_goal: dialog.next_goal.text.clone(),
+            project_root: self.catalog.projects[session.project].path.clone(),
+            cwd: session.working_dir().to_owned(),
+            nonce: generate_nonce(id),
+            generation: session.handover_generation.unwrap_or(1).saturating_add(1),
+            baseline_seq: None,
+            stage: HandoverStage::PreparingSource,
+            target_session_id: None,
+            summary: None,
+            document: None,
+            submit_retried: false,
+            deadline: Some(Instant::now() + SOURCE_START_TIMEOUT),
+            next_probe_at: None,
+            probe_in_flight: false,
+            blocked_since: None,
+            source_manual_input: session.manual_input,
+            target_manual_input: 0,
+            target_wait_deadline: None,
+        };
+        let task = HandoverTask::PrepareSource {
+            id,
+            project_root: job.project_root.clone(),
+            cwd: job.cwd.clone(),
+            agent: job.source_agent,
+        };
+        match self.run_handover_task(task) {
+            Ok(()) => {
+                self.select_session(job.source_session_id, tx);
+                self.notice = None;
+                self.handovers.push(job);
+                tx.wake_after(Duration::from_millis(100));
+            }
+            Err(error) => self.fail_handover(job, error.to_string()),
+        }
+    }
+
+    pub fn cancel_handover(&mut self, job_id: u64) {
+        if let Some(index) = self.handovers.iter().position(|job| job.id == job_id) {
+            let job = self.handovers.remove(index);
+            self.fail_handover(job, "交接已取消。".into());
+        }
+    }
+
+    pub fn handover_target_pending(&self, id: u64) -> bool {
+        self.handovers
+            .iter()
+            .any(|job| job.target_session_id == Some(id))
+    }
+
+    pub fn handover_banner(&self, job: &HandoverJob) -> (String, bool) {
+        let blocked = |id, agent| {
+            self.sessions
+                .iter()
+                .find(|session| session.id == id)
+                .is_some_and(|session| session.handover_blocked(agent))
+        };
+        job.status_banner(
+            blocked(job.source_session_id, job.source_agent),
+            job.target_session_id
+                .is_some_and(|id| blocked(id, job.target_agent)),
+        )
+    }
+
+    pub fn open_handover_doc(&mut self, id: u64) {
+        let Some(path) = self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .and_then(|session| session.handover_doc.clone())
+        else {
+            return;
+        };
+        match self.run_handover_task(HandoverTask::ReadDoc { path: path.clone() }) {
+            Ok(()) => self.handover_doc_request = Some((id, path)),
+            Err(error) => self.notice = Some(format!("无法打开交接文档：{error}")),
+        }
+    }
+
+    pub fn open_handover_fallback(&mut self) {
+        if let Some(fallback) = &self.handover_fallback {
+            self.handover_doc_request = None;
+            self.handover_doc_viewer = Some(HandoverDocViewer {
+                title: "阶段交接摘要".into(),
+                path: fallback
+                    .document
+                    .as_ref()
+                    .map_or_else(PathBuf::new, |doc| doc.path.clone()),
+                content: fallback.summary.clone(),
+            });
+        }
+    }
+
+    fn run_handover_task(&self, task: HandoverTask) -> io::Result<()> {
+        let sender = self.handover_worker_tx.clone();
+        let wake = self.waker.clone();
+        std::thread::Builder::new()
+            .name("workbench-handover".into())
+            .spawn(move || {
+                if sender.send(task.run()).is_ok()
+                    && let Some(wake) = wake
+                {
+                    wake();
+                }
+            })
+            .map(|_| ())
+    }
+
+    fn fail_handover(&mut self, job: HandoverJob, reason: String) {
+        if let Some(id) = job.target_session_id {
+            self.pending_launches.remove(&id);
+            if self.focus_on_launch == Some(id) {
+                self.focus_on_launch = None;
+            }
+            if let Some(session) = self.session_mut(id) {
+                session.handover_from = None;
+                session.handover_generation = None;
+            }
+        }
+        self.notice = Some(reason.clone());
+        if let Some(summary) = job.summary {
+            self.handover_fallback = Some(HandoverFallback {
+                source_session_id: job.source_session_id,
+                project_root: job.project_root,
+                reason,
+                summary,
+                document: job.document,
+            });
+        }
+    }
+
+    fn stop_handover_for_session(&mut self, id: u64) {
+        if self
+            .handover_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.source_session_id == id)
+        {
+            self.handover_dialog = None;
+        }
+        if self
+            .handover_doc_request
+            .as_ref()
+            .is_some_and(|(session_id, _)| *session_id == id)
+        {
+            self.handover_doc_request = None;
+        }
+        while let Some(index) = self
+            .handovers
+            .iter()
+            .position(|job| job.source_session_id == id || job.target_session_id == Some(id))
+        {
+            let job = self.handovers.remove(index);
+            self.fail_handover(job, "交接终端已关闭或退出。".into());
+        }
+    }
+
+    fn stop_handovers_for_project(&mut self, project: usize) {
+        let sessions = self
+            .sessions
+            .iter()
+            .filter(|session| session.project == project)
+            .map(|session| session.id)
+            .collect::<Vec<_>>();
+        for id in sessions {
+            self.stop_handover_for_session(id);
+        }
+    }
+
+    fn receive_handover_result(&mut self, result: HandoverWorkerResult) -> bool {
+        let id = match &result {
+            HandoverWorkerResult::SourcePrepared { id, .. }
+            | HandoverWorkerResult::ProbeFinished { id, .. }
+            | HandoverWorkerResult::DocBuilt { id, .. } => *id,
+            HandoverWorkerResult::DocRead { path, .. } => {
+                if self
+                    .handover_doc_request
+                    .as_ref()
+                    .is_none_or(|(_, requested)| requested != path)
+                {
+                    return false;
+                }
+                self.handover_doc_request = None;
+                if let HandoverWorkerResult::DocRead { result, .. } = result {
+                    match result {
+                        Ok(doc) => self.handover_doc_viewer = Some(doc),
+                        Err(error) => self.notice = Some(format!("无法打开交接文档：{error}")),
+                    }
+                }
+                return true;
+            }
+        };
+        let Some(index) = self.handovers.iter().position(|job| job.id == id) else {
+            return false;
+        };
+        let job = &mut self.handovers[index];
+        let failure = match result {
+            HandoverWorkerResult::SourcePrepared { baseline_seq, .. } => {
+                job.baseline_seq = Some(baseline_seq);
+                None
+            }
+            HandoverWorkerResult::ProbeFinished { outcome, .. } => {
+                job.probe_in_flight = false;
+                if job.summary.is_some() {
+                    return false;
+                }
+                match outcome {
+                    HandoverProbeOutcome::Ready(summary) => match validate_summary(&summary) {
+                        Ok(summary) => {
+                            job.summary = Some(summary);
+                            None
+                        }
+                        Err(error) => Some(error.to_owned()),
+                    },
+                    HandoverProbeOutcome::Pending => return false,
+                }
+            }
+            HandoverWorkerResult::DocBuilt { result, .. } => match result {
+                Ok(doc) => {
+                    job.document = Some(doc);
+                    None
+                }
+                Err(error) => Some(format!("无法保存交接文档：{error}")),
+            },
+            HandoverWorkerResult::DocRead { .. } => unreachable!("document handled above"),
+        };
+        if let Some(reason) = failure {
+            let job = self.handovers.remove(index);
+            self.fail_handover(job, reason);
+        }
+        true
+    }
+
+    fn probe_handover_summary(&self, job: &mut HandoverJob, now: Instant) -> io::Result<()> {
+        if !project_context::RECORDING_AGENTS.contains(&job.source_agent.history_key())
+            || job.summary.is_some()
+            || job.probe_in_flight
+            || job.next_probe_at.is_some_and(|at| now < at)
+        {
+            return Ok(());
+        }
+        self.run_handover_task(HandoverTask::ProbeLedger {
+            id: job.id,
+            project_root: job.project_root.clone(),
+            cwd: job.cwd.clone(),
+            agent: job.source_agent,
+            nonce: job.nonce.clone(),
+            baseline_seq: job.baseline_seq.expect("source prompt already prepared"),
+            include_native: matches!(job.stage, HandoverStage::ExtractingSummary),
+        })?;
+        job.probe_in_flight = true;
+        job.next_probe_at = Some(now + HANDOVER_PROBE_INTERVAL);
+        Ok(())
+    }
+
+    fn build_handover_document(&self, job: &mut HandoverJob) -> io::Result<()> {
+        self.run_handover_task(HandoverTask::BuildDoc {
+            id: job.id,
+            project_root: job.project_root.clone(),
+            cwd: job.cwd.clone(),
+            source_session_id: job.source_session_id,
+            source_agent: job.source_agent,
+            target_agent: job.target_agent,
+            next_goal: job.next_goal.clone(),
+            summary: job.summary.clone().expect("handover summary ready"),
+        })?;
+        job.stage = HandoverStage::BuildingHandoverDoc;
+        job.deadline = None;
+        Ok(())
+    }
+
+    fn advance_handover(
+        &mut self,
+        job: &mut HandoverJob,
+        now: Instant,
+        tx: &mut Tx,
+    ) -> Result<HandoverProgress, String> {
+        let Some(source_index) = self
+            .sessions
+            .iter()
+            .position(|session| session.id == job.source_session_id)
+        else {
+            return Err("原会话已关闭。".into());
+        };
+        let source = &self.sessions[source_index];
+        let project = source.project;
+        if source.process.is_none()
+            || source.detected != Some(job.source_agent)
+            || source
+                .agent
+                .is_none_or(|(agent, _)| agent != job.source_agent)
+        {
+            return Err("原会话中的 Agent 已退出或切换。".into());
+        }
+        if self
+            .catalog
+            .projects
+            .get(project)
+            .is_none_or(|entry| !same_path(&entry.path, &job.project_root))
+            || !same_path(source.working_dir(), &job.cwd)
+        {
+            return Err("原会话的项目或工作目录已变更。".into());
+        }
+        let target_index = job
+            .target_session_id
+            .and_then(|id| self.sessions.iter().position(|session| session.id == id));
+        let target = target_index.map(|index| &self.sessions[index]);
+        if let Some(target) = target {
+            if target.project != project || !same_path(target.working_dir(), &job.cwd) {
+                return Err("新会话的项目或工作目录已变更。".into());
+            }
+            if target.process.is_none() {
+                return Err("新会话终端已退出。".into());
+            }
+            if target.handover_launch_failed {
+                return Err(format!(
+                    "未找到 {}，请确认已安装并加入 PATH。",
+                    job.target_agent.label()
+                ));
+            }
+        }
+        if matches!(job.stage, HandoverStage::LaunchingTarget) && target.is_some() {
+            job.stage = HandoverStage::WaitingTargetReady { ready_since: None };
+            job.deadline = Some(now + TARGET_READY_TIMEOUT);
+            job.target_wait_deadline = Some(now + TARGET_BLOCKED_TIMEOUT);
+            return Ok(HandoverProgress::Changed);
+        }
+        let target_blocked =
+            target.is_some_and(|session| session.handover_blocked(job.target_agent));
+        if source.handover_blocked(job.source_agent) || target_blocked {
+            job.blocked_since.get_or_insert(now);
+            if let Some(limit) = job.target_wait_deadline {
+                if now >= limit {
+                    return Err("新会话等待人工确认超时。".into());
+                }
+                job.deadline = Some(limit);
+            }
+            if let HandoverStage::WaitingTargetReady {
+                ref mut ready_since,
+            } = job.stage
+            {
+                *ready_since = None;
+                if target_blocked {
+                    job.target_manual_input = target.expect("blocked target session").manual_input;
+                }
+            }
+            return Ok(HandoverProgress::Pending);
+        }
+        if let Some(blocked_since) = job.blocked_since.take() {
+            if let Some(deadline) = job.deadline.as_mut() {
+                *deadline = job
+                    .target_wait_deadline
+                    .unwrap_or(*deadline + now.duration_since(blocked_since));
+            }
+            if matches!(job.stage, HandoverStage::WaitingTargetReady { .. })
+                && let Some(target) = target
+            {
+                job.target_manual_input = target.manual_input;
+            }
+            if matches!(job.stage, HandoverStage::PreparingSource) {
+                job.source_manual_input = source.manual_input;
+            }
+        }
+        let timed_out = job.deadline.is_some_and(|deadline| now >= deadline);
+        let input_error = |error| format!("无法向交接终端写入：{error}");
+
+        match job.stage {
+            HandoverStage::PreparingSource => {
+                if timed_out {
+                    return Err("原会话准备交接超时。".into());
+                }
+                if source.manual_input != job.source_manual_input {
+                    return Err("原会话在交接开始前收到了其他输入。".into());
+                }
+                if job.baseline_seq.is_some() && source.handover_can_stage(job.source_agent) {
+                    self.sessions[source_index]
+                        .write_handover(
+                            job.source_agent,
+                            build_handover_prompt(&job.nonce).into_bytes(),
+                        )
+                        .map_err(input_error)?;
+                    job.stage = HandoverStage::SendingSourcePrompt {
+                        send_enter_at: now + Duration::from_millis(120),
+                    };
+                    job.deadline = Some(now + SOURCE_START_TIMEOUT);
+                    return Ok(HandoverProgress::Changed);
+                }
+            }
+            HandoverStage::SendingSourcePrompt { send_enter_at } => {
+                if timed_out {
+                    return Err("原会话输入框未就绪，交接提示词未提交。".into());
+                }
+                if now >= send_enter_at && source.handover_can_submit(job.source_agent) {
+                    let source = &mut self.sessions[source_index];
+                    if source.manual_input != job.source_manual_input {
+                        return Err("原会话输入已变更，交接提示词未自动提交。".into());
+                    }
+                    if !agent_status::handover_composer_has(
+                        job.source_agent,
+                        &source.display.live_screen(),
+                        &job.nonce,
+                    ) {
+                        return Ok(HandoverProgress::Pending);
+                    }
+                    source
+                        .write_handover(job.source_agent, b"\r".to_vec())
+                        .map_err(input_error)?;
+                    job.stage = HandoverStage::WaitingSourceStart;
+                    job.deadline = Some(now + SOURCE_START_TIMEOUT);
+                    return Ok(HandoverProgress::Changed);
+                }
+            }
+            HandoverStage::WaitingSourceStart => {
+                if let Some(progress) = self.try_build_handover_document(job)? {
+                    return Ok(progress);
+                }
+                if source.agent == Some((job.source_agent, Status::Working)) {
+                    job.stage = HandoverStage::WaitingSourceFinish;
+                    job.deadline = Some(now + SOURCE_FINISH_TIMEOUT);
+                    return Ok(HandoverProgress::Changed);
+                }
+                if let Some(summary) =
+                    self.sessions[source_index].handover_screen_summary(&job.nonce, now)
+                {
+                    job.summary = Some(validate_summary(&summary).map_err(str::to_owned)?);
+                    return self
+                        .try_build_handover_document(job)
+                        .map(|result| result.expect("screen summary supplied"));
+                }
+                if timed_out {
+                    return Err("原会话未响应交接提示词。".into());
+                }
+                self.probe_handover_summary(job, now)
+                    .map_err(|error| format!("无法读取交接摘要：{error}"))?;
+                if !job.submit_retried
+                    && job
+                        .deadline
+                        .is_some_and(|deadline| now + Duration::from_secs(7) >= deadline)
+                    && let source = &mut self.sessions[source_index]
+                    && source.manual_input == job.source_manual_input
+                    && source.handover_can_submit(job.source_agent)
+                    && agent_status::handover_composer_has(
+                        job.source_agent,
+                        &source.display.live_screen(),
+                        &job.nonce,
+                    )
+                {
+                    source
+                        .write_handover(job.source_agent, b"\r".to_vec())
+                        .map_err(input_error)?;
+                    job.submit_retried = true;
+                }
+            }
+            HandoverStage::WaitingSourceFinish => {
+                if source.handover_can_submit(job.source_agent) {
+                    job.stage = HandoverStage::ExtractingSummary;
+                    job.deadline = Some(
+                        now + if project_context::RECORDING_AGENTS
+                            .contains(&job.source_agent.history_key())
+                        {
+                            LEDGER_GRACE
+                        } else {
+                            Duration::ZERO
+                        },
+                    );
+                    job.next_probe_at = None;
+                    return Ok(HandoverProgress::Changed);
+                }
+                if timed_out {
+                    return Err("原会话生成交接摘要超时。".into());
+                }
+            }
+            HandoverStage::ExtractingSummary => {
+                if let Some(progress) = self.try_build_handover_document(job)? {
+                    return Ok(progress);
+                }
+                if !timed_out {
+                    self.probe_handover_summary(job, now)
+                        .map_err(|error| format!("无法读取交接摘要：{error}"))?;
+                } else if let source = &mut self.sessions[source_index]
+                    && !source.pty_pending
+                    && source
+                        .last_output_at
+                        .is_some_and(|last| now.duration_since(last) >= HANDOVER_SCREEN_QUIET)
+                {
+                    let summary = source
+                        .handover_screen_summary(&job.nonce, now)
+                        .ok_or_else(|| "未找到本轮交接摘要，请检查原会话回复后重试。".to_owned())?;
+                    job.summary = Some(validate_summary(&summary).map_err(str::to_owned)?);
+                    return self
+                        .try_build_handover_document(job)
+                        .map(|result| result.expect("screen summary supplied"));
+                } else if job
+                    .deadline
+                    .is_some_and(|deadline| now.duration_since(deadline) >= Duration::from_secs(3))
+                {
+                    return Err("原会话输出尚未稳定，未能提取交接摘要。".into());
+                }
+            }
+            HandoverStage::BuildingHandoverDoc => {
+                if let Some(doc) = &job.document {
+                    let codex_home = match (job.source_agent, job.target_agent) {
+                        (Agent::Codex, Agent::Codex) => source.codex_home.clone(),
+                        _ => None,
+                    };
+                    if self.project != Some(project) || self.section != Section::Terminal {
+                        self.section = Section::Terminal;
+                        self.select_project(project, tx);
+                    }
+                    self.collapsed_projects.remove(&project);
+                    let id = self
+                        .start_terminal(
+                            project,
+                            job.cwd.clone(),
+                            LaunchTarget::Agent {
+                                agent: job.target_agent,
+                                codex_home,
+                            },
+                            Some(SessionHandoverMeta {
+                                from: job.source_session_id,
+                                generation: job.generation,
+                                doc: doc.path.clone(),
+                            }),
+                        )
+                        .ok_or_else(|| {
+                            self.notice
+                                .clone()
+                                .unwrap_or_else(|| "无法启动新会话。".into())
+                        })?;
+                    job.target_session_id = Some(id);
+                    job.stage = HandoverStage::LaunchingTarget;
+                    job.deadline = Some(now + TARGET_LAUNCH_TIMEOUT);
+                    return Ok(HandoverProgress::Changed);
+                }
+            }
+            HandoverStage::LaunchingTarget => {
+                if timed_out {
+                    return Err("启动新会话超时。".into());
+                }
+            }
+            HandoverStage::WaitingTargetReady {
+                ref mut ready_since,
+            } => {
+                if timed_out {
+                    return Err(format!(
+                        "{} 启动后未进入就绪状态。",
+                        job.target_agent.label()
+                    ));
+                }
+                let Some(target) = target else {
+                    return Err("新会话已关闭。".into());
+                };
+                if target.agent == Some((job.target_agent, Status::Ready))
+                    && target.handover_can_stage(job.target_agent)
+                {
+                    let since = *ready_since.get_or_insert(now);
+                    if now.duration_since(since) >= Duration::from_millis(500) {
+                        if target.manual_input != job.target_manual_input {
+                            return Err("新会话已有其他输入，交接引导未自动发送。".into());
+                        }
+                        let line = build_target_delivery_line(
+                            &job.document.as_ref().expect("handover document ready").path,
+                            &job.next_goal,
+                        );
+                        self.sessions[target_index.expect("target session ready")]
+                            .write_handover(job.target_agent, line.into_bytes())
+                            .map_err(input_error)?;
+                        job.stage = HandoverStage::SubmittingTarget {
+                            send_enter_at: now + Duration::from_millis(150),
+                        };
+                        return Ok(HandoverProgress::Changed);
+                    }
+                } else {
+                    *ready_since = None;
+                }
+            }
+            HandoverStage::SubmittingTarget { send_enter_at } => {
+                if timed_out {
+                    return Err("新会话输入框未就绪，交接引导未自动提交。".into());
+                }
+                if now >= send_enter_at
+                    && let Some(index) = target_index
+                {
+                    let target = &mut self.sessions[index];
+                    if target.handover_can_submit(job.target_agent) {
+                        if target.manual_input != job.target_manual_input {
+                            return Err("新会话输入已变更，交接引导未自动提交。".into());
+                        }
+                        let filename = job
+                            .document
+                            .as_ref()
+                            .and_then(|doc| doc.path.file_name())
+                            .and_then(|name| name.to_str())
+                            .expect("handover document filename");
+                        if !agent_status::handover_composer_has(
+                            job.target_agent,
+                            &target.display.live_screen(),
+                            filename,
+                        ) {
+                            return Ok(HandoverProgress::Pending);
+                        }
+                        target
+                            .write_handover(job.target_agent, b"\r".to_vec())
+                            .map_err(input_error)?;
+                        let id = target.id;
+                        self.select_session(id, tx);
+                        return Ok(HandoverProgress::Complete);
+                    }
+                }
+            }
+        }
+        Ok(HandoverProgress::Pending)
+    }
+
+    fn try_build_handover_document(
+        &self,
+        job: &mut HandoverJob,
+    ) -> Result<Option<HandoverProgress>, String> {
+        if job.summary.is_none() {
+            return Ok(None);
+        }
+        self.build_handover_document(job)
+            .map_err(|error| format!("无法保存交接文档：{error}"))?;
+        Ok(Some(HandoverProgress::Changed))
+    }
+
+    fn poll_handovers(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        while let Ok(result) = self.handover_worker_rx.try_recv() {
+            changed |= self.receive_handover_result(result);
+        }
+        let now = Instant::now();
+        for mut job in std::mem::take(&mut self.handovers) {
+            let was_blocked = job.blocked_since.is_some();
+            match self.advance_handover(&mut job, now, tx) {
+                Ok(HandoverProgress::Pending) => {
+                    changed |= was_blocked != job.blocked_since.is_some();
+                    self.handovers.push(job);
+                }
+                Ok(HandoverProgress::Changed) => {
+                    changed = true;
+                    self.handovers.push(job);
+                }
+                Ok(HandoverProgress::Complete) => changed = true,
+                Err(reason) => {
+                    self.fail_handover(job, reason);
+                    changed = true;
+                }
+            }
+        }
+        if !self.handovers.is_empty() {
+            let delay = self
+                .handovers
+                .iter()
+                .fold(Duration::from_millis(100), |delay, job| {
+                    let send_at = match job.stage {
+                        HandoverStage::SendingSourcePrompt { send_enter_at }
+                        | HandoverStage::SubmittingTarget { send_enter_at } => send_enter_at,
+                        _ => return delay,
+                    };
+                    if send_at > now {
+                        delay.min(send_at - now)
+                    } else {
+                        delay
+                    }
+                });
+            tx.wake_after(delay);
+        }
+        changed
     }
 
     pub fn select_session(&mut self, id: u64, tx: &mut Tx) {
@@ -911,6 +1959,7 @@ impl State {
                 if self.project == Some(index) {
                     self.cancel_history_fork();
                 }
+                self.stop_handovers_for_project(index);
                 self.closing = None;
                 let path = self.catalog.projects[index].path.clone();
                 self.change_catalog(move |catalog| {
@@ -928,6 +1977,7 @@ impl State {
             return;
         };
         let project = self.sessions.remove(index).project;
+        self.stop_handover_for_session(id);
         if matches!(self.closing, Some(CloseTarget::Terminal(target)) if target == id) {
             self.closing = None;
         }
@@ -971,6 +2021,7 @@ impl State {
     }
 
     fn close_project(&mut self, removed: usize, tx: &mut Tx) {
+        self.stop_handovers_for_project(removed);
         let removed_project = self.catalog.projects.remove(removed);
         self.recording_status.remove(&removed_project.path);
         self.recording_queue
@@ -982,11 +2033,11 @@ impl State {
             session.project = index;
             true
         });
-        self.pending_launches.retain(|_, project| {
-            let Some(index) = after_removal(*project, removed) else {
+        self.pending_launches.retain(|_, launch| {
+            let Some(index) = after_removal(launch.project, removed) else {
                 return false;
             };
-            *project = index;
+            launch.project = index;
             true
         });
         self.focus_on_launch = self
@@ -1038,8 +2089,12 @@ impl State {
             && matches!(bytes.as_slice(), b"\r" | b"\n");
         if let Err(error) = process.write(bytes) {
             self.notice = Some(format!("终端输入失败：{error}"));
-        } else if submitted {
-            session.display.note_codex_submit();
+        } else {
+            session.manual_input = session.manual_input.wrapping_add(1);
+            session.handover_empty = false;
+            if submitted {
+                session.display.note_codex_submit();
+            }
         }
     }
 
@@ -1126,7 +2181,7 @@ impl State {
                             self.section = Section::Terminal;
                             self.collapsed_projects.remove(&index);
                             self.select_project(index, tx);
-                            self.start_terminal(index, imported_path, None);
+                            self.start_terminal(index, imported_path, LaunchTarget::Shell, None);
                         }
                         ImportAction::MigrateSession(session_id) => {
                             let still_matches = self
@@ -1155,6 +2210,15 @@ impl State {
                 Ok(CatalogChange::Closed(index)) => self.close_project(index, tx),
                 Ok(CatalogChange::WorkingDirsSaved) => {}
                 Err(error) => self.notice = Some(error.to_string()),
+            }
+            changed = true;
+        }
+        if let Some((path, result)) = self.history_delete_request.take() {
+            self.history_delete_busy = false;
+            match result {
+                Ok(()) if self.history_project(&path).is_some() => self.refresh_history(),
+                Ok(()) => {}
+                Err(error) => self.notice = Some(format!("无法删除对话记录：{error}")),
             }
             changed = true;
         }
@@ -1190,7 +2254,7 @@ impl State {
         }
         if let Some((mut resume, checked)) = self.history_fork_request.take() {
             self.history_fork_busy = false;
-            if self.history_project(&resume).is_some() {
+            if self.history_project(&resume.project_path).is_some() {
                 match checked {
                     Ok(program) => {
                         resume.session.set_checked_program(program);
@@ -1207,7 +2271,7 @@ impl State {
         let visible = (self.section == Section::Terminal)
             .then(|| self.selected_session().map(|session| session.id))
             .flatten();
-        let mut terminal_exited = false;
+        let mut exited_sessions = Vec::new();
         for session in &mut self.sessions {
             let Some(process) = &session.process else {
                 continue;
@@ -1222,6 +2286,7 @@ impl State {
                 match process.try_recv() {
                     Ok(TerminalEvent::Output(bytes)) => {
                         session.display.process(&bytes);
+                        session.last_output_at = Some(Instant::now());
                         output = true;
                     }
                     Ok(TerminalEvent::Processes(processes)) => {
@@ -1235,7 +2300,7 @@ impl State {
                         session.exited = true;
                         processes_changed = true;
                         exited = true;
-                        terminal_exited = true;
+                        exited_sessions.push(session.id);
                         drained = true;
                         changed = true;
                         break;
@@ -1246,6 +2311,7 @@ impl State {
                     }
                 }
             }
+            session.pty_pending = !drained;
             if !drained {
                 tx.wake_after(Duration::from_millis(1));
             }
@@ -1259,6 +2325,10 @@ impl State {
                 changed |= commands_changed && visible == Some(session.id);
             }
             if output {
+                if session.handover_from.is_some() && session.agent.is_none() {
+                    session.handover_launch_failed =
+                        session.display.live_screen().contains(AGENT_LAUNCH_FAILED);
+                }
                 let project = &mut self.catalog.projects[session.project];
                 let (cwd_changed, project_dir_changed) = session.update_working_dir(project);
                 if cwd_changed {
@@ -1278,7 +2348,10 @@ impl State {
                 changed = true;
             }
         }
-        if terminal_exited {
+        if !exited_sessions.is_empty() {
+            for id in exited_sessions {
+                self.stop_handover_for_session(id);
+            }
             self.prune_exited_terminals(visible, tx);
         }
         if !self.catalog_busy
@@ -1294,7 +2367,7 @@ impl State {
             });
             changed = true;
         }
-        changed
+        changed | self.poll_handovers(tx)
     }
 }
 
@@ -1302,6 +2375,186 @@ impl State {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    fn handover_fixture() -> (State, HandoverJob) {
+        let mut state = State::open();
+        state.catalog.projects = vec![Project {
+            path: std::env::current_dir().unwrap(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        state.catalog_path = None;
+        let source = state.add_session_for_test(0, state.catalog.projects[0].path.clone(), None);
+        state.set_handover_agent_for_test(source, Agent::Codex, Status::Done);
+        state.open_handover_dialog(source);
+        state.confirm_handover(&mut Tx::default());
+        let mut job = state.handovers.pop().expect("test handover");
+        job.baseline_seq = Some(0);
+        (state, job)
+    }
+
+    #[test]
+    fn handover_recognizes_a_resumed_agent_after_its_banner_scrolls_off() {
+        let mut state = State::open();
+        let path = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: path.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        let id = state.add_session_for_test(0, path, None);
+        let session = state.session_mut(id).unwrap();
+        session.detected = Some(Agent::Antigravity);
+        session.display.process(
+            "既有长对话\r\n────────────────\r\n>\r\n────────────────\r\n? for shortcuts\r\n"
+                .as_bytes(),
+        );
+
+        assert!(session.observe_agent());
+        assert_eq!(session.agent, Some((Agent::Antigravity, Status::Ready)));
+    }
+
+    #[test]
+    fn handover_waits_for_this_turn_and_pauses_while_source_is_blocked() {
+        let (mut state, mut job) = handover_fixture();
+        let now = Instant::now();
+        let mut tx = Tx::default();
+        job.stage = HandoverStage::WaitingSourceStart;
+        job.deadline = Some(now + SOURCE_START_TIMEOUT);
+        job.next_probe_at = job.deadline;
+        assert!(matches!(
+            state.advance_handover(&mut job, now, &mut tx),
+            Ok(HandoverProgress::Pending)
+        ));
+        assert!(matches!(job.stage, HandoverStage::WaitingSourceStart));
+
+        state.set_handover_agent_for_test(job.source_session_id, Agent::Codex, Status::Working);
+        assert!(matches!(
+            state.advance_handover(&mut job, now, &mut tx),
+            Ok(HandoverProgress::Changed)
+        ));
+        assert!(matches!(job.stage, HandoverStage::WaitingSourceFinish));
+
+        state.set_handover_agent_for_test(job.source_session_id, Agent::Codex, Status::Blocked);
+        assert!(matches!(
+            state.advance_handover(&mut job, now, &mut tx),
+            Ok(HandoverProgress::Pending)
+        ));
+        let later = now + SOURCE_FINISH_TIMEOUT + Duration::from_secs(5);
+        assert!(matches!(
+            state.advance_handover(&mut job, later, &mut tx),
+            Ok(HandoverProgress::Pending)
+        ));
+        assert!(state.handover_banner(&job).1);
+
+        state.set_handover_agent_for_test(job.source_session_id, Agent::Codex, Status::Done);
+        assert!(matches!(
+            state.advance_handover(&mut job, later, &mut tx),
+            Ok(HandoverProgress::Changed)
+        ));
+        assert!(matches!(job.stage, HandoverStage::ExtractingSummary));
+        assert_eq!(job.deadline, Some(later + LEDGER_GRACE));
+    }
+
+    #[test]
+    fn handover_keeps_the_assigned_project_and_current_working_directory() {
+        let (mut state, job) = handover_fixture();
+        let catalog_root = job.project_root.join("assigned-project");
+        state.catalog.projects[0].path = catalog_root.clone();
+        assert!(!state.catalog.projects[0].contains_path(&job.cwd));
+
+        state.open_handover_dialog(job.source_session_id);
+        state.confirm_handover(&mut Tx::default());
+        let pending = state
+            .handovers
+            .pop()
+            .expect("handover from an external directory");
+        assert_eq!(pending.project_root, catalog_root);
+        assert_eq!(pending.cwd, job.cwd);
+    }
+
+    #[test]
+    fn handover_rejects_a_changed_target_draft_after_an_approval_gate() {
+        let (mut state, mut job) = handover_fixture();
+        let target = state.add_session_for_test(0, job.cwd.clone(), None);
+        let mut tx = Tx::default();
+        let now = Instant::now();
+        job.target_session_id = Some(target);
+        job.document = Some(HandoverDocViewer {
+            title: "交接文档".into(),
+            path: job.cwd.join("handover-0-1.md"),
+            content: "摘要正文".into(),
+        });
+        job.stage = HandoverStage::SubmittingTarget { send_enter_at: now };
+        job.deadline = Some(now + TARGET_READY_TIMEOUT);
+        job.target_wait_deadline = Some(now + TARGET_BLOCKED_TIMEOUT);
+
+        state.set_handover_agent_for_test(target, Agent::Codex, Status::Blocked);
+        assert!(matches!(
+            state.advance_handover(&mut job, now, &mut tx),
+            Ok(HandoverProgress::Pending)
+        ));
+        assert!(state.handover_banner(&job).1);
+        assert_eq!(job.deadline, job.target_wait_deadline);
+
+        state.set_handover_agent_for_test(target, Agent::Codex, Status::Ready);
+        let session = state.session_mut(target).unwrap();
+        session.manual_input = 1;
+        session.display.process(
+            "\x1b[2J\x1b[H› 请先读取交接文档 \"handover-0-1.md\" changed\r\n? for shortcuts"
+                .as_bytes(),
+        );
+        let reason = state
+            .advance_handover(&mut job, now, &mut tx)
+            .err()
+            .unwrap();
+        assert!(reason.contains("输入已变更"));
+        assert!(!state.handover_banner(&job).1);
+    }
+
+    #[test]
+    fn handover_cancellation_retains_summary_and_ignores_late_launch() {
+        let (mut state, mut job) = handover_fixture();
+        let target = state.next_session;
+        job.target_session_id = Some(target);
+        job.summary = Some("当前阶段已完成，下一阶段补齐自动化验证。".into());
+        state.pending_launches.insert(
+            target,
+            PendingLaunch {
+                project: 0,
+                codex_home: None,
+                handover: None,
+            },
+        );
+        state.focus_on_launch = Some(target);
+        let id = job.id;
+        let cwd = job.cwd.clone();
+        state.handovers.push(job);
+        state.cancel_handover(id);
+        assert!(state.handovers.is_empty());
+        assert!(!state.pending_launches.contains_key(&target));
+        assert_eq!(state.focus_on_launch, None);
+
+        state.finish_launch(
+            LaunchResult {
+                id: target,
+                size: (80, 24),
+                cwd,
+                process: Err(io::Error::other("late result")),
+            },
+            &mut Tx::default(),
+        );
+        assert_eq!(state.notice.as_deref(), Some("交接已取消。"));
+        state.open_handover_fallback();
+        assert!(
+            state
+                .handover_doc_viewer
+                .unwrap()
+                .content
+                .contains("下一阶段")
+        );
+    }
 
     #[test]
     fn masked_shell_input_stays_out_of_the_conversation_list() {
@@ -1332,7 +2585,7 @@ mod tests {
             working_dir: None,
         }];
         state.project = Some(0);
-        state.start_terminal(0, cwd, None);
+        state.start_terminal(0, cwd, LaunchTarget::Shell, None);
         wait_for(&mut state, |display| display.prompt_epoch() > 0);
         state.input(
             1,
@@ -1383,6 +2636,16 @@ mod tests {
                 agent: None,
                 display: TerminalDisplay::new(80, 24),
                 process: None,
+                handover_from: None,
+                handover_generation: None,
+                handover_doc: None,
+                codex_home: None,
+                last_output_at: None,
+                pty_pending: false,
+                manual_input: 0,
+                handover_observed: None,
+                handover_empty: false,
+                handover_launch_failed: false,
                 size: (80, 24),
                 cwd: cwd.clone(),
                 reported_cwd: None,
@@ -1426,6 +2689,16 @@ mod tests {
                 agent: None,
                 display: TerminalDisplay::new(80, 24),
                 process: None,
+                handover_from: None,
+                handover_generation: None,
+                handover_doc: None,
+                codex_home: None,
+                last_output_at: None,
+                pty_pending: false,
+                manual_input: 0,
+                handover_observed: None,
+                handover_empty: false,
+                handover_launch_failed: false,
                 size: (80, 24),
                 cwd: path.clone(),
                 reported_cwd: None,
@@ -1558,6 +2831,16 @@ mod tests {
             agent: None,
             display: TerminalDisplay::new(80, 24),
             process: None,
+            handover_from: None,
+            handover_generation: None,
+            handover_doc: None,
+            codex_home: None,
+            last_output_at: None,
+            pty_pending: false,
+            manual_input: 0,
+            handover_observed: None,
+            handover_empty: false,
+            handover_launch_failed: false,
             size: (80, 24),
             cwd: root.clone(),
             reported_cwd: None,
@@ -1749,7 +3032,19 @@ mod tests {
         state.project = Some(2);
         state.selected_sessions = HashMap::from([(0, 5), (1, 6), (2, 7)]);
         state.collapsed_projects = HashSet::from([0, 1, 2]);
-        state.pending_launches = HashMap::from([(8, 1), (9, 2)]);
+        state.pending_launches = [(8, 1), (9, 2)]
+            .into_iter()
+            .map(|(id, project)| {
+                (
+                    id,
+                    PendingLaunch {
+                        project,
+                        codex_home: None,
+                        handover: None,
+                    },
+                )
+            })
+            .collect();
         state.focus_on_launch = Some(8);
         let mut runtime = rune::Runtime::new(
             state,
@@ -1772,7 +3067,8 @@ mod tests {
             assert_eq!(state.project, Some(1));
             assert_eq!(state.selected_sessions, HashMap::from([(0, 5), (1, 7)]));
             assert_eq!(state.collapsed_projects, HashSet::from([0, 1]));
-            assert_eq!(state.pending_launches, HashMap::from([(9, 1)]));
+            assert_eq!(state.pending_launches.len(), 1);
+            assert_eq!(state.pending_launches[&9].project, 1);
             assert_eq!(state.focus_on_launch, None);
             assert!(
                 !state

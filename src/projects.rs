@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use crate::antigravity_history;
 const CATALOG_LIMIT: u64 = 1024 * 1024;
 const HISTORY_LIMIT: u64 = 32 * 1024 * 1024;
 const HISTORY_RECORD_LIMIT: usize = 100_000;
+const HANDOVER_HISTORY_TAIL: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Project {
@@ -168,36 +169,7 @@ impl Catalog {
 
     fn save(&self, path: &Path) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(|error| invalid(path, error))?;
-        if bytes.len() as u64 > CATALOG_LIMIT {
-            return Err(limit_error(path, CATALOG_LIMIT));
-        }
-        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-        if let Some(parent) = parent {
-            fs::create_dir_all(parent)?;
-        }
-
-        // The temporary file must be a sibling so rename can replace the catalog atomically.
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let (staged, mut file) = loop {
-            let suffix = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let staged = path.with_extension(format!("{}.{}.tmp", std::process::id(), suffix));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged)
-            {
-                Ok(file) => break (staged, file),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        };
-        let result = file.write_all(&bytes).and_then(|()| file.sync_all());
-        drop(file);
-        let result = result.and_then(|()| fs::rename(&staged, path));
-        if result.is_err() {
-            let _ = fs::remove_file(staged);
-        }
-        result
+        write_atomic(path, &bytes, CATALOG_LIMIT)
     }
 
     pub fn import(path: &Path, directory: &Path) -> io::Result<Project> {
@@ -253,17 +225,7 @@ impl Catalog {
         path: &Path,
         change: impl FnOnce(&mut Self) -> io::Result<(T, bool)>,
     ) -> io::Result<T> {
-        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        let lock_path = path.with_extension("lock");
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        lock_file(&lock, &lock_path, false)?;
+        let _lock = lock_for_edit(path)?;
         let mut saved = Self::load(path)?;
         let (result, changed) = change(&mut saved)?;
         if changed {
@@ -400,16 +362,137 @@ struct GroupedConversation {
 
 type GroupedConversations = HashMap<(String, String), GroupedConversation>;
 
-/// Read the selected project's existing Agents Go ledger and native Antigravity CLI history
-/// without modifying either store.
-pub fn load_history(project: &Path) -> io::Result<HistorySnapshot> {
+type DeletedConversations = BTreeMap<PathBuf, BTreeSet<(String, String)>>;
+
+fn deletion_project_key(project: &Path) -> PathBuf {
+    normalize_path_key(project).map_or_else(|| project.to_path_buf(), PathBuf::from)
+}
+
+fn read_deleted_conversations(path: &Path) -> io::Result<DeletedConversations> {
+    let Some(bytes) = read_optional(path, HISTORY_LIMIT)? else {
+        return Ok(BTreeMap::new());
+    };
+    serde_json::from_slice(&bytes).map_err(|error| invalid(path, error))
+}
+
+pub fn delete_conversation(
+    path: &Path,
+    project: &Path,
+    agent: String,
+    session_id: String,
+) -> io::Result<()> {
+    let _lock = lock_for_edit(path)?;
+    let mut deleted = read_deleted_conversations(path)?;
+    if deleted
+        .entry(deletion_project_key(project))
+        .or_default()
+        .insert((agent, session_id))
+    {
+        let bytes = serde_json::to_vec(&deleted).map_err(|error| invalid(path, error))?;
+        write_atomic(path, &bytes, HISTORY_LIMIT)?;
+    }
+    Ok(())
+}
+
+/// Read project ledger and native history, then apply the Workbench's local deletions.
+pub fn load_history(project: &Path, deletions: Option<&Path>) -> io::Result<HistorySnapshot> {
     let agy_root = antigravity_history::default_root();
-    load_history_with_agy_root(project, agy_root.as_deref())
+    load_history_with_agy_root(project, agy_root.as_deref(), deletions)
+}
+
+pub fn latest_history_seq(project_path: &Path) -> u64 {
+    #[derive(Deserialize)]
+    struct Sequence {
+        seq: u64,
+    }
+
+    let tail = read_handover_history_tail(project_path).unwrap_or_default();
+    tail.split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Sequence>(line).ok())
+        .map(|record| record.seq)
+        .max()
+        .unwrap_or(0)
+}
+
+pub fn find_handover_reply_in_ledger(
+    project_path: &Path,
+    agent_key: &str,
+    nonce: &str,
+    baseline_seq: u64,
+) -> Option<String> {
+    #[derive(Deserialize)]
+    struct HandoverRecord<'a> {
+        seq: u64,
+        agent: &'a str,
+        session_id: &'a str,
+        role: &'a str,
+        #[serde(borrow)]
+        text: std::borrow::Cow<'a, str>,
+        reply_to: Option<u64>,
+        turn_id: Option<&'a str>,
+    }
+
+    if nonce.is_empty() {
+        return None;
+    }
+    let tail = read_handover_history_tail(project_path).ok()?;
+    let records: Vec<_> = tail
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<HandoverRecord<'_>>(line).ok())
+        .filter(|record| record.seq > baseline_seq && record.agent == agent_key)
+        .collect();
+    let user = records
+        .iter()
+        .filter(|record| record.role == "user" && record.text.contains(nonce))
+        .max_by_key(|record| record.seq)?;
+    records
+        .iter()
+        .filter(|record| {
+            record.role == "assistant"
+                && record.seq > user.seq
+                && record.session_id == user.session_id
+                && !record.text.trim().is_empty()
+                && (record.reply_to == Some(user.seq)
+                    || (user.turn_id.is_some() && record.turn_id == user.turn_id))
+        })
+        .max_by_key(|record| record.seq)
+        .map(|record| record.text.to_string())
+}
+
+fn read_handover_history_tail(project_path: &Path) -> io::Result<Vec<u8>> {
+    let path = project_path.join(".agents-go").join("history.jsonl");
+    let mut file = File::open(&path)?;
+    lock_file(&file, &path, true)?;
+    let size = file.metadata()?.len();
+    // Reserve one byte of the window to check whether the first line is complete.
+    let offset = size.saturating_sub(HANDOVER_HISTORY_TAIL - 1);
+    let has_boundary = size > HANDOVER_HISTORY_TAIL;
+    let mut boundary = *b"\n";
+    if has_boundary {
+        file.seek(SeekFrom::Start(offset - 1))?;
+        file.read_exact(&mut boundary)?;
+    }
+    let mut tail = Vec::new();
+    file.take(if has_boundary {
+        HANDOVER_HISTORY_TAIL - 1
+    } else {
+        HANDOVER_HISTORY_TAIL
+    })
+    .read_to_end(&mut tail)?;
+    if boundary[0] != b'\n' {
+        let end = tail
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(tail.len(), |index| index + 1);
+        tail.drain(..end);
+    }
+    Ok(tail)
 }
 
 fn load_history_with_agy_root(
     project: &Path,
     agy_root: Option<&Path>,
+    deletions: Option<&Path>,
 ) -> io::Result<HistorySnapshot> {
     let ledger_root = agent_workbench::project_context::project_root(project)
         .unwrap_or_else(|_| project.to_path_buf());
@@ -438,6 +521,17 @@ fn load_history_with_agy_root(
                 );
             }
         }
+    }
+    if let Some(path) = deletions
+        && let Some(deleted) = read_deleted_conversations(path)?.get(&deletion_project_key(project))
+    {
+        let keys: HashSet<_> = deleted
+            .iter()
+            .map(|(agent, session_id)| (agent.as_str(), session_id.as_str()))
+            .collect();
+        grouped.retain(|(agent, session_id), _| {
+            !keys.contains(&(agent.as_str(), session_id.as_str()))
+        });
     }
     Ok(finalize_snapshot(grouped, limited))
 }
@@ -591,6 +685,55 @@ fn lock_file(file: &File, path: &Path, shared: bool) -> io::Result<()> {
     }
 }
 
+fn ensure_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn lock_for_edit(path: &Path) -> io::Result<File> {
+    ensure_parent_dir(path)?;
+    let lock_path = path.with_extension("lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file(&lock, &lock_path, false)?;
+    Ok(lock)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
+    if bytes.len() as u64 > limit {
+        return Err(limit_error(path, limit));
+    }
+    ensure_parent_dir(path)?;
+    // The temporary file must be a sibling so rename can replace the file atomically.
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (staged, mut file) = loop {
+        let suffix = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let staged = path.with_extension(format!("{}.{}.tmp", std::process::id(), suffix));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+        {
+            Ok(file) => break (staged, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&staged, path));
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+
 fn read_optional(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -676,6 +819,91 @@ mod tests {
         let path = directory.join("history.jsonl");
         fs::write(&path, bytes).unwrap();
         path
+    }
+
+    #[test]
+    fn handover_ledger_matches_only_new_replies_to_the_marked_request() {
+        let temp = TestDirectory::new();
+        let nonce = "1b2c3d4e";
+        let event = |seq, session, role, text, reply_to: Option<u64>, turn_id: Option<&str>| {
+            serde_json::json!({
+                "seq": seq,
+                "agent": "codex",
+                "session_id": session,
+                "role": role,
+                "text": text,
+                "reply_to": reply_to,
+                "turn_id": turn_id,
+            })
+            .to_string()
+        };
+        let history = [
+            event(1, "previous", "user", nonce, None, Some("previous/1")),
+            event(2, "previous", "assistant", "过期摘要", Some(1), None),
+            event(3, "source", "user", nonce, None, Some("same-turn")),
+            event(4, "other", "user", "普通任务", None, Some("same-turn")),
+            event(
+                5,
+                "other",
+                "assistant",
+                "另一个会话的摘要",
+                Some(3),
+                Some("same-turn"),
+            ),
+            event(
+                6,
+                "source",
+                "assistant",
+                "正确摘要\n包含换行",
+                Some(3),
+                None,
+            ),
+            event(
+                7,
+                "source",
+                "assistant",
+                "之前任务的旧回复",
+                Some(1),
+                Some("older"),
+            ),
+        ];
+        let mut contents = "x".repeat(HANDOVER_HISTORY_TAIL as usize);
+        contents.push('\n');
+        contents.push_str(&history.join("\n"));
+        contents.push_str("\n{\"seq\":999,\"agent\":\"codex\"");
+        assert_eq!(latest_history_seq(&temp.0), 0);
+        write_history(&temp.0, contents);
+        assert_eq!(latest_history_seq(&temp.0), 7);
+        assert_eq!(
+            find_handover_reply_in_ledger(&temp.0, "codex", nonce, 2).as_deref(),
+            Some("正确摘要\n包含换行")
+        );
+        assert_eq!(
+            find_handover_reply_in_ledger(&temp.0, "codex", nonce, 3),
+            None
+        );
+        assert_eq!(
+            find_handover_reply_in_ledger(&temp.0, "claude", nonce, 2),
+            None
+        );
+
+        let by_turn = [
+            history[2].clone(),
+            history[4].clone(),
+            event(
+                8,
+                "source",
+                "assistant",
+                "通过同一轮标识关联",
+                None,
+                Some("same-turn"),
+            ),
+        ];
+        write_history(&temp.0, by_turn.join("\n"));
+        assert_eq!(
+            find_handover_reply_in_ledger(&temp.0, "codex", nonce, 2).as_deref(),
+            Some("通过同一轮标识关联")
+        );
     }
 
     #[test]
@@ -879,7 +1107,7 @@ mod tests {
             let (started, waiting) = std::sync::mpsc::sync_channel(0);
             let read = scope.spawn(move || {
                 started.send(()).unwrap();
-                load_history(project).unwrap()
+                load_history(project, None).unwrap()
             });
             waiting.recv().unwrap();
             std::thread::sleep(Duration::from_millis(50));
@@ -905,7 +1133,12 @@ mod tests {
         ]
         .join("\n");
         let source = write_history(&first, &ledger);
-        assert!(load_history(&second).unwrap().conversations.is_empty());
+        assert!(
+            load_history(&second, None)
+                .unwrap()
+                .conversations
+                .is_empty()
+        );
         assert!(!second.join(".agents-go").exists());
         write_history(
             &second,
@@ -915,9 +1148,9 @@ mod tests {
         let HistorySnapshot {
             conversations: first_history,
             limited,
-        } = load_history(&first).unwrap();
+        } = load_history(&first, None).unwrap();
         assert!(!limited);
-        let second_history = load_history(&second).unwrap().conversations;
+        let second_history = load_history(&second, None).unwrap().conversations;
         assert_eq!(first_history.len(), 2);
         assert_eq!(first_history[0].agent, "codex");
         assert_eq!(first_history[0].title(), "开始");
@@ -943,7 +1176,7 @@ mod tests {
         bytes.extend_from_slice(&"中".as_bytes()[..2]);
         write_history(&temp.0, &bytes);
         assert_eq!(
-            load_history(&temp.0).unwrap().conversations[0]
+            load_history(&temp.0, None).unwrap().conversations[0]
                 .messages
                 .len(),
             1
@@ -951,15 +1184,15 @@ mod tests {
 
         bytes.push(b'\n');
         write_history(&temp.0, &bytes);
-        let error = load_history(&temp.0).unwrap_err();
+        let error = load_history(&temp.0, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("第 2 行"));
 
         write_history(&temp.0, format!("{first}\n{{}}"));
-        assert!(load_history(&temp.0).is_err());
+        assert!(load_history(&temp.0, None).is_err());
         write_history(&temp.0, &first);
         assert_eq!(
-            load_history(&temp.0).unwrap().conversations[0]
+            load_history(&temp.0, None).unwrap().conversations[0]
                 .messages
                 .len(),
             1
@@ -1104,7 +1337,7 @@ mod tests {
             .unwrap();
         }
 
-        let snapshot = load_history_with_agy_root(&project, Some(&agy_root)).unwrap();
+        let snapshot = load_history_with_agy_root(&project, Some(&agy_root), None).unwrap();
         assert_eq!(snapshot.conversations.len(), 3);
         assert_eq!(snapshot.conversations[0].agent, "agy");
         assert_eq!(snapshot.conversations[0].session_id, "agy-newest");
@@ -1117,6 +1350,41 @@ mod tests {
         assert_eq!(
             snapshot.conversations[2].messages[0].text,
             "原生完整的 Agy 消息"
+        );
+
+        let deletions = temp.0.join("local").join("deleted-conversations.json");
+        std::thread::scope(|scope| {
+            for id in ["agy-newest", "agy-overlap"] {
+                let deletions = &deletions;
+                let project = &project;
+                scope.spawn(move || {
+                    delete_conversation(deletions, project, "agy".into(), id.into()).unwrap();
+                });
+            }
+        });
+        delete_conversation(&deletions, &project, "agy".into(), "codex-1".into()).unwrap();
+        let visible =
+            load_history_with_agy_root(&project, Some(&agy_root), Some(&deletions)).unwrap();
+        assert_eq!(visible.conversations.len(), 1);
+        assert_eq!(visible.conversations[0].session_id, "codex-1");
+        assert_eq!(
+            load_history_with_agy_root(&project, Some(&agy_root), None)
+                .unwrap()
+                .conversations,
+            snapshot.conversations
+        );
+
+        let other = temp.project("other");
+        write_history(
+            &other,
+            format!("{}\n", record(1, "agy", "agy-overlap", "user", "其他项目")),
+        );
+        assert_eq!(
+            load_history_with_agy_root(&other, None, Some(&deletions))
+                .unwrap()
+                .conversations
+                .len(),
+            1
         );
     }
 
@@ -1158,7 +1426,7 @@ mod tests {
         .unwrap();
 
         assert!(!project.join(".agents-go").exists());
-        let snapshot = load_history_with_agy_root(&project, Some(&agy_root)).unwrap();
+        let snapshot = load_history_with_agy_root(&project, Some(&agy_root), None).unwrap();
         assert_eq!(snapshot.conversations.len(), 1);
         assert_eq!(snapshot.conversations[0].agent, "agy");
         assert_eq!(snapshot.conversations[0].title(), "无账本项目中的 Agy 对话");
@@ -1177,7 +1445,7 @@ mod tests {
                 record(2, "agy", "portable-agy", "assistant", "账本记录完整保留"),
             ),
         );
-        let snapshot = load_history_with_agy_root(&project, None).unwrap();
+        let snapshot = load_history_with_agy_root(&project, None, None).unwrap();
         assert_eq!(snapshot.conversations.len(), 1);
         assert_eq!(snapshot.conversations[0].agent, "agy");
         assert_eq!(snapshot.conversations[0].session_id, "portable-agy");
@@ -1199,7 +1467,7 @@ mod tests {
             format!("{}\n", record(1, "codex", "mono-1", "user", "子目录会话")),
         );
 
-        let snapshot = load_history_with_agy_root(&subdir, None).unwrap();
+        let snapshot = load_history_with_agy_root(&subdir, None, None).unwrap();
         assert_eq!(snapshot.conversations.len(), 1);
         assert_eq!(snapshot.conversations[0].session_id, "mono-1");
         assert_eq!(snapshot.conversations[0].title(), "子目录会话");

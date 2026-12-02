@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+use crate::agent_status::Agent;
+
+pub const AGENT_LAUNCH_FAILED: &str = "[AWB_AGENT_LAUNCH_FAILED]";
+
 const PROMPT_SETUP: &str = r#"
 $global:AgentWorkbenchOriginalPrompt = $function:prompt
 function global:prompt {
@@ -107,11 +111,6 @@ pub fn codex_accounts() -> Vec<(String, PathBuf)> {
 }
 
 pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
-    let program = env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
-        .filter(|program| program.is_file())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 Windows PowerShell"))?;
     let mut script = PROMPT_SETUP.to_owned();
     let mut selected_home = None;
     if let Some(ResumeSession {
@@ -138,6 +137,40 @@ pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
                 .expect("write to PowerShell script string");
         }
     }
+    powershell_launch(&script, selected_home)
+}
+
+pub fn powershell_for_agent(agent: Agent, codex_home: Option<PathBuf>) -> io::Result<Launch> {
+    let candidates: &[&str] = match agent {
+        Agent::Codex => &["codex"],
+        Agent::Claude => &["claude", "claude-code"],
+        Agent::Antigravity => &["agy", "antigravity-cli"],
+        Agent::OpenCode => &["opencode"],
+        Agent::Kimi => &["kimi", "kimi-code"],
+    };
+    let mut script = PROMPT_SETUP.to_owned();
+    for candidate in candidates {
+        writeln!(
+            script,
+            "if (-not $workbenchCli) {{ $workbenchCli = Get-Command '{candidate}' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }}"
+        )
+        .expect("write to PowerShell script string");
+    }
+    writeln!(
+        script,
+        "if ($workbenchCli) {{\n    & $workbenchCli.Source\n}} else {{\n    Write-Host '{AGENT_LAUNCH_FAILED}'\n    Write-Host '未找到 {} 命令，请先确认已安装并加入 PATH。'\n}}",
+        agent.label(),
+    )
+    .expect("write to PowerShell script string");
+    powershell_launch(&script, codex_home.filter(|_| agent == Agent::Codex))
+}
+
+fn powershell_launch(script: &str, codex_home: Option<PathBuf>) -> io::Result<Launch> {
+    let program = env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
+        .filter(|program| program.is_file())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 Windows PowerShell"))?;
     let encoded = STANDARD.encode(
         script
             .encode_utf16()
@@ -153,7 +186,7 @@ pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
             "-EncodedCommand".into(),
             encoded.into(),
         ],
-        codex_home: selected_home,
+        codex_home,
     })
 }
 
@@ -237,5 +270,39 @@ mod tests {
                 .into_fork("relative".into())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn starts_all_agents_with_ordered_application_candidates_and_an_open_shell() {
+        let home = PathBuf::from(r"F:\Codex 账号 B");
+        for (agent, commands) in [
+            (Agent::Antigravity, &["agy", "antigravity-cli"][..]),
+            (Agent::Codex, &["codex"][..]),
+            (Agent::Claude, &["claude", "claude-code"][..]),
+            (Agent::OpenCode, &["opencode"][..]),
+            (Agent::Kimi, &["kimi", "kimi-code"][..]),
+        ] {
+            let launch = powershell_for_agent(agent, Some(home.clone())).unwrap();
+            let script = startup_script(&launch);
+            assert!(launch.args.contains(&OsString::from("-NoExit")));
+            assert!(script.starts_with(PROMPT_SETUP));
+            let actual = script
+                .lines()
+                .filter_map(|line| line.split_once("Get-Command '"))
+                .map(|(_, command)| {
+                    command
+                        .strip_suffix("' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }")
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, commands);
+            assert!(script.contains("& $workbenchCli.Source"));
+            assert!(script.contains(AGENT_LAUNCH_FAILED));
+            assert!(script.contains(&format!("未找到 {} 命令", agent.label())));
+            assert_eq!(
+                launch.codex_home.as_ref(),
+                (agent == Agent::Codex).then_some(&home)
+            );
+        }
     }
 }

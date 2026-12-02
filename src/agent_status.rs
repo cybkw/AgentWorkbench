@@ -1,4 +1,8 @@
+use std::ops::Range;
+
 use crate::conpty::ProcessEvidence;
+
+const LIVE_LINE_LIMIT: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Agent {
@@ -10,6 +14,14 @@ pub enum Agent {
 }
 
 impl Agent {
+    pub const ALL: [Self; 5] = [
+        Self::Antigravity,
+        Self::Codex,
+        Self::Claude,
+        Self::OpenCode,
+        Self::Kimi,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
@@ -17,6 +29,16 @@ impl Agent {
             Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
             Self::Kimi => "Kimi Code",
+        }
+    }
+
+    pub fn history_key(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "agy",
+            Self::OpenCode => "opencode",
+            Self::Kimi => "kimi",
         }
     }
 }
@@ -106,10 +128,135 @@ pub enum Status {
 }
 
 pub fn status(agent: Agent, previous: Status, live_screen: &str) -> Status {
-    const LINE_LIMIT: usize = 20;
+    match (observe_status(agent, live_screen), previous) {
+        (Some(Status::Ready), Status::Working | Status::Blocked) => Status::Done,
+        (None | Some(Status::Ready), _) => previous,
+        (Some(status), _) => status,
+    }
+}
+
+/// Report a live composer or gate from the current terminal frame.
+pub fn handover_composer_status(agent: Agent, live_screen: &str) -> Option<Status> {
+    if shell_is_at_prompt(live_screen) {
+        return None;
+    }
+    observe_status(agent, live_screen)
+}
+
+/// Confirm that the active input still contains the staged draft before a retry.
+pub fn handover_composer_has(agent: Agent, live_screen: &str, expected: &str) -> bool {
+    if expected.is_empty() || handover_composer_status(agent, live_screen) != Some(Status::Ready) {
+        return false;
+    }
+    let mut tail = [""; LIVE_LINE_LIMIT];
+    let lines = live_lines(live_screen, &mut tail);
+    let Some(range) = handover_composer_range(agent, lines) else {
+        return false;
+    };
+    lines[range]
+        .iter()
+        .map(|line| strip_edges(line))
+        .collect::<String>()
+        .contains(expected)
+}
+
+/// Require a fresh empty composer before writing an automated prompt.
+pub fn handover_composer_empty(agent: Agent, live_screen: &str) -> bool {
+    if handover_composer_status(agent, live_screen) != Some(Status::Ready) {
+        return false;
+    }
+    let mut tail = [""; LIVE_LINE_LIMIT];
+    let lines = live_lines(live_screen, &mut tail);
+    let Some(range) = handover_composer_range(agent, lines) else {
+        return false;
+    };
+    let Some((&first, rest)) = lines[range].split_first() else {
+        return false;
+    };
+    let first = strip_edges(first);
+    let draft = match agent {
+        Agent::Codex => first.strip_prefix('›'),
+        Agent::Claude => first.strip_prefix('❯'),
+        Agent::Antigravity => first.strip_prefix('>'),
+        Agent::OpenCode => Some(first),
+        Agent::Kimi => first.strip_prefix(['>', '✨', '💫', '📋']),
+    };
+    let Some(draft) = draft.map(str::trim) else {
+        return false;
+    };
+    let empty = draft.is_empty()
+        || match agent {
+            Agent::Codex => draft == "Ask Codex to do anything",
+            Agent::Claude => draft.starts_with("Try \"") && draft.ends_with('"'),
+            Agent::Antigravity => [
+                "Plan mode: research & plan only (shift+tab to cycle)",
+                "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+                "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+                "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+            ]
+            .iter()
+            .any(|placeholder| displayed_placeholder(draft, placeholder)),
+            Agent::OpenCode => {
+                let example = draft.strip_prefix("Ask anything...").map(str::trim);
+                example.is_some_and(|suffix| {
+                    suffix.is_empty() || (suffix.starts_with('"') && suffix.ends_with('"'))
+                })
+            }
+            Agent::Kimi => false,
+        };
+    empty
+        && rest
+            .iter()
+            .copied()
+            .take_while(|line| !composer_footer(agent, line))
+            .all(|line| {
+                let line = strip_edges(line);
+                line.is_empty()
+                    || composer_divider(line)
+                    || (agent == Agent::OpenCode && has_any(&[line], &["Build ·", "Plan ·"]))
+            })
+}
+
+fn composer_divider(line: &str) -> bool {
+    line.chars().all(|ch| matches!(ch, '─' | '━' | '┄' | '┈'))
+}
+
+fn displayed_placeholder(rendered: &str, full: &str) -> bool {
+    rendered == full
+        || rendered
+            .strip_suffix('…')
+            .or_else(|| rendered.strip_suffix("..."))
+            .is_some_and(|prefix| prefix.len() >= 10 && full.starts_with(prefix))
+}
+
+fn composer_footer(agent: Agent, line: &str) -> bool {
+    match agent {
+        Agent::Codex => {
+            has_any(&[line], &["? for shortcuts", "context left"])
+                || line.split_once(" · ").is_some_and(|(model, directory)| {
+                    let named_model = starts_with(model, "gpt-")
+                        || model
+                            .as_bytes()
+                            .get(..2)
+                            .is_some_and(|prefix| prefix[0] == b'o' && prefix[1].is_ascii_digit());
+                    named_model
+                        && (directory.starts_with(['~', '/'])
+                            || std::path::Path::new(directory).is_absolute())
+                })
+        }
+        Agent::Claude => has_any(&[line], &["? for shortcuts", "shift+tab to cycle"]),
+        Agent::Antigravity => antigravity_ready_footer(line),
+        Agent::OpenCode => contains(line, "ctrl+p commands"),
+        Agent::Kimi => has_any(&[line], &["ctrl+x", "ctrl+c", "shift+tab"]),
+    }
+}
+
+fn live_lines<'a, 'b>(
+    live_screen: &'a str,
+    tail: &'b mut [&'a str; LIVE_LINE_LIMIT],
+) -> &'b [&'a str] {
     const BYTE_LIMIT: usize = 32_768;
     let start = live_screen.ceil_char_boundary(live_screen.len().saturating_sub(BYTE_LIMIT));
-    let mut tail = [""; LINE_LIMIT];
     let mut count = 0;
     for line in live_screen[start..]
         .lines()
@@ -119,24 +266,160 @@ pub fn status(agent: Agent, previous: Status, live_screen: &str) -> Status {
     {
         tail[count] = line;
         count += 1;
-        if count == LINE_LIMIT {
+        if count == LIVE_LINE_LIMIT {
             break;
         }
     }
     let lines = &mut tail[..count];
     lines.reverse();
+    lines
+}
 
-    let observed = if agent == Agent::Antigravity {
+fn observe_status(agent: Agent, live_screen: &str) -> Option<Status> {
+    let mut tail = [""; LIVE_LINE_LIMIT];
+    let lines = live_lines(live_screen, &mut tail);
+
+    if login_or_trust_gate(agent, lines) {
+        return Some(Status::Blocked);
+    }
+
+    if agent == Agent::Antigravity {
         antigravity_live_status(lines)
     } else {
         None
     }
-    .or_else(|| status_from_text(agent, lines));
+    .or_else(|| status_from_text(agent, lines))
+}
 
-    match (observed, previous) {
-        (Some(Status::Ready), Status::Working | Status::Blocked) => Status::Done,
-        (None | Some(Status::Ready), _) => previous,
-        (Some(status), _) => status,
+fn handover_composer_range(agent: Agent, lines: &[&str]) -> Option<Range<usize>> {
+    if agent == Agent::Kimi
+        && let Some(range) = kimi_box_composer(lines)
+    {
+        return Some(range);
+    }
+    match agent {
+        Agent::Antigravity => {
+            let (&footer, body) = lines.split_last()?;
+            let (&bottom, composer) = body.split_last()?;
+            if !antigravity_ready_footer(footer) || !antigravity_divider(bottom) {
+                return None;
+            }
+            let top = composer
+                .iter()
+                .rposition(|line| antigravity_divider(line))?;
+            Some(top + 1..composer.len())
+        }
+        Agent::OpenCode => {
+            let footer = current_prompt(agent, lines)?;
+            let last_input = lines[..footer]
+                .iter()
+                .rposition(|line| line.starts_with('┃'))?;
+            let start = lines[..last_input]
+                .iter()
+                .rposition(|line| !line.starts_with('┃'))
+                .map_or(0, |line| line + 1);
+            Some(start..last_input + 1)
+        }
+        Agent::Claude => {
+            let prompt = current_prompt(agent, lines)?;
+            // Claude's statusLine command may print arbitrary text after the input box.
+            let end = lines[prompt + 1..]
+                .iter()
+                .position(|line| line.chars().count() >= 3 && composer_divider(line))
+                .map_or(lines.len(), |offset| prompt + 1 + offset);
+            Some(prompt..end)
+        }
+        _ => {
+            let prompt = current_prompt(agent, lines)?;
+            let footer = lines[prompt + 1..]
+                .iter()
+                .position(|line| composer_footer(agent, line))
+                .map_or(lines.len(), |line| prompt + 1 + line);
+            Some(prompt..footer)
+        }
+    }
+}
+
+fn login_or_trust_gate(agent: Agent, lines: &[&str]) -> bool {
+    let start = lines.len().saturating_sub(9);
+    let tail = &lines
+        [handover_composer_range(agent, lines).map_or(start, |range| start.max(range.start))..];
+    let trust = (has_any(
+        tail,
+        &[
+            "trust this folder?",
+            "trust the files in this folder",
+            "trust the contents of this project",
+        ],
+    ) && has_any(
+        tail,
+        &[
+            "trust and continue",
+            "yes, i trust this folder",
+            "enter to confirm",
+            "no, exit",
+        ],
+    )) || (has(tail, "quick safety check") && has(tail, "trust this folder"));
+    if trust {
+        return true;
+    }
+    match agent {
+        Agent::Codex => {
+            (has(tail, "update available") && has(tail, "update now") && has(tail, "esc skip"))
+                || (has(tail, "hooks need review")
+                    && has(tail, "review hooks")
+                    && has(tail, "esc skip"))
+                || (has(tail, "approaching rate limits")
+                    && has(tail, "keep current model")
+                    && has(tail, "enter select")
+                    && has(tail, "esc back"))
+                || (has(tail, "sign in with chatgpt")
+                    && has_any(
+                        tail,
+                        &[
+                            "sign in with device code",
+                            "provide your own api key",
+                            "use an api key",
+                        ],
+                    ))
+        }
+        Agent::Claude => {
+            has(tail, "select login method")
+                && has_any(
+                    tail,
+                    &["claude account", "anthropic console", "3rd-party platform"],
+                )
+        }
+        Agent::Antigravity => {
+            has(tail, "select login method")
+                && has_any(tail, &["google oauth", "sign in with google"])
+        }
+        Agent::OpenCode => {
+            has_any(
+                tail,
+                &[
+                    "select provider",
+                    "select auth method",
+                    "authentication method",
+                ],
+            ) && has_any(tail, &["esc dismiss", "enter select", "enter confirm"])
+        }
+        Agent::Kimi => {
+            (has(lines, "trust this folder?")
+                && has(lines, "enter select")
+                && has(lines, "don't trust"))
+                || (has(lines, "welcome to kimi code")
+                    && has(lines, "not set, run /login or /provider"))
+                || has_any(
+                    &lines[start..],
+                    &[
+                        "please run /login",
+                        "not logged in. run /login",
+                        "no api key is configured",
+                    ],
+                )
+                || (has(tail, "select login method") && has_any(tail, &["↵ confirm", "↵ choose"]))
+        }
     }
 }
 
@@ -151,11 +434,29 @@ fn status_from_text(agent: Agent, lines: &[&str]) -> Option<Status> {
     // A live spinner can be immediately above a still-visible composer. Bound this
     // region so a prior turn's status in the transcript does not reach the next one.
     let activity = &lines[prompt.map_or(count.saturating_sub(8), |row| row.saturating_sub(4))..];
-    if working(agent, activity) {
+    if working(agent, activity) || agent == Agent::Codex && codex_queued_work(lines, prompt) {
         return Some(Status::Working);
     }
 
     prompt.map(|_| Status::Ready)
+}
+
+fn codex_queued_work(lines: &[&str], prompt: Option<usize>) -> bool {
+    let Some(prompt) = prompt else {
+        return false;
+    };
+    let before = &lines[prompt.saturating_sub(14)..prompt];
+    let Some(queue) = before.iter().rposition(|line| {
+        starts_with(
+            strip_edges(line)
+                .trim_start_matches(['•', '◦'])
+                .trim_start(),
+            "messages to be submitted after next tool call",
+        )
+    }) else {
+        return false;
+    };
+    working(Agent::Codex, &before[queue.saturating_sub(3)..queue])
 }
 
 fn antigravity_live_status(lines: &[&str]) -> Option<Status> {
@@ -168,10 +469,9 @@ fn antigravity_live_status(lines: &[&str]) -> Option<Status> {
     // The composer placeholder can be absent or truncated. The footer belongs
     // to the live composer when it follows its horizontal divider.
     let (&bottom, composer) = body.split_last()?;
-    let divider = |line: &str| strip_edges(line).starts_with("──");
-    let top = composer.iter().rposition(|line| divider(line));
+    let top = composer.iter().rposition(|line| antigravity_divider(line));
     let input = &composer[top.map_or(0, |row| row + 1)..];
-    if !divider(bottom)
+    if !antigravity_divider(bottom)
         || !input.iter().any(|line| {
             let line = strip_edges(line);
             line == ">" || line.starts_with("> ")
@@ -183,7 +483,7 @@ fn antigravity_live_status(lines: &[&str]) -> Option<Status> {
     if can_cancel {
         return Some(Status::Working);
     }
-    starts_with(footer, "? for shortcuts").then(|| {
+    antigravity_ready_footer(footer).then(|| {
         if top.is_some_and(|row| {
             composer[..row]
                 .iter()
@@ -198,6 +498,27 @@ fn antigravity_live_status(lines: &[&str]) -> Option<Status> {
             Status::Ready
         }
     })
+}
+
+fn antigravity_ready_footer(footer: &str) -> bool {
+    if starts_with(footer, "? for shortcuts") {
+        return true;
+    }
+    // While typing, the shortcuts hint disappears but the mode, model and
+    // effort remain below the closing composer divider.
+    let Some((mode, detail)) = footer.split_once(" · ") else {
+        return false;
+    };
+    let Some((model, effort)) = detail.rsplit_once(" · ") else {
+        return false;
+    };
+    matches!(mode, "auto" | "plan" | "accept-edits" | "best-of-n")
+        && !model.trim().is_empty()
+        && matches!(effort.trim(), "low" | "medium" | "high" | "xhigh" | "max")
+}
+
+fn antigravity_divider(line: &str) -> bool {
+    strip_edges(line).starts_with("──")
 }
 
 fn antigravity_live_dialog(lines: &[&str]) -> bool {
@@ -231,28 +552,31 @@ fn antigravity_review_badge(line: &str) -> bool {
 }
 
 fn current_prompt(agent: Agent, lines: &[&str]) -> Option<usize> {
-    let start = lines.len().saturating_sub(7);
-    let composer = &lines[start..];
+    if agent == Agent::Kimi
+        && let Some(range) = kimi_box_composer(lines)
+    {
+        return Some(range.start);
+    }
+    let footer = &lines[lines.len().saturating_sub(7)..];
     let current_footer = match agent {
-        Agent::Codex => has_any(composer, &["? for shortcuts", "context left"]),
+        Agent::Codex => footer.iter().any(|line| composer_footer(agent, line)),
         Agent::Claude => has_any(
-            composer,
+            footer,
             &[
                 "? for shortcuts",
                 "shift+tab to cycle",
                 "shift+tab to cycle modes",
             ],
         ),
-        Agent::Antigravity => has_any(composer, &["shift+tab to cycle", "mode: idle", "/help for"]),
-        Agent::OpenCode => has(composer, "tab agents") && has(composer, "ctrl+p commands"),
+        Agent::Antigravity => has_any(footer, &["shift+tab to cycle", "mode: idle", "/help for"]),
+        Agent::OpenCode => has(footer, "tab agents") && has(footer, "ctrl+p commands"),
         Agent::Kimi => true,
     };
     if !current_footer {
         return None;
     }
 
-    composer.iter().enumerate().rev().find_map(|(i, line)| {
-        let at = start + i;
+    lines.iter().enumerate().rev().find_map(|(at, line)| {
         let line = strip_edges(line);
         let prompt = match agent {
             Agent::Codex => prompt_marker(line, '›'),
@@ -270,6 +594,21 @@ fn current_prompt(agent: Agent, lines: &[&str]) -> Option<usize> {
         };
         prompt.then_some(at)
     })
+}
+
+fn kimi_box_composer(lines: &[&str]) -> Option<Range<usize>> {
+    // Kimi Code 0.39 encloses the input in a box above the cwd/context footer.
+    let end = lines
+        .iter()
+        .rposition(|line| line.starts_with('╰') && line.ends_with('╯'))?;
+    if lines.len() - end > 4 || !has(&lines[end + 1..], "context:") {
+        return None;
+    }
+    let top = lines[..end]
+        .iter()
+        .rposition(|line| line.starts_with('╭') && line.ends_with('╮'))?;
+    let start = top + 1;
+    (start < end && prompt_marker(strip_edges(lines[start]), '>')).then_some(start..end)
 }
 
 fn prompt_marker(line: &str, marker: char) -> bool {
@@ -588,6 +927,221 @@ mod tests {
             status(Agent::Codex, Status::Working, "incomplete redraw"),
             Status::Working
         );
+    }
+
+    #[test]
+    fn handover_requires_fresh_composer_evidence_and_pauses_at_login_or_trust() {
+        let prompts = [
+            "────────────────\n> buffered prompt\n────────────────\n? for shortcuts",
+            "› buffered prompt\n? for shortcuts",
+            "❯ buffered prompt\n? for shortcuts",
+            "buffered prompt\nshift+tab agents ctrl+p commands",
+            "✨ buffered prompt\nctrl+x to switch mode",
+        ];
+        let gates = [
+            "Select login method\nGoogle OAuth",
+            "Sign in with ChatGPT\nProvide your own API key",
+            "Quick safety check\nDo you trust the files in this folder?\n❯ 1. Yes, I trust this folder\n2. No, exit",
+            "Select provider\nesc dismiss · enter select",
+            "Please run /login to get started",
+        ];
+        for ((agent, prompt), gate) in Agent::ALL.into_iter().zip(prompts).zip(gates) {
+            assert_eq!(handover_composer_status(agent, prompt), Some(Status::Ready));
+            assert_eq!(
+                handover_composer_status(agent, &format!("{prompt}\n{gate}")),
+                Some(Status::Blocked)
+            );
+            assert_eq!(handover_composer_status(agent, "partial repaint"), None);
+            assert_eq!(
+                handover_composer_status(agent, &format!("{prompt}\nPS F:\\workspace>")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn handover_draft_checks_exclude_prior_prompt_echo_and_gate_controls() {
+        let draft = "请先不要修改任何代码或执行命令";
+        for (agent, ready, old_draft) in [
+            (
+                Agent::Antigravity,
+                format!("────────\n> {draft}\n────────\n? for shortcuts"),
+                format!("{draft}\n────────\n>\n────────\n? for shortcuts"),
+            ),
+            (
+                Agent::Codex,
+                format!("› {draft}\n? for shortcuts"),
+                format!("› {draft}\n• Done.\n›\n? for shortcuts"),
+            ),
+            (
+                Agent::Claude,
+                format!("❯ {draft}\n? for shortcuts"),
+                format!("❯ {draft}\n• Done.\n❯\n? for shortcuts"),
+            ),
+            (
+                Agent::OpenCode,
+                format!("┃ {draft}\n┃ Build\n╹▀▀\ntab agents ctrl+p commands"),
+                format!(
+                    "┃ {draft}\n• Done.\n┃ Ask anything\n┃ Build\n╹▀▀\ntab agents ctrl+p commands"
+                ),
+            ),
+            (
+                Agent::Kimi,
+                format!("✨ {draft}\nctrl+x to switch mode"),
+                format!("✨ {draft}\n• Done.\n✨\nctrl+x to switch mode"),
+            ),
+        ] {
+            assert!(handover_composer_has(agent, &ready, draft), "{agent:?}");
+            assert!(
+                !handover_composer_has(agent, &old_draft, draft),
+                "{agent:?}"
+            );
+        }
+        let gated = format!(
+            "› {draft}\n? for shortcuts\nAllow command?\n› 1. Yes\nPress enter to confirm or esc to cancel"
+        );
+        assert!(!handover_composer_has(Agent::Codex, &gated, draft));
+
+        // Codex 0.172 hides its shortcut hint while the composer contains a draft.
+        let without_hint = format!(
+            "› {draft}\n  <<<AWB_HANDOVER_BEGIN:31f60b01>>>>\n\nGPT-6-Luna high · ~\\AppData\\Local\\Temp\\awb-\nacceptance · 验收\n⚠ 4 warnings · f2 to view"
+        );
+        assert!(handover_composer_has(
+            Agent::Codex,
+            &without_hint,
+            "31f60b01"
+        ));
+        assert!(!handover_composer_empty(Agent::Codex, &without_hint));
+
+        let target_draft = "› 请先读取交接文档 \"C:\\Users\\Administrator\\AppData\\Local\\Temp\\awb-\n  acceptance\\Workbench-Handover-QA\\.agents-\n  go\\handovers\\handover-1796193501-1.md\" 完整承接上一会话上下文，本阶段目\n  标：仅确认已接棒并说明验收思路，保持 fixture.txt 不变。请先简短确认已接手\n  并说明接下来的执行思路。\n\nGPT-6.2-Astra high · ~\\AppData\\Local\\Temp\\awb-acceptance-20261202-\n 114359\\Workbench-Handover-QA\n ⚠ 1 warning · f2 to view";
+        assert_eq!(
+            status(Agent::Codex, Status::Blocked, target_draft),
+            Status::Done
+        );
+        assert!(handover_composer_has(
+            Agent::Codex,
+            target_draft,
+            "handover-1796193501-1.md"
+        ));
+
+        let agy_without_hint = format!(
+            "────────\n> {draft}\n  <<<AWB_HANDOVER_BEGIN:b9f4061e>>>\n────────\n    auto · Gemini 4 Neon · high"
+        );
+        assert!(handover_composer_has(
+            Agent::Antigravity,
+            &agy_without_hint,
+            "b9f4061e"
+        ));
+        assert!(!handover_composer_empty(
+            Agent::Antigravity,
+            &agy_without_hint
+        ));
+    }
+
+    #[test]
+    fn kimi_framed_composer_distinguishes_trust_login_and_a_staged_draft() {
+        let input = "╭──────╮\n│ >    │\n╰──────╯\nC:\\qa\ncontext: 0%";
+        assert!(handover_composer_empty(Agent::Kimi, input));
+        let draft = input.replace("│ >    │", "│ > abcd1234 │");
+        assert!(handover_composer_has(Agent::Kimi, &draft, "abcd1234"));
+        assert!(!handover_composer_empty(Agent::Kimi, &draft));
+        let login = format!(
+            "│ Welcome to Kimi Code! │\n│ Model: not set, run /login or /provider │\n{input}"
+        );
+        assert_eq!(
+            handover_composer_status(Agent::Kimi, &login),
+            Some(Status::Blocked)
+        );
+
+        let trust = "Trust this folder?\n↑↓ navigate · Enter select · Esc exit\nC:\\qa\nProject-level MCP servers are disabled\nTrust starts the listed project MCP targets\nTrust this folder\nEnable project MCP servers\n› Don't trust\nExit Kimi Code.";
+        assert_eq!(
+            handover_composer_status(Agent::Kimi, trust),
+            Some(Status::Blocked)
+        );
+    }
+
+    #[test]
+    fn handover_empty_composer_requires_each_known_placeholder_or_a_blank_input() {
+        for (agent, empty, with_draft) in [
+            (
+                Agent::Antigravity,
+                "────────\n> Auto mode: edits & safe commands auto-approved (sh...\n────────\n? for shortcuts",
+                "────────\n> Auto mode: I want to discuss approval modes\n────────\n? for shortcuts",
+            ),
+            (
+                Agent::Codex,
+                "› Ask Codex to do anything\n? for shortcuts",
+                "› Ask Codex to do anything\nMore draft text\n? for shortcuts",
+            ),
+            (
+                Agent::Claude,
+                "───────\n❯\n───────\n[Workbench-Handover-QA](master* +1 ?1) | Cost: $0.00\nModel: glm-5.2/high/nofast | Duration: 35s\n⏩ auto mode on (shift+tab to cycle) · ← for agents",
+                "───────\n❯ I am typing now\n───────\n? for shortcuts",
+            ),
+            (
+                Agent::OpenCode,
+                "┃ Ask anything... \"Implement pagination\"\n┃\n┃ Build · Codex\n╹▀▀\ntab agents ctrl+p commands",
+                "┃ Add pagination\n┃\n┃ Build · Codex\n╹▀▀\ntab agents ctrl+p commands",
+            ),
+            (
+                Agent::Kimi,
+                "✨\nctrl+x to switch mode",
+                "✨ Existing draft\nctrl+x to switch mode",
+            ),
+        ] {
+            assert!(handover_composer_empty(agent, empty), "{agent:?}");
+            assert!(!handover_composer_empty(agent, with_draft), "{agent:?}");
+        }
+    }
+
+    #[test]
+    fn codex_update_hook_review_and_rate_limits_are_human_confirmation_gates() {
+        for panel in [
+            "Update available · 0.172.0 -> 0.173.0\n1. Update now (runs `npm install -g @openai/codex`)\n2. Skip\n3. Skip until next version\nenter continue · esc skip",
+            "Hooks need review\n2 hooks are new or changed.\nHooks can run outside the sandbox after you trust them.\n1. Review hooks\n2. Trust all and continue\n3. Continue without trusting (hooks won’t run)\nenter confirm · esc skip",
+            "Approaching rate limits\nSwitch to gpt-6-luna for lower credit usage?\n› 1. Switch to gpt-6-luna\nFast and affordable model for easier tasks.\n2. Keep current model\n3. Keep current model (never show again)\nHide future rate limit reminders about switching models\nenter select · esc back",
+        ] {
+            let screen = format!("› Ask Codex to do anything\n? for shortcuts\n{panel}");
+            assert_eq!(
+                handover_composer_status(Agent::Codex, &screen),
+                Some(Status::Blocked)
+            );
+            assert_eq!(
+                status(Agent::Codex, Status::Ready, &screen),
+                Status::Blocked
+            );
+            assert!(!handover_composer_empty(Agent::Codex, &screen));
+        }
+    }
+
+    #[test]
+    fn handover_draft_finds_a_wrapped_token_in_a_long_composer() {
+        for (agent, marker) in [(Agent::Codex, '›'), (Agent::Claude, '❯')] {
+            let screen = format!(
+                "{marker} 真正的输入草稿\n{}AWB_HANDOVER:0123\nabcd\n─────────\n? for shortcuts",
+                "很多后续内容\n".repeat(10)
+            );
+            assert!(handover_composer_has(agent, &screen, "0123abcd"));
+            assert!(!handover_composer_empty(agent, &screen));
+        }
+    }
+
+    #[test]
+    fn codex_wrapped_queue_remains_working_and_status_footer_is_outside_the_composer() {
+        let ready = "› Ask Codex to do anything\n\nGPT-6.2-Sol high · ~\\AppData\\Local\\Temp\\demo-\nproject · Previous prompt with token 0123abcd\n← for agents · ? for shortcuts";
+        let queue = "• Messages to be submitted after next tool call (press esc to interrupt and\nsend immediately)\n↳ Queued content\n  continued content\n⚠ weekly limit: 6% left · /status";
+        let active = format!("• Working (2s • esc to interrupt)\n{queue}\n{ready}");
+        assert_eq!(
+            handover_composer_status(Agent::Codex, &active),
+            Some(Status::Working)
+        );
+        assert_eq!(
+            status(Agent::Codex, Status::Ready, &active),
+            Status::Working
+        );
+        assert!(!handover_composer_empty(Agent::Codex, &active));
+        assert!(handover_composer_empty(Agent::Codex, ready));
+        assert!(!handover_composer_has(Agent::Codex, ready, "0123abcd"));
     }
 
     #[test]

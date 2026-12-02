@@ -30,7 +30,7 @@ impl AgentIcons {
             .a11y_hidden()
     }
 
-    pub fn view(&self, agent: Agent) -> El {
+    pub fn view(&self, agent: Agent, size: f32) -> El {
         let image = match agent {
             Agent::Codex => &self.codex,
             Agent::Claude => &self.claude,
@@ -39,7 +39,7 @@ impl AgentIcons {
             Agent::Kimi => &self.kimi,
         };
         el().key("agent-icon")
-            .size(20.0, 20.0)
+            .size(size, size)
             .pixels_fit(image.pixels(), SurfaceFit::Fit)
             .a11y_hidden()
     }

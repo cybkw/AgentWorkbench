@@ -1008,6 +1008,53 @@ impl TerminalDisplay {
         }
         text
     }
+
+    /// Reassemble recent terminal text without changing the viewed scroll position.
+    pub fn logical_lines(&mut self, max_history_lines: usize) -> Vec<String> {
+        let screen = self.parser.screen_mut();
+        let offset = screen.scrollback();
+        let (rows, cols) = screen.size();
+        let rows = usize::from(rows.get());
+        let history = if screen.alternate_screen() {
+            0
+        } else {
+            screen.scrollback_len().min(max_history_lines)
+        };
+        let mut partial = false;
+        if history < screen.scrollback_len() {
+            screen.set_scrollback(history + 1);
+            partial = screen.row_wrapped(0);
+        }
+
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        let mut remaining = history;
+        loop {
+            screen.set_scrollback(remaining);
+            let count = if remaining == 0 {
+                rows
+            } else {
+                remaining.min(rows)
+            };
+            for (index, row) in screen.rows(0, cols.get()).take(count).enumerate() {
+                if !partial {
+                    line.push_str(&row);
+                }
+                if !screen.row_wrapped(index as u16) {
+                    if !partial {
+                        lines.push(std::mem::take(&mut line));
+                    }
+                    partial = false;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+            remaining -= count;
+        }
+        screen.set_scrollback(offset);
+        lines
+    }
 }
 
 fn grid_size(cols: u16, rows: u16) -> (NonZeroU16, NonZeroU16) {
@@ -2016,6 +2063,29 @@ mod tests {
         display.resize(14, 4);
         assert_eq!(display.parser.screen().size(), grid_size(14, 4));
         assert_eq!(display.rows.len(), 4);
+    }
+
+    #[test]
+    fn handover_logical_lines_join_soft_wraps_across_history_and_restore_scroll_position() {
+        let mut display = TerminalDisplay::new(13, 3);
+        let begin = "<<<AWB_HANDOVER_BEGIN:1234abcd>>>>";
+        let end = "<<<AWB_HANDOVER_END:1234abcd>>>>";
+        let echo = format!("prompt echo: {begin} and {end} between other text");
+        display.process(format!("{echo}\r\n{begin}\r\n你好 next action\r\n{end}").as_bytes());
+        display.scroll(2);
+        let offset = display.parser.screen().scrollback();
+        assert_eq!(offset, 2);
+        let logical = display.logical_lines(200);
+        assert_eq!(logical, [echo.as_str(), begin, "你好 next action", end]);
+        assert_eq!(display.parser.screen().scrollback(), offset);
+        assert_eq!(display.logical_lines(0), [end]);
+        assert_eq!(display.parser.screen().scrollback(), offset);
+
+        display.process(b"\x1b[?1049h\x1b[Honly alt");
+        assert_eq!(display.logical_lines(200), ["only alt", "", ""]);
+        assert_eq!(display.parser.screen().scrollback(), 0);
+        display.process(b"\x1b[?1049l");
+        assert_eq!(display.logical_lines(200), logical);
     }
 
     fn user_turn(display: &mut TerminalDisplay, prompt: &str) {

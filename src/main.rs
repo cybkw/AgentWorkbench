@@ -6,6 +6,7 @@ mod antigravity_history;
 mod app;
 mod codex_preflight;
 mod conpty;
+mod handover;
 mod launch;
 #[cfg(windows)]
 mod platform;

@@ -1,4 +1,4 @@
-use std::f32::consts::FRAC_PI_2;
+use std::{collections::HashMap, f32::consts::FRAC_PI_2};
 
 use rune::{
     Color, Cursor, Cx, El, FileDialogOptions, Icon, LineCap, LoopSpec, MotionIntent, Path, Phase,
@@ -10,6 +10,7 @@ use crate::agent_status::{Agent, Status};
 use crate::app::{
     CloseTarget, ExternalProjectTarget, History, RecordingStatus, Section, Session, State,
 };
+use crate::handover::{HandoverDialog, HandoverDocViewer, HandoverFallback};
 use crate::launch::codex_accounts;
 use crate::projects::{Conversation, HistorySnapshot, Message, Project};
 use crate::terminal_view::terminal_view;
@@ -48,8 +49,11 @@ const AGENT_TREE_ML: f32 = 20.0;
 const AGENT_TREE_PL: f32 = 12.0;
 const AGENT_TREE_PR: f32 = 8.0;
 const AGENT_TREE_INSET: f32 = AGENT_TREE_ML + AGENT_TREE_PL;
-const AGENT_ROW_HEIGHT: f32 = 40.0;
-const AGENT_ROW_GAP: f32 = 4.0;
+const AGENT_ROW_HEIGHT: f32 = 48.0;
+const AGENT_ROW_GAP: f32 = 8.0;
+const AGENT_ICON_BOX: f32 = 28.0;
+const AGENT_NODE_PADDING: f32 = 10.0;
+const AGENT_ICON_CENTER_X: f32 = AGENT_TREE_PL + AGENT_NODE_PADDING + AGENT_ICON_BOX * 0.5;
 const PROJECT_EXPANDED_PB: f32 = 8.0;
 const PROJECT_PILL_INSET_Y: f32 = 4.0;
 const PROJECT_PILL_RADIUS: f32 = 12.0;
@@ -88,6 +92,18 @@ static PROJECT_FOLDER_OPEN: Icon = Icon {
     name: "project-folder-open",
     view: 20.0,
     body: r#"<path d="M2.25 14.5 V5.5 A2 2 0 0 1 4.25 3.5 H7.35 C8.0 3.5 8.6 3.82 8.98 4.35 L9.6 5.25 C9.9 5.68 10.4 5.95 10.95 5.95 H14.75 A1.75 1.75 0 0 1 16.5 7.7 V8.75" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.25 14.75 L3.85 9.95 C4.1 9.2 4.8 8.7 5.6 8.7 H16.55 C17.55 8.7 18.25 9.65 17.95 10.6 L16.6 15.1 C16.35 15.92 15.6 16.5 14.75 16.5 H4.0 C3.0 16.5 2.25 15.72 2.25 14.75 Z" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static PROJECT_PIN_OUTLINE: Icon = Icon {
+    name: "project-pin-outline",
+    view: 16.0,
+    body: r#"<path d="M9.75 2.25 L13.75 6.25 L12.5 7.5 L11.85 6.85 L9.3 9.4 V11.25 L8.45 12.1 L3.9 7.55 L4.75 6.7 H6.6 L9.15 4.15 L8.5 3.5 Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.15 9.85 L2.25 13.75" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
+static PROJECT_PIN_FILLED: Icon = Icon {
+    name: "project-pin-filled",
+    view: 16.0,
+    body: r#"<path d="M9.75 2.25 L13.75 6.25 L12.5 7.5 L11.85 6.85 L9.3 9.4 V11.25 L8.45 12.1 L3.9 7.55 L4.75 6.7 H6.6 L9.15 4.15 L8.5 3.5 Z" fill="currentColor" fill-opacity="0.34" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.15 9.85 L2.25 13.75" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>"#,
 };
 
 fn color(hex: u32) -> Color {
@@ -211,6 +227,31 @@ pub fn view(state: &State, _: &mut Cx<State>) -> El {
                 .map(terminal_close_confirmation),
             _ => None,
         })
+        .children(state.history_deletion.as_ref().map(|deletion| {
+            destructive_confirmation(
+                "history-delete",
+                "删除对话记录？".into(),
+                format!("「{}」将从本机工作台的对话记录中移除。", deletion.title),
+                "删除",
+                |state, tx| {
+                    state.history_deletion = None;
+                    tx.instant();
+                },
+                State::confirm_history_delete,
+            )
+        }))
+        .children(
+            state
+                .handover_dialog
+                .as_ref()
+                .map(|dialog| handover_dialog(state, dialog)),
+        )
+        .children(
+            state
+                .handover_doc_viewer
+                .as_ref()
+                .map(|doc| handover_doc_viewer(state, doc)),
+        )
 }
 
 fn terminal_mark(tone: u32) -> El {
@@ -368,6 +409,46 @@ struct SidebarBranchMetrics {
     project_index: usize,
     expanded: bool,
     agents: Vec<(u64, Status)>,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectAgent {
+    id: u64,
+    agent: Agent,
+    status: Status,
+    from: Option<u64>,
+    generation: Option<u32>,
+}
+
+fn order_project_agents(agents: &[ProjectAgent]) -> Vec<ProjectAgent> {
+    let mut children: HashMap<u64, Vec<ProjectAgent>> = HashMap::new();
+    let mut roots = Vec::new();
+    for agent in agents {
+        // A child always has a newer terminal ID. An invisible parent leaves a root.
+        if let Some(parent) = agent.from.filter(|parent| {
+            *parent < agent.id && agents.binary_search_by_key(parent, |node| node.id).is_ok()
+        }) {
+            children.entry(parent).or_default().push(*agent);
+        } else {
+            roots.push(*agent);
+        }
+    }
+
+    let mut stack = roots
+        .into_iter()
+        .rev()
+        .map(|node| (node, false))
+        .collect::<Vec<_>>();
+    let mut ordered = Vec::with_capacity(agents.len());
+    while let Some((node, visited)) = stack.pop() {
+        if !visited && let Some(branch) = children.remove(&node.id) {
+            stack.push((node, true));
+            stack.extend(branch.into_iter().map(|child| (child, false)));
+        } else {
+            ordered.push(node);
+        }
+    }
+    ordered
 }
 
 fn compute_sidebar_layout(
@@ -538,7 +619,19 @@ fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>)
         .filter(|session| session.process.is_some())
     {
         if let Some((agent, status)) = session.agent {
-            agents[session.project].push((session.id, agent, status));
+            let delivered = !state.handover_target_pending(session.id);
+            agents[session.project].push(ProjectAgent {
+                id: session.id,
+                agent,
+                status,
+                from: session.handover_from.filter(|_| delivered),
+                generation: session.handover_generation.filter(|_| delivered),
+            });
+        }
+    }
+    for branch in &mut agents {
+        if branch.iter().any(|agent| agent.from.is_some()) {
+            *branch = order_project_agents(branch);
         }
     }
     let active_agent = state
@@ -574,7 +667,7 @@ fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>)
             expanded: state.project_expanded(index),
             agents: agents[index]
                 .iter()
-                .map(|&(id, _, status)| (id, status))
+                .map(|agent| (agent.id, agent.status))
                 .collect(),
         })
         .collect::<Vec<_>>();
@@ -587,7 +680,7 @@ fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>)
             let agent_has_pill = state.project == Some(index)
                 && expanded
                 && active_agent.is_some_and(|active_id| {
-                    agents[index].iter().any(|&(id, _, _)| id == active_id)
+                    agents[index].iter().any(|agent| agent.id == active_id)
                 });
             project_branch(
                 state,
@@ -633,7 +726,7 @@ fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>)
             .children(border_beam.map(|target| {
                 let working = agents[target.index]
                     .iter()
-                    .any(|&(_, _, status)| status == Status::Working);
+                    .any(|agent| agent.status == Status::Working);
                 project_border_beam(target, working)
             }))
             .children(pill_target.map(sidebar_glass_pill))
@@ -759,7 +852,7 @@ fn project_branch(
     state: &State,
     index: usize,
     project: &Project,
-    agents: &[(u64, Agent, Status)],
+    agents: &[ProjectAgent],
     active_agent: Option<u64>,
     pill_on_header: bool,
 ) -> El {
@@ -782,21 +875,16 @@ fn project_branch(
                 .grow(1.0)
                 .gap(4.0)
                 .child(
-                    row()
-                        .min_w(0.0)
-                        .gap(7.0)
-                        .center_y()
-                        .child(
-                            label(
-                                project.name(),
-                                15.5,
-                                650.0,
-                                if selected { ACCENT } else { FOREGROUND },
-                            )
-                            .min_w(0.0)
-                            .truncate(),
+                    row().min_w(0.0).gap(7.0).center_y().child(
+                        label(
+                            project.name(),
+                            15.5,
+                            650.0,
+                            if selected { ACCENT } else { FOREGROUND },
                         )
-                        .children(project.pinned.then(|| label("置顶", 10.0, 560.0, ACCENT))),
+                        .min_w(0.0)
+                        .truncate(),
+                    ),
                 )
                 .child(path_label(directory)),
         )
@@ -901,7 +989,7 @@ fn project_branch(
                 .children((!agents.is_empty()).then(|| {
                     let waiting = agents
                         .iter()
-                        .filter(|(_, _, status)| *status == Status::Blocked)
+                        .filter(|agent| agent.status == Status::Blocked)
                         .count();
                     if !expanded && waiting > 0 {
                         label(format!("{waiting} 待确认"), 12.0, 600.0, CONFIRM)
@@ -910,6 +998,7 @@ fn project_branch(
                     }
                 }))
                 .child({
+                    let pinned = project.pinned;
                     let add_btn = button(
                         format!("new-terminal-{index}"),
                         "＋",
@@ -922,11 +1011,70 @@ fn project_branch(
                     .px(8.0)
                     .help("新建终端")
                     .label(format!("在 {} 新建终端", project.name()));
-                    if selected {
+                    let add_btn = if selected {
                         add_btn
                     } else {
                         add_btn.group_opacity(0.0, 1.0)
-                    }
+                    };
+                    let pin_btn = el()
+                        .key(format!("pin-project-{index}"))
+                        .role("button")
+                        .label(if pinned {
+                            format!("取消置顶 {}", project.name())
+                        } else {
+                            format!("置顶 {}", project.name())
+                        })
+                        .help(if pinned {
+                            "取消置顶"
+                        } else {
+                            "置顶项目"
+                        })
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(26.0, 28.0)
+                        .center()
+                        .radius(7.0)
+                        .continuous_corners()
+                        .fill(if pinned {
+                            color_alpha(ACCENT, 0.14)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover(if pinned {
+                            color_alpha(ACCENT, 0.24)
+                        } else {
+                            color_alpha(RAISED, 0.85)
+                        })
+                        .border(
+                            if pinned { 1.0 } else { 0.0 },
+                            if pinned {
+                                color_alpha(ACCENT, 0.34)
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                        )
+                        .disabled(state.catalog_busy)
+                        .child(
+                            icon(
+                                if pinned {
+                                    &PROJECT_PIN_FILLED
+                                } else {
+                                    &PROJECT_PIN_OUTLINE
+                                },
+                                14.5,
+                            )
+                            .key(format!("project-pin-icon-{index}"))
+                            .color(if pinned {
+                                color(ACCENT)
+                            } else {
+                                color_alpha(MUTED, 0.45)
+                            })
+                            .a11y_hidden(),
+                        )
+                        .on_press(move |state: &mut State| {
+                            state.set_project_pinned(index, !pinned)
+                        });
+                    row().gap(4.0).center_y().child(add_btn).child(pin_btn)
                 }),
         );
     if expanded && !agents.is_empty() {
@@ -939,8 +1087,9 @@ fn project_branch(
                 .pb(PROJECT_EXPANDED_PB)
                 .gap(AGENT_ROW_GAP)
                 .child(project_agent_tree_guides(index, agents.len(), selected))
-                .children(agents.iter().map(|&(id, agent, status)| {
-                    agent_node(state, id, agent, status, active_agent == Some(id))
+                .children(project_handover_links(index, agents))
+                .children(agents.iter().map(|agent| {
+                    agent_node(state, *agent, agents, active_agent == Some(agent.id))
                 })),
         );
     }
@@ -948,9 +1097,11 @@ fn project_branch(
 }
 
 fn agent_guide_mid_y(index: usize) -> f32 {
-    TREE_GUIDE_TOP_OVERLAP
-        + index as f32 * (AGENT_ROW_HEIGHT + AGENT_ROW_GAP)
-        + AGENT_ROW_HEIGHT * 0.5
+    TREE_GUIDE_TOP_OVERLAP + agent_mid_y(index)
+}
+
+fn agent_mid_y(index: usize) -> f32 {
+    index as f32 * (AGENT_ROW_HEIGHT + AGENT_ROW_GAP) + AGENT_ROW_HEIGHT * 0.5
 }
 
 fn project_agent_tree_guides(project_index: usize, count: usize, selected: bool) -> El {
@@ -992,8 +1143,98 @@ fn project_agent_tree_guides(project_index: usize, count: usize, selected: bool)
         .opacity(alpha)
 }
 
-fn agent_node(state: &State, id: u64, agent: Agent, status: Status, selected: bool) -> El {
+fn project_handover_links(project: usize, agents: &[ProjectAgent]) -> Option<El> {
+    let x = AGENT_ICON_CENTER_X;
+    let half = AGENT_ICON_BOX * 0.5 + 1.0;
+    let mut path = Path::new();
+    let mut has_links = false;
+    for (target, node) in agents.iter().enumerate() {
+        let Some(source) = node
+            .from
+            .and_then(|parent| agents.iter().position(|a| a.id == parent))
+        else {
+            continue;
+        };
+        if source <= target {
+            continue;
+        }
+        has_links = true;
+        if source == target + 1 {
+            let from = agent_mid_y(source) - half;
+            let to = agent_mid_y(target) + half;
+            let mid = (from + to) * 0.5;
+            path = path
+                .move_to([x, from])
+                .line_to([x, to])
+                .move_to([x - 3.5, mid + 3.0])
+                .line_to([x, mid - 1.5])
+                .line_to([x + 3.5, mid + 3.0]);
+        } else {
+            let edge = x - half;
+            let rail = edge - 5.0;
+            let from = agent_mid_y(source);
+            let to = agent_mid_y(target);
+            path = path
+                .move_to([edge, from])
+                .line_to([rail + 2.0, from])
+                .quad_to([rail, from], [rail, from - 2.0])
+                .line_to([rail, to + 2.0])
+                .quad_to([rail, to], [rail + 2.0, to])
+                .line_to([edge, to])
+                .move_to([edge - 3.0, to - 3.0])
+                .line_to([edge, to])
+                .line_to([edge - 3.0, to + 3.0]);
+        }
+    }
+    has_links.then(|| {
+        canvas(Shape::new().stroke_path(&path, 1.5, LineCap::Round, color(COMPLETE)))
+            .key(format!("project-handover-links-{project}"))
+            .a11y_hidden()
+            .paint_order(1)
+            .absolute(0.0, 0.0)
+            .size(
+                x + 5.0,
+                agent_mid_y(agents.len() - 1) + AGENT_ROW_HEIGHT * 0.5,
+            )
+    })
+}
+
+fn agent_menu(can_handover: bool) -> PopupMenu {
+    PopupMenu::new()
+        .item(PopupItem::new("handover-agent", "交接至新会话").enabled(can_handover))
+        .separator()
+        .item(PopupItem::new("close-agent", "关闭"))
+}
+
+fn agent_node(state: &State, node: ProjectAgent, branch: &[ProjectAgent], selected: bool) -> El {
+    let ProjectAgent {
+        id,
+        agent,
+        status,
+        from,
+        generation,
+    } = node;
     let name = format!("{} · {id}", agent.label());
+    let successors = branch
+        .iter()
+        .filter(|node| node.from == Some(id))
+        .map(|node| format!("{} · {}", node.agent.label(), node.id))
+        .collect::<Vec<_>>();
+    let mut detail = Vec::new();
+    if let Some(parent) = from {
+        let source = branch.iter().find(|node| node.id == parent).map_or_else(
+            || parent.to_string(),
+            |node| format!("{} · {parent}", node.agent.label()),
+        );
+        detail.push(format!("承接自 {source}"));
+    }
+    if !successors.is_empty() {
+        detail.push(format!("已交棒给 {}", successors.join("、")));
+    }
+    let badge = generation
+        .map(|n| (format!("接棒 #{n}"), true))
+        .or_else(|| (!successors.is_empty()).then(|| ("已交棒".into(), false)));
+    let linked = badge.is_some();
     let (background, border, hover_fill) = match (selected, status) {
         (true, _) => (
             Color::TRANSPARENT,
@@ -1019,7 +1260,7 @@ fn agent_node(state: &State, id: u64, agent: Agent, status: Status, selected: bo
         .cursor(Cursor::Pointer)
         .w_full()
         .h(AGENT_ROW_HEIGHT)
-        .px(10.0)
+        .px(AGENT_NODE_PADDING)
         .gap(9.0)
         .center_y()
         .radius(AGENT_PILL_RADIUS)
@@ -1027,27 +1268,91 @@ fn agent_node(state: &State, id: u64, agent: Agent, status: Status, selected: bo
         .fill(background)
         .hover(hover_fill)
         .border(if selected { 0.0 } else { 1.0 }, border)
-        .children(state.agent_icons.as_ref().map(|icons| icons.view(agent)))
         .child(
-            label(
-                name.clone(),
-                13.0,
-                570.0,
-                if selected { ACCENT } else { FOREGROUND },
-            )
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate()
-            .help_when_truncated(name),
+            el().key(format!("agent-icon-box-{id}"))
+                .size(AGENT_ICON_BOX, AGENT_ICON_BOX)
+                .center()
+                .radius(8.0)
+                .fill(color(SURFACE))
+                .border(
+                    1.0,
+                    if selected || linked {
+                        color_alpha(COMPLETE, 0.4)
+                    } else {
+                        color(LINE)
+                    },
+                )
+                .a11y_hidden()
+                .children(
+                    state
+                        .agent_icons
+                        .as_ref()
+                        .map(|icons| icons.view(agent, 18.0)),
+                ),
         )
-        .child(status_chip(status, status_label(status)))
-        .on_secondary_press(move |_: &mut State, press, tx| {
-            let menu = PopupMenu::new().item(PopupItem::new("close-agent", "关闭"));
-            tx.popup_menu(menu, press, move |state: &mut State, picked, _| {
-                if picked == Some("close-agent") {
-                    state.ask_close(id);
-                }
-            });
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            label(
+                                name.clone(),
+                                13.0,
+                                570.0,
+                                if selected { ACCENT } else { FOREGROUND },
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .help_when_truncated(if linked {
+                                format!("{name} · {}", detail.join(" · "))
+                            } else {
+                                name
+                            }),
+                        )
+                        .child(status_chip(status, status_label(status))),
+                )
+                .children(badge.map(|(text, incoming)| {
+                    let (tone, fill, border) = if incoming {
+                        (
+                            COMPLETE,
+                            color_alpha(COMPLETE, 0.14),
+                            color_alpha(COMPLETE, 0.45),
+                        )
+                    } else {
+                        (MUTED, color_alpha(RAISED, 0.85), color_alpha(LINE, 0.65))
+                    };
+                    row()
+                        .key(format!("handover-badge-{id}"))
+                        .label(text.clone())
+                        .self_start()
+                        .h(18.0)
+                        .px(5.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(fill)
+                        .border(1.0, border)
+                        .help(detail.join(" · "))
+                        .child(label(text, 10.5, 550.0, tone))
+                })),
+        )
+        .on_secondary_press(move |state: &mut State, press, tx| {
+            tx.popup_menu(
+                agent_menu(state.can_handover_session(id)),
+                press,
+                move |state: &mut State, picked, _| match picked {
+                    Some("handover-agent") => state.open_handover_dialog(id),
+                    Some("close-agent") => state.ask_close(id),
+                    _ => {}
+                },
+            );
         })
         .on_press_tx(move |state: &mut State, tx| state.select_session(id, tx))
 }
@@ -1346,7 +1651,38 @@ fn workspace(state: &State) -> El {
     if let Some(CloseTarget::Project(index)) = state.closing {
         body = body.child(project_close_confirmation(state, index));
     }
+    body = body.children(
+        state
+            .handover_fallback
+            .as_ref()
+            .map(handover_fallback_banner),
+    );
     if let Some(project) = state.project {
+        body = body.children(
+            state
+                .handovers
+                .iter()
+                .filter(|job| {
+                    state.sessions.iter().any(|session| {
+                        session.id == job.source_session_id && session.project == project
+                    })
+                })
+                .map(|job| {
+                    let (message, blocked) = state.handover_banner(job);
+                    let id = job.id;
+                    handover_banner(
+                        &format!("handover-progress-{id}"),
+                        &message,
+                        blocked,
+                        [button(
+                            format!("handover-cancel-{id}"),
+                            "取消",
+                            false,
+                            move |state, _| state.cancel_handover(id),
+                        )],
+                    )
+                }),
+        );
         body = body.child(match state.section {
             Section::Terminal => terminals(state, project),
             Section::History => history(state),
@@ -1354,7 +1690,12 @@ fn workspace(state: &State) -> El {
     } else {
         body = body.child(empty_panel("打开项目终端", ""));
     }
-    if let Some(notice) = &state.notice {
+    if let Some(notice) = &state.notice
+        && state
+            .handover_fallback
+            .as_ref()
+            .is_none_or(|fallback| &fallback.reason != notice)
+    {
         body = body.child(
             label(notice, 12.0, 520.0, DANGER)
                 .w_full()
@@ -1396,12 +1737,29 @@ fn project_close_confirmation(state: &State, index: usize) -> El {
 
 fn terminal_close_confirmation(session: &Session) -> El {
     let title = format!("关闭 {} · {}？", session_name(session), session.id);
-    let dismiss = |state: &mut State, tx: &mut Tx| {
-        state.closing = None;
-        tx.instant();
-    };
+    destructive_confirmation(
+        "terminal-close",
+        title,
+        "会话中仍在运行的进程将结束。",
+        "关闭终端",
+        |state, tx| {
+            state.closing = None;
+            tx.instant();
+        },
+        State::confirm_close,
+    )
+}
+
+fn destructive_confirmation(
+    key: &str,
+    title: String,
+    detail: impl Into<String>,
+    action: &str,
+    dismiss: fn(&mut State, &mut Tx),
+    confirm: fn(&mut State, &mut Tx),
+) -> El {
     col()
-        .key("terminal-close-overlay")
+        .key(format!("{key}-overlay"))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -1409,7 +1767,7 @@ fn terminal_close_confirmation(session: &Session) -> El {
         .fill(color_alpha(INK, 0.64))
         .child(
             col()
-                .key("terminal-close-dialog")
+                .key(format!("{key}-dialog"))
                 .role("alertdialog")
                 .label(title.clone())
                 .modal_tx(false, dismiss)
@@ -1423,26 +1781,260 @@ fn terminal_close_confirmation(session: &Session) -> El {
                 .border_gradient(1.0, color_alpha(0xf5f5f7, 0.22), color_alpha(LINE, 0.35))
                 .shadow(12.0, 32.0, color_alpha(0x000000, 0.50))
                 .child(label(title, 18.0, 660.0, FOREGROUND).wrap())
-                .child(label("会话中仍在运行的进程将结束。", 14.0, 400.0, MUTED).wrap())
+                .child(label(detail, 14.0, 400.0, MUTED).wrap_anywhere())
                 .child(
                     row()
                         .w_full()
                         .justify_end()
                         .gap(8.0)
-                        .child(button("terminal-close-cancel", "取消", false, dismiss).autofocus())
+                        .child(button(format!("{key}-cancel"), "取消", false, dismiss).autofocus())
                         .child(
-                            button(
-                                "terminal-close-confirm",
-                                "关闭终端",
-                                false,
-                                State::confirm_close,
-                            )
-                            .fill(color(CLOSE_FILL))
-                            .hover(color(CLOSE_HOVER))
-                            .border(1.0, color_alpha(DANGER, 0.35)),
+                            button(format!("{key}-confirm"), action, false, confirm)
+                                .fill(color(CLOSE_FILL))
+                                .hover(color(CLOSE_HOVER))
+                                .border(1.0, color_alpha(DANGER, 0.35)),
                         ),
                 ),
         )
+}
+
+fn handover_overlay(
+    key: &str,
+    title: &str,
+    width: f32,
+    dismiss: fn(&mut State, &mut Tx),
+    contents: El,
+) -> El {
+    col()
+        .key(format!("{key}-overlay"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(color_alpha(INK, 0.64))
+        .child(
+            contents
+                .key(format!("{key}-dialog"))
+                .role("dialog")
+                .label(title)
+                .modal_tx(false, dismiss)
+                .w(width)
+                .padding(22.0)
+                .gap(14.0)
+                .radius(16.0)
+                .continuous_corners()
+                .fill(color(SURFACE))
+                .border(1.0, color_alpha(COMPLETE, 0.34))
+                .shadow(12.0, 32.0, color_alpha(0, 0.5)),
+        )
+}
+
+fn handover_dialog(state: &State, dialog: &HandoverDialog) -> El {
+    let source = format!(
+        "来源「{} · {}」",
+        dialog.source_agent.label(),
+        dialog.source_session_id
+    );
+    let content = col()
+        .child(col().gap(5.0)
+            .child(label("交接至新会话", 17.0, 650.0, FOREGROUND))
+            .child(label(source.clone(), 12.5, 400.0, MUTED).truncate().help_when_truncated(source)))
+        .child(col().w_full().padding(12.0).radius(10.0)
+            .fill(color_alpha(COMPLETE, 0.06)).border(1.0, color_alpha(COMPLETE, 0.24))
+            .child(label(
+                "自动向当前会话提炼「目标 / 已验证决策 / 精确路径」并叠加客观 Git 变更生成交接文档，完成后自动打开新会话并仅投递 1 行读取引导（终端不刷屏，顶部可随时打开交接文档）。",
+                12.5, 400.0, MUTED,
+            ).wrap()))
+        .child(col().gap(8.0)
+            .child(label("目标 Agent（默认沿用当前，也可跨 Agent 接棒）", 12.5, 400.0, MUTED).wrap())
+            .child(row().w_full().gap(3.0).children(Agent::ALL.map(|agent| {
+                handover_target_button(state, agent, dialog.target_agent == agent)
+            }))))
+        .child(col().gap(8.0)
+            .child(label("下一阶段目标（选填）", 12.5, 400.0, MUTED))
+            .child(row().w_full().h(36.0).px(10.0).center_y()
+                .radius(8.0).fill(color(RAISED)).border(1.0, color(LINE))
+                .child(text_input(&dialog.next_goal, TextStyle::new(12.5, 400.0))
+                    .key("handover-next-goal").label("下一阶段目标").grow(1.0).min_w(0.0)
+                    .py(4.0).color(color(FOREGROUND))
+                    .placeholder("例如：进入编码阶段，或补齐跨平台回归测试", color(MUTED))
+                    .on_edit(|state: &mut State| &mut state.handover_dialog.as_mut().expect("handover dialog is open").next_goal))))
+        .child(row().w_full().justify_end().gap(8.0)
+            .child(button("handover-dialog-cancel", "取消", false, dismiss_handover_dialog))
+            .child(button("handover-confirm", "交接至新会话", true, State::confirm_handover)
+                .fill(color_alpha(COMPLETE, 0.20)).hover(color_alpha(COMPLETE, 0.28))
+                .border(1.0, color_alpha(COMPLETE, 0.65))));
+    handover_overlay(
+        "handover",
+        "交接至新会话",
+        (state.window_width - 32.0).clamp(0.0, 520.0),
+        dismiss_handover_dialog,
+        content,
+    )
+}
+
+fn handover_target_button(state: &State, agent: Agent, selected: bool) -> El {
+    let (fill, border) = if selected {
+        (color_alpha(COMPLETE, 0.16), color_alpha(COMPLETE, 0.65))
+    } else {
+        (color(RAISED), color(LINE))
+    };
+    let width = match agent {
+        Agent::Antigravity => 100.0,
+        Agent::Codex => 73.0,
+        Agent::Claude => 112.0,
+        Agent::OpenCode => 90.0,
+        Agent::Kimi => 88.0,
+    };
+    row()
+        .key(format!("handover-target-{}", agent.history_key()))
+        .role("radio")
+        .label(agent.label())
+        .focusable(true)
+        .focus_selected(selected)
+        .size(width, 32.0)
+        .px(3.0)
+        .gap(3.0)
+        .center()
+        .radius(7.0)
+        .cursor(Cursor::Pointer)
+        .fill(fill)
+        .border(1.0, border)
+        .hover(color(HOVER))
+        .child(
+            el().size(16.0, 16.0).children(
+                state
+                    .agent_icons
+                    .as_ref()
+                    .map(|icons| icons.view(agent, 16.0)),
+            ),
+        )
+        .child(
+            label(agent.label(), 12.0, 450.0, FOREGROUND)
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(agent.label()),
+        )
+        .on_press_tx(move |state: &mut State, tx| {
+            state.set_handover_target(agent);
+            tx.instant();
+        })
+}
+
+fn dismiss_handover_dialog(state: &mut State, tx: &mut Tx) {
+    state.handover_dialog = None;
+    tx.instant();
+}
+
+fn handover_doc_viewer(state: &State, doc: &HandoverDocViewer) -> El {
+    let close = |state: &mut State, tx: &mut Tx| {
+        state.handover_doc_viewer = None;
+        tx.instant();
+    };
+    let content = col()
+        .h(440.0)
+        .child(label(doc.title.clone(), 17.0, 650.0, FOREGROUND))
+        .children(
+            (!doc.path.as_os_str().is_empty()).then(|| path_label(doc.path.display().to_string())),
+        )
+        .child(
+            col()
+                .key("handover-document-text")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    label(doc.content.clone(), 13.0, 400.0, FOREGROUND)
+                        .w_full()
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(button(
+                    "handover-copy-document",
+                    "复制全文",
+                    false,
+                    |state, tx| {
+                        if let Some(doc) = &state.handover_doc_viewer {
+                            tx.copy(&doc.content);
+                        }
+                    },
+                ))
+                .child(button("handover-close-document", "关闭", false, close)),
+        );
+    handover_overlay(
+        "handover-document",
+        &doc.title,
+        (state.window_width - 32.0).clamp(0.0, 680.0),
+        close,
+        content,
+    )
+}
+
+fn handover_banner(
+    key: &str,
+    message: &str,
+    blocked: bool,
+    actions: impl IntoIterator<Item = El>,
+) -> El {
+    let tone = if blocked { CONFIRM } else { ACCENT };
+    row()
+        .key(key)
+        .w_full()
+        .px(10.0)
+        .py(5.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(color_alpha(tone, 0.08))
+        .border(1.0, color_alpha(tone, 0.26))
+        .child(agent_indicator(if blocked {
+            Status::Blocked
+        } else {
+            Status::Working
+        }))
+        .child(
+            label(
+                message,
+                12.5,
+                520.0,
+                if blocked { CONFIRM } else { FOREGROUND },
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .help_when_truncated(message),
+        )
+        .children(actions.into_iter().map(|action| action.h(28.0).px(9.0)))
+}
+
+fn handover_fallback_banner(fallback: &HandoverFallback) -> El {
+    handover_banner(
+        "handover-fallback",
+        &format!("会话 {} · {}", fallback.source_session_id, fallback.reason),
+        true,
+        [
+            button("handover-recover", "查看摘要", false, |state, _| {
+                state.open_handover_fallback()
+            })
+            .help(format!("{} 的交接摘要", fallback.project_root.display())),
+            button("handover-dismiss-fallback", "关闭", false, |state, _| {
+                if let Some(fallback) = state.handover_fallback.take()
+                    && state.notice.as_ref() == Some(&fallback.reason)
+                {
+                    state.notice = None;
+                }
+            }),
+        ],
+    )
 }
 
 fn empty_panel(title: &str, subtitle: &str) -> El {
@@ -1507,6 +2099,16 @@ fn terminals(state: &State, project: usize) -> El {
                         .py(2.0)
                         .radius(6.0)
                         .fill(color_alpha(SURFACE, 0.72))
+                }))
+                .children(selected.handover_doc.as_ref().map(|_| {
+                    button(
+                        "handover-open-document",
+                        "交接文档",
+                        false,
+                        move |state, _| state.open_handover_doc(id),
+                    )
+                    .h(28.0)
+                    .px(10.0)
                 }))
                 .child(terminal_copy_button(selected)),
         )
@@ -1613,7 +2215,12 @@ fn terminal_tab(state: &State, session: &Session, selected: u64, multiple: bool)
     };
     let symbol = session
         .agent
-        .and_then(|(agent, _)| state.agent_icons.as_ref().map(|icons| icons.view(agent)))
+        .and_then(|(agent, _)| {
+            state
+                .agent_icons
+                .as_ref()
+                .map(|icons| icons.view(agent, 20.0))
+        })
         .unwrap_or_else(|| terminal_mark(ACCENT));
     let close_btn = el()
         .key(format!("close-terminal-{id}"))
@@ -1699,7 +2306,9 @@ fn terminal_copy_button(session: &Session) -> El {
 
 fn history(state: &State) -> El {
     let recording = state.selected_recording_status();
-    let count = if state.history_fork_busy {
+    let count = if state.history_delete_busy {
+        "正在删除对话记录…".to_owned()
+    } else if state.history_fork_busy {
         "正在核验目标 Codex 账号…".to_owned()
     } else {
         let base = match &state.history {
@@ -1949,7 +2558,7 @@ fn conversation_row(state: &State, index: usize, conversation: &Conversation) ->
                 state
                     .agent_icons
                     .as_ref()
-                    .map(|icons| icons.view(agent).size(18.0, 18.0))
+                    .map(|icons| icons.view(agent, 18.0))
             }))
             .child(
                 col()
@@ -1993,6 +2602,7 @@ fn conversation_menu(state: &mut State, index: usize, anchor: PopupAnchor, tx: &
     };
     let request =
         state.prepare_history_resume(index, &conversation.agent, &conversation.session_id);
+    let deletion = state.prepare_history_deletion(index);
     let can_resume = request.is_some();
     let can_fork = can_resume && !state.history_fork_busy;
     let mut menu = PopupMenu::new()
@@ -2012,12 +2622,21 @@ fn conversation_menu(state: &mut State, index: usize, anchor: PopupAnchor, tx: &
         options = options.item(PopupItem::new("fork-account-custom", "选择其他配置目录…"));
         menu = menu.submenu_enabled("使用其他账号继续", options, can_fork);
     }
+    menu = menu
+        .separator()
+        .item(PopupItem::new("delete-conversation", "删除对话记录…").enabled(deletion.is_some()));
     if state.conversation != Some(index) {
         state.conversation = Some(index);
         state.message_page = 0;
         state.message_detail = None;
     }
     tx.popup_menu(menu, anchor, move |state: &mut State, picked, tx| {
+        if picked == Some("delete-conversation") {
+            if let Some(deletion) = deletion {
+                state.ask_history_delete(deletion);
+            }
+            return;
+        }
         let (Some(picked), Some(request)) = (picked, request) else {
             return;
         };
@@ -2277,6 +2896,177 @@ fn history_agent(id: &str) -> (&str, Option<Agent>) {
 mod tests {
     use super::*;
 
+    fn project_agent(id: u64, agent: Agent, status: Status) -> ProjectAgent {
+        ProjectAgent {
+            id,
+            agent,
+            status,
+            from: None,
+            generation: None,
+        }
+    }
+
+    #[test]
+    fn handover_order_keeps_related_sessions_above_their_source() {
+        let mut agents = (1..=7)
+            .map(|id| project_agent(id, Agent::Codex, Status::Ready))
+            .collect::<Vec<_>>();
+        agents[2].from = Some(1);
+        agents[4].from = Some(3);
+        agents[5].from = Some(1);
+        agents[6].from = Some(99);
+        let ids = |agents: &[ProjectAgent]| {
+            order_project_agents(agents)
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&agents[..5]), [5, 3, 1, 2, 4]);
+        assert_eq!(ids(&agents), [6, 5, 3, 1, 2, 4, 7]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn handover_menu_and_dialog_follow_the_clicked_agent() {
+        let mut state = State::open();
+        let cwd = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let id = state.add_session_for_test(0, cwd, None);
+        state.set_handover_agent_for_test(id, Agent::Codex, Status::Ready);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        let menu = |rt: &mut rune::Runtime<State>| {
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+            let ([x, y, w, h], _) = rt.presented(&format!("agent-node-{id}")).unwrap();
+            rt.secondary_down(x + w * 0.5, y + h * 0.5);
+            rt.secondary_up(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+            let item = rt.popup_menu().unwrap().find("handover-agent").unwrap();
+            assert_eq!(item.title(), "交接至新会话");
+            item.is_enabled()
+        };
+        for status in [Status::Working, Status::Blocked] {
+            runtime.update(|state, _| state.sessions[0].agent = Some((Agent::Codex, status)));
+            assert!(!menu(&mut runtime));
+            runtime.resolve_popup(None).unwrap();
+            runtime.frame(1.0 / 60.0);
+        }
+        runtime.update(|state, _| state.sessions[0].agent = Some((Agent::Codex, Status::Ready)));
+        assert!(menu(&mut runtime));
+        runtime.resolve_popup(Some("handover-agent")).unwrap();
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let dialog = runtime.state.handover_dialog.as_ref().unwrap();
+        assert_eq!(dialog.source_session_id, id);
+        assert_eq!(dialog.target_agent, Agent::Codex);
+        let ([dx, _, dw, _], _) = runtime.presented("handover-dialog").unwrap();
+        for agent in Agent::ALL {
+            let ([x, _, w, _], _) = runtime
+                .presented(&format!("handover-target-{}", agent.history_key()))
+                .unwrap();
+            assert!(
+                x >= dx && x + w <= dx + dw,
+                "{} at {x}..{} versus dialog {dx}..{}",
+                agent.label(),
+                x + w,
+                dx + dw
+            );
+        }
+        let click = |rt: &mut rune::Runtime<State>, key| {
+            let ([x, y, w, h], _) = rt.presented(key).unwrap();
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+        };
+        click(&mut runtime, "handover-target-claude");
+        assert_eq!(
+            runtime.state.handover_dialog.as_ref().unwrap().target_agent,
+            Agent::Claude
+        );
+        click(&mut runtime, "handover-next-goal");
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Text("回归测试".into()),
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime
+                .state
+                .handover_dialog
+                .as_ref()
+                .unwrap()
+                .next_goal
+                .text,
+            "回归测试"
+        );
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.handover_dialog.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn handover_link_aligns_icon_centers_and_disappears_without_both_sessions() {
+        let mut state = State::open();
+        let cwd = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let source = state.add_session_for_test(0, cwd.clone(), None);
+        let target = state.add_session_for_test(0, cwd, None);
+        state.set_handover_agent_for_test(source, Agent::Codex, Status::Done);
+        state.set_handover_agent_for_test(target, Agent::Claude, Status::Ready);
+        state.sessions[1].handover_from = Some(source);
+        state.sessions[1].handover_generation = Some(2);
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        for id in [source, target] {
+            assert!(runtime.presented(&format!("handover-badge-{id}")).is_some());
+        }
+        let ([sx, sy, sw, sh], _) = runtime
+            .presented(&format!("agent-icon-box-{source}"))
+            .unwrap();
+        let ([tx, ty, _, _], _) = runtime
+            .presented(&format!("agent-icon-box-{target}"))
+            .unwrap();
+        let ([lx, ly, _, _], _) = runtime.presented("project-handover-links-0").unwrap();
+        assert!((sx - tx).abs() < 0.5);
+        assert!((lx + AGENT_ICON_CENTER_X - (sx + sw * 0.5)).abs() < 0.5);
+        assert!((sy + sh * 0.5 - ly - agent_mid_y(1)).abs() < 0.5);
+        assert!((sy - ty - AGENT_ROW_HEIGHT - AGENT_ROW_GAP).abs() < 0.5);
+        runtime.update(|state, tx| {
+            state.sessions[1].process = None;
+            tx.instant();
+        });
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.presented("project-handover-links-0").is_none());
+        assert!(
+            runtime
+                .presented(&format!("handover-badge-{source}"))
+                .is_none()
+        );
+    }
+
     #[test]
     fn long_history_message_opens_pages_and_copies_the_original_text() {
         let content = "界🦀\r\n".repeat(2_000);
@@ -2446,20 +3236,20 @@ mod tests {
         state.project = Some(0);
         fn view_fn(s: &State, _: &mut Cx<State>) -> El {
             let agents0 = [
-                (1, Agent::Codex, Status::Working),
-                (2, Agent::Claude, Status::Blocked),
+                project_agent(1, Agent::Codex, Status::Working),
+                project_agent(2, Agent::Claude, Status::Blocked),
             ];
-            let agents1 = [(3, Agent::Antigravity, Status::Done)];
+            let agents1 = [project_agent(3, Agent::Antigravity, Status::Done)];
             let metrics = vec![
                 SidebarBranchMetrics {
                     project_index: 0,
                     expanded: s.project_expanded(0),
-                    agents: agents0.iter().map(|&(id, _, st)| (id, st)).collect(),
+                    agents: agents0.iter().map(|node| (node.id, node.status)).collect(),
                 },
                 SidebarBranchMetrics {
                     project_index: 1,
                     expanded: s.project_expanded(1),
-                    agents: agents1.iter().map(|&(id, _, st)| (id, st)).collect(),
+                    agents: agents1.iter().map(|node| (node.id, node.status)).collect(),
                 },
             ];
             let (pill, beam) = compute_sidebar_layout(&metrics, s.project, Some(1), 300.0);
@@ -2715,5 +3505,90 @@ mod tests {
         }
         assert!(runtime.state.section == Section::History);
         assert!(runtime.presented("history").is_some());
+    }
+
+    #[test]
+    fn project_pin_button_toggles_pin_state_and_fits_sidebar() {
+        let temp = std::env::temp_dir().join(format!(
+            "awb-ui-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj_a = temp.join("AlphaProject");
+        let proj_b = temp.join("BetaProject");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let catalog_file = temp.join("projects.json");
+        let imported_a = crate::projects::Catalog::import(&catalog_file, &proj_a).unwrap();
+        crate::projects::Catalog::import(&catalog_file, &proj_b).unwrap();
+        crate::projects::Catalog::set_pinned(&catalog_file, &imported_a.path, true).unwrap();
+
+        let mut state = State::open();
+        state.catalog = crate::projects::Catalog::load(&catalog_file).unwrap();
+        state.set_catalog_path_for_test(Some(catalog_file.clone()));
+        state.project = Some(0);
+        state.section = Section::Terminal;
+        state.sidebar_width = Some(SIDEBAR_MIN_WIDTH);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+
+        let ([sb_x, _, sb_w, _], _) = runtime.presented("sidebar").expect("sidebar");
+        let ([p0_x, _, p0_w, p0_h], _) = runtime.presented("pin-project-0").expect("pin-project-0");
+        let ([p1_x, p1_y, p1_w, p1_h], _) =
+            runtime.presented("pin-project-1").expect("pin-project-1");
+        assert!(runtime.presented("project-pin-icon-0").is_some());
+        assert!(runtime.presented("project-pin-icon-1").is_some());
+        assert!(p0_w >= 24.0 && p0_h >= 24.0);
+        assert!(p1_w >= 24.0 && p1_h >= 24.0);
+        assert!(p0_x + p0_w <= sb_x + sb_w + 0.5);
+        assert!(p1_x + p1_w <= sb_x + sb_w + 0.5);
+
+        // Clicking pin-project-1 pins project 1 without changing the selected project.
+        runtime.pointer_down(p1_x + p1_w * 0.5, p1_y + p1_h * 0.5);
+        runtime.pointer_up(p1_x + p1_w * 0.5, p1_y + p1_h * 0.5);
+        runtime.frame(1.0 / 60.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut tx = Tx::default();
+        while runtime.state.catalog_busy && std::time::Instant::now() < deadline {
+            runtime.state.poll(0.0, &mut tx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !runtime.state.catalog_busy,
+            "notice: {:?}",
+            runtime.state.notice
+        );
+        assert!(
+            runtime.state.catalog.projects[1].pinned,
+            "notice: {:?}, projects: {:?}",
+            runtime.state.notice,
+            runtime
+                .state
+                .catalog
+                .projects
+                .iter()
+                .map(|p| (&p.path, p.pinned))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(runtime.state.project, Some(0));
+
+        // Clicking while catalog_busy does nothing.
+        runtime.state.catalog_busy = true;
+        runtime.frame(1.0 / 60.0);
+        let ([p0_x, p0_y, p0_w, p0_h], _) =
+            runtime.presented("pin-project-0").expect("pin-project-0");
+        runtime.pointer_down(p0_x + p0_w * 0.5, p0_y + p0_h * 0.5);
+        runtime.pointer_up(p0_x + p0_w * 0.5, p0_y + p0_h * 0.5);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.catalog.projects[0].pinned);
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }
