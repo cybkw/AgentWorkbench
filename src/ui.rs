@@ -287,7 +287,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .sessions
                 .iter()
                 .find(|session| session.id == id)
-                .map(terminal_close_confirmation),
+                .map(terminal_close_popover),
             _ => None,
         })
         .children(state.history_deletion.as_ref().map(|deletion| {
@@ -1818,14 +1818,21 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
                 )
                 .on_press_tx(move |state: &mut State, tx| state.select_session(id, tx)),
         )
-        .child(close_terminal_button(id, agent))
+        .child(close_terminal_button(
+            id,
+            agent,
+            matches!(state.closing, Some(CloseTarget::Terminal(target)) if target == id),
+        ))
         .on_secondary_press(move |state: &mut State, press, tx| {
             tx.popup_menu(
                 agent_menu(state.can_handover_session(id)),
                 press,
-                move |state: &mut State, picked, _| match picked {
+                move |state: &mut State, picked, tx| match picked {
                     Some("handover-agent") => state.open_handover_dialog(id),
-                    Some("close-agent") => state.ask_close(id),
+                    Some("close-agent") => {
+                        state.ask_close(id);
+                        tx.instant();
+                    }
                     _ => {}
                 },
             );
@@ -2249,22 +2256,64 @@ fn project_close_confirmation(state: &State, index: usize) -> El {
         }))
 }
 
-fn terminal_close_confirmation(session: &Session) -> El {
+fn terminal_close_popover(session: &Session) -> El {
     let title = format!(
         "关闭 {}？",
         session_title(session_agent(session), session.id)
     );
-    destructive_confirmation(
-        "terminal-close",
-        title,
-        "会话中仍在运行的进程将结束。",
-        "关闭终端",
-        |state, tx| {
-            state.closing = None;
-            tx.instant();
-        },
-        State::confirm_close,
-    )
+    let anchor = format!("close-terminal-{}", session.id);
+    let dismiss = |state: &mut State, tx: &mut Tx| {
+        state.closing = None;
+        tx.instant();
+    };
+    let border = color(LINE_STRONG);
+    let fill = color(MODAL_BG);
+    let tail = [[9.0, 1.0], [1.0, 7.0], [9.0, 13.0]];
+    col()
+        .key("terminal-close-popover")
+        .role("alertdialog")
+        .label(title.clone())
+        .anchored(&anchor, Side::Right, Align::Center, 12.0)
+        .modal_tx(true, dismiss)
+        .w(256.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(14.0)
+        .continuous_corners()
+        .fill(fill)
+        .border(1.0, border)
+        .shadow(8.0, 24.0, color_alpha(0x000000, 0.60))
+        .child(
+            col()
+                .gap(4.0)
+                .child(label(title, 14.0, 640.0, FOREGROUND).wrap())
+                .child(label("会话中仍在运行的进程将结束。", 12.0, 400.0, MUTED)),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(button("terminal-close-cancel", "取消", false, dismiss).autofocus())
+                .child(
+                    button(
+                        "terminal-close-confirm",
+                        "关闭终端",
+                        false,
+                        State::confirm_close,
+                    )
+                    .fill(color(CLOSE_FILL))
+                    .hover(color(CLOSE_HOVER))
+                    .border(1.0, color_alpha(DANGER, 0.42)),
+                ),
+        )
+        .child(
+            canvas(Shape::new().fill(tail, fill).stroke(tail, 1.0, border))
+                .key("terminal-close-tail")
+                .size(10.0, 14.0)
+                .anchored(anchor, Side::Right, Align::Center, 4.0)
+                .a11y_hidden(),
+        )
 }
 
 fn dashed_circle(
@@ -3697,7 +3746,7 @@ fn session_icon(state: &State, agent: Option<Agent>, size: f32) -> El {
         .a11y_hidden()
 }
 
-fn close_terminal_button(id: u64, agent: Option<Agent>) -> El {
+fn close_terminal_button(id: u64, agent: Option<Agent>, confirming: bool) -> El {
     el().key(format!("close-terminal-{id}"))
         .role("button")
         .label(format!("关闭 {}", session_title(agent, id)))
@@ -3708,8 +3757,13 @@ fn close_terminal_button(id: u64, agent: Option<Agent>) -> El {
         .center()
         .radius(4.0)
         .continuous_corners()
+        .fill(if confirming {
+            color(CLOSE_FILL)
+        } else {
+            Color::TRANSPARENT
+        })
         .hover(color(CLOSE_HOVER))
-        .group_opacity(0.0, 1.0)
+        .group_opacity(if confirming { 1.0 } else { 0.0 }, 1.0)
         .child(
             canvas(
                 Shape::new()
@@ -6011,6 +6065,13 @@ mod tests {
             (900.0, 560.0),
         );
         let mut quit_state = build_rich_state(Section::Terminal);
+        let mut close_state = build_rich_state(Section::Terminal);
+        close_state.ask_close(3);
+        render_shot(
+            "rune-terminal-close-popover-900.png",
+            close_state,
+            (900.0, 560.0),
+        );
         quit_state.quit_dialog = true;
         render_shot("rune-quit-dialog-1240.png", quit_state, (1240.0, 780.0));
 

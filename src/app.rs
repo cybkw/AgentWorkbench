@@ -3451,7 +3451,7 @@ mod tests {
         let mut runtime = rune::Runtime::new(
             state,
             crate::ui::view,
-            (1240.0, 780.0),
+            (900.0, 560.0),
             rune::Env::new(true, 1.0),
         );
         for _ in 0..3 {
@@ -3459,7 +3459,11 @@ mod tests {
         }
 
         click(&mut runtime, "close-terminal-2");
-        assert!(runtime.presented("terminal-close-dialog").is_some());
+        let ([x, y, w, h], _) = runtime.presented("close-terminal-2").unwrap();
+        let ([px, py, pw, ph], _) = runtime.presented("terminal-close-popover").unwrap();
+        let ([_, ty, _, th], _) = runtime.presented("terminal-close-tail").unwrap();
+        assert!(px >= x + w && px + pw <= 900.0 && py >= 0.0 && py + ph <= 560.0);
+        assert!((y + h / 2.0 - ty - th / 2.0).abs() <= 1.0);
         assert!(matches!(
             runtime.state.closing,
             Some(CloseTarget::Terminal(2))
@@ -3468,6 +3472,20 @@ mod tests {
         assert_eq!(runtime.state.sessions.len(), 2);
         click(&mut runtime, "select-agent-2");
         assert_eq!(runtime.state.selected_session().unwrap().id, 1);
+        assert!(runtime.state.closing.is_none());
+        assert_eq!(runtime.state.sessions.len(), 2);
+
+        let ([x, y, w, h], _) = runtime.presented("agent-node-2").unwrap();
+        runtime.secondary_down(x + w / 2.0, y + h / 2.0);
+        runtime.secondary_up(x + w / 2.0, y + h / 2.0);
+        runtime.frame(1.0 / 60.0);
+        runtime.resolve_popup(Some("close-agent")).unwrap();
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.presented("terminal-close-popover").is_some());
+        assert!(matches!(
+            runtime.state.closing,
+            Some(CloseTarget::Terminal(2))
+        ));
 
         runtime.key(rune::KeyEvent {
             key: rune::Key::Escape,
