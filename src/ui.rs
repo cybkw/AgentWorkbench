@@ -15,7 +15,7 @@ use crate::app::{
     CloseTarget, ExternalProjectTarget, History, LauncherHover, RecordingStatus, Section, Session,
     State, TerminalLauncher,
 };
-use crate::handover::{HandoverDialog, HandoverDocViewer, HandoverFallback};
+use crate::handover::{HandoverDialog, HandoverDocViewer, HandoverFallback, same_codex_home};
 use crate::launch::{AgentAccount, SessionAccount, codex_accounts};
 use crate::projects::{Conversation, HistorySnapshot, Message, Project};
 use crate::terminal_view::terminal_view_with_outline;
@@ -3174,6 +3174,10 @@ fn handover_dialog(state: &State, dialog: &HandoverDialog) -> El {
             .child(row().w_full().gap(4.0).children(Agent::ALL.map(|agent| {
                 handover_target_button(state, agent, dialog.target_agent == agent)
             }))))
+        .children(
+            (dialog.target_agent == Agent::Codex && dialog.codex_accounts.len() > 1)
+                .then(|| handover_codex_accounts(dialog)),
+        )
         .child(col().gap(7.0)
             .child(label("下一阶段目标（选填）", 12.0, 400.0, MUTED))
             .child(row().w_full().h(34.0).px(10.0).center_y()
@@ -3193,6 +3197,120 @@ fn handover_dialog(state: &State, dialog: &HandoverDialog) -> El {
         dismiss_handover_dialog,
         content,
     )
+}
+
+fn handover_codex_accounts(dialog: &HandoverDialog) -> El {
+    let title = if dialog.source_agent == Agent::Codex {
+        "目标 Codex 账号（默认沿用当前账号）"
+    } else {
+        "目标 Codex 账号"
+    };
+    col()
+        .w_full()
+        .gap(7.0)
+        .child(label(title, 12.0, 400.0, MUTED).wrap())
+        .child(
+            col()
+                .key("handover-codex-accounts")
+                .w_full()
+                .max_h(144.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(12.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .children(dialog.codex_accounts.chunks(2).map(|accounts| {
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .children(accounts.iter().map(|account| {
+                                    let home = account.config_dir.as_deref();
+                                    let selected =
+                                        same_codex_home(dialog.target_codex_home.as_deref(), home);
+                                    let current = dialog.source_agent == Agent::Codex
+                                        && same_codex_home(
+                                            dialog.source_codex_home.as_deref(),
+                                            home,
+                                        );
+                                    handover_codex_account_button(account, selected, current)
+                                }))
+                                .children((accounts.len() == 1).then(|| el().grow(1.0)))
+                        })),
+                ),
+        )
+}
+
+fn handover_codex_account_button(account: &AgentAccount, selected: bool, current: bool) -> El {
+    let config_dir = account.config_dir.clone();
+    let (fill, border, accent) = if selected {
+        (
+            color_alpha(ACCENT, 0.08),
+            color_alpha(ACCENT, 0.52),
+            ACCENT_BRIGHT,
+        )
+    } else {
+        (color(CANVAS), color(LINE), SECONDARY)
+    };
+    row()
+        .key(format!("handover-codex-account-{}", account.id))
+        .role("radio")
+        .label(if current {
+            format!("{}（当前）", account.label)
+        } else {
+            account.label.clone()
+        })
+        .help(account.path_hint.clone())
+        .focusable(true)
+        .focus_selected(selected)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(44.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .radius(7.0)
+        .cursor(Cursor::Pointer)
+        .fill(fill)
+        .border(1.0, border)
+        .hover(if selected {
+            color_alpha(ACCENT, 0.20)
+        } else {
+            color(HOVER)
+        })
+        .child(
+            el().size(24.0, 24.0)
+                .center()
+                .radius(5.0)
+                .fill(color_alpha(accent, 0.10))
+                .a11y_hidden()
+                .child(label(
+                    account.badge.as_deref().unwrap_or("默"),
+                    11.0,
+                    600.0,
+                    accent,
+                )),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(label(account.label.clone(), 12.0, 560.0, accent).truncate())
+                .child(
+                    text(account.path_hint.clone())
+                        .font(TextStyle::new(10.5, 400.0).mono())
+                        .color(color(MUTED))
+                        .truncate_middle(),
+                ),
+        )
+        .children(current.then(|| label("当前", 10.5, 500.0, MUTED)))
+        .on_press_tx(move |state: &mut State, tx| {
+            state.set_handover_codex_home(config_dir.clone());
+            tx.instant();
+        })
 }
 
 fn handover_target_button(state: &State, agent: Agent, selected: bool) -> El {
@@ -4600,6 +4718,157 @@ mod tests {
         assert!(runtime.state.handover_dialog.is_none());
     }
 
+    fn handover_accounts_fixture(names: &[&str]) -> Vec<AgentAccount> {
+        let default = AgentAccount {
+            id: "default".into(),
+            label: "默认账号".into(),
+            path_hint: "~/.codex".into(),
+            tag: None,
+            badge: None,
+            config_dir: None,
+        };
+        std::iter::once(default)
+            .chain(names.iter().map(|name| {
+                let dir = format!(".codex-account-{name}");
+                let home = std::path::PathBuf::from(r"C:\profiles").join(&dir);
+                let account = SessionAccount::from_codex_home(&home);
+                AgentAccount {
+                    id: account.tag.clone(),
+                    label: account.label,
+                    path_hint: format!("~/{dir}"),
+                    tag: Some(account.tag),
+                    badge: Some(account.badge),
+                    config_dir: Some(home),
+                }
+            }))
+            .collect()
+    }
+
+    #[test]
+    fn handover_codex_account_picker_fits_and_preserves_selection() {
+        let mut state = State::open();
+        let cwd = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let id = state.add_session_for_test(0, cwd, None);
+        state.set_handover_agent_for_test(id, Agent::Codex, Status::Ready);
+        state.set_codex_home_for_test(
+            id,
+            Some(std::path::PathBuf::from(r"c:\PROFILES\.CODEX-ACCOUNT-B")),
+        );
+        let accounts = handover_accounts_fixture(&["a", "b", "c", "d", "long-workspace-profile"]);
+        state.open_handover_dialog_with_accounts(id, || accounts.clone());
+        assert_eq!(
+            state.handover_dialog.as_ref().unwrap().codex_accounts,
+            accounts
+        );
+        let mut runtime =
+            rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([dx, dy, dw, dh], _) = runtime.presented("handover-dialog").unwrap();
+        let ([_, footer_y, _, _], _) = runtime.presented("handover-confirm").unwrap();
+        let ([_, _, _, picker_h], _) = runtime.presented("handover-codex-accounts").unwrap();
+        assert!(dy >= 0.0 && dy + dh <= 560.0 && picker_h > 100.0);
+        for account in &accounts {
+            let key = format!("handover-codex-account-{}", account.id);
+            let ([x, y, w, h], _) = runtime.presented(&key).unwrap();
+            assert!(
+                x >= dx && x + w <= dx + dw && y >= dy && y + h < footer_y,
+                "{key}"
+            );
+        }
+        let click = |rt: &mut rune::Runtime<State>, key| {
+            let ([x, y, w, h], _) = rt.presented(key).unwrap();
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+        };
+        click(&mut runtime, "handover-codex-account-account-a");
+        assert_eq!(
+            runtime
+                .state
+                .handover_dialog
+                .as_ref()
+                .unwrap()
+                .target_codex_home,
+            accounts[1].config_dir
+        );
+        click(&mut runtime, "handover-target-agy");
+        assert!(runtime.presented("handover-codex-accounts").is_none());
+        click(&mut runtime, "handover-target-codex");
+        assert!(runtime.presented("handover-codex-accounts").is_some());
+        assert_eq!(
+            runtime
+                .state
+                .handover_dialog
+                .as_ref()
+                .unwrap()
+                .target_codex_home,
+            accounts[1].config_dir
+        );
+        click(&mut runtime, "handover-codex-account-default");
+        assert!(
+            runtime
+                .state
+                .handover_dialog
+                .as_ref()
+                .unwrap()
+                .target_codex_home
+                .is_none()
+        );
+
+        runtime.update(|state, tx| {
+            state.open_handover_dialog_with_accounts(id, || handover_accounts_fixture(&["a"]));
+            tx.instant();
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.presented("handover-codex-account-source").is_some());
+        let dialog = runtime.state.handover_dialog.as_ref().unwrap();
+        assert_eq!(dialog.target_codex_home, dialog.source_codex_home);
+
+        runtime.update(|state, tx| {
+            state.open_handover_dialog_with_accounts(id, || {
+                handover_accounts_fixture(&["a", "b", "c", "d", "e", "f", "g"])
+            });
+            tx.instant();
+        });
+        runtime.frame(1.0 / 60.0);
+        let ([x, y, _, h], _) = runtime.presented("handover-codex-accounts").unwrap();
+        assert_eq!(h, picker_h);
+        runtime.wheel(x + 16.0, y + 16.0, -200.0);
+        for _ in 0..30 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([_, last_y, _, last_h], _) = runtime
+            .presented("handover-codex-account-account-g")
+            .unwrap();
+        assert!(last_y >= y && last_y + last_h <= y + h + 1.0);
+        click(&mut runtime, "handover-codex-account-account-g");
+        assert_eq!(
+            runtime
+                .state
+                .handover_dialog
+                .as_ref()
+                .unwrap()
+                .target_codex_home
+                .as_deref(),
+            Some(std::path::Path::new(r"C:\profiles\.codex-account-g"))
+        );
+
+        runtime.update(|state, tx| {
+            state.open_handover_dialog_with_accounts(id, || handover_accounts_fixture(&[]));
+            tx.instant();
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.presented("handover-codex-accounts").is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn handover_link_aligns_icon_centers_and_disappears_without_both_sessions() {
@@ -5532,6 +5801,7 @@ mod tests {
 
         let gpu = Gpu::headless();
         let out_dir = std::path::PathBuf::from(".tmp/design-verify");
+        std::fs::create_dir_all(&out_dir).unwrap();
         let render_shot = |name: &str, state: State, size: (f32, f32)| {
             let mut runtime = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
             let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
@@ -5728,8 +5998,18 @@ mod tests {
             (1240.0, 780.0),
         );
         let mut dialog_state = build_rich_state(Section::Terminal);
-        dialog_state.open_handover_dialog(2);
+        dialog_state.open_handover_dialog_with_accounts(2, Vec::new);
         render_shot("rune-handover-1240.png", dialog_state, (1240.0, 780.0));
+        let mut handover_account_state = build_rich_state(Section::Terminal);
+        handover_account_state.set_handover_agent_for_test(1, Agent::Codex, Status::Ready);
+        let accounts = handover_accounts_fixture(&["a", "b", "c", "d", "long-workspace-profile"]);
+        handover_account_state.set_codex_home_for_test(1, accounts[2].config_dir.clone());
+        handover_account_state.open_handover_dialog_with_accounts(1, || accounts);
+        render_shot(
+            "rune-handover-accounts-900.png",
+            handover_account_state,
+            (900.0, 560.0),
+        );
         let mut quit_state = build_rich_state(Section::Terminal);
         quit_state.quit_dialog = true;
         render_shot("rune-quit-dialog-1240.png", quit_state, (1240.0, 780.0));

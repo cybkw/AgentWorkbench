@@ -15,13 +15,25 @@ use rune::TextEdit;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::agent_status::Agent;
+use crate::launch::AgentAccount;
 use crate::{antigravity_history, projects};
 
 pub struct HandoverDialog {
     pub source_session_id: u64,
     pub source_agent: Agent,
+    pub source_codex_home: Option<PathBuf>,
     pub target_agent: Agent,
+    pub target_codex_home: Option<PathBuf>,
+    pub codex_accounts: Vec<AgentAccount>,
     pub next_goal: TextEdit,
+}
+
+pub fn same_codex_home(left: Option<&Path>, right: Option<&Path>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => projects::same_path(left, right),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 pub struct HandoverJob {
@@ -29,6 +41,7 @@ pub struct HandoverJob {
     pub source_session_id: u64,
     pub source_agent: Agent,
     pub target_agent: Agent,
+    pub target_codex_home: Option<PathBuf>,
     pub generation: u32,
     pub next_goal: String,
     pub project_root: PathBuf,

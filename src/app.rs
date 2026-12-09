@@ -14,7 +14,8 @@ use crate::conpty::{TerminalEvent, TerminalSession};
 use crate::handover::{
     HandoverDialog, HandoverDocViewer, HandoverFallback, HandoverJob, HandoverProbeOutcome,
     HandoverStage, HandoverTask, HandoverWorkerResult, build_handover_prompt,
-    build_target_delivery_line, extract_screen_summary, generate_nonce, validate_summary,
+    build_target_delivery_line, extract_screen_summary, generate_nonce, same_codex_home,
+    validate_summary,
 };
 use crate::launch::{
     AGENT_LAUNCH_FAILED, AgentAccount, ResumeSession, SessionAccount, agent_accounts,
@@ -1538,13 +1539,48 @@ impl State {
     }
 
     pub fn open_handover_dialog(&mut self, id: u64) {
+        self.open_handover_dialog_with_accounts(id, || agent_accounts(Agent::Codex));
+    }
+
+    pub(crate) fn open_handover_dialog_with_accounts(
+        &mut self,
+        id: u64,
+        accounts: impl FnOnce() -> Vec<AgentAccount>,
+    ) {
         if self.can_handover_session(id)
-            && let Some((source_agent, _)) = self.session_mut(id).and_then(|session| session.agent)
+            && let Some(session) = self.sessions.iter().find(|session| session.id == id)
+            && let Some((source_agent, _)) = session.agent
         {
+            let source_codex_home = (source_agent == Agent::Codex)
+                .then(|| session.codex_home.clone())
+                .flatten();
+            let mut codex_accounts = accounts();
+            if let Some(home) = &source_codex_home
+                && codex_accounts.len() > 1
+                && !codex_accounts
+                    .iter()
+                    .any(|account| same_codex_home(Some(home), account.config_dir.as_deref()))
+            {
+                let account = SessionAccount::from_codex_home(home);
+                codex_accounts.insert(
+                    1,
+                    AgentAccount {
+                        id: "source".into(),
+                        label: account.label,
+                        path_hint: home.display().to_string(),
+                        tag: Some(account.tag),
+                        badge: Some(account.badge),
+                        config_dir: Some(home.clone()),
+                    },
+                );
+            }
             self.handover_dialog = Some(HandoverDialog {
                 source_session_id: id,
                 source_agent,
+                target_codex_home: source_codex_home.clone(),
+                source_codex_home,
                 target_agent: source_agent,
+                codex_accounts,
                 next_goal: TextEdit::default(),
             });
         }
@@ -1553,6 +1589,12 @@ impl State {
     pub fn set_handover_target(&mut self, agent: Agent) {
         if let Some(dialog) = self.handover_dialog.as_mut() {
             dialog.target_agent = agent;
+        }
+    }
+
+    pub fn set_handover_codex_home(&mut self, codex_home: Option<PathBuf>) {
+        if let Some(dialog) = self.handover_dialog.as_mut() {
+            dialog.target_codex_home = codex_home;
         }
     }
 
@@ -1580,6 +1622,9 @@ impl State {
             source_session_id: session.id,
             source_agent: dialog.source_agent,
             target_agent: dialog.target_agent,
+            target_codex_home: (dialog.target_agent == Agent::Codex)
+                .then_some(dialog.target_codex_home)
+                .flatten(),
             next_goal: dialog.next_goal.text.clone(),
             project_root: self.catalog.projects[session.project].path.clone(),
             cwd: session.working_dir().to_owned(),
@@ -2098,10 +2143,9 @@ impl State {
             }
             HandoverStage::BuildingHandoverDoc => {
                 if let Some(doc) = &job.document {
-                    let codex_home = match (job.source_agent, job.target_agent) {
-                        (Agent::Codex, Agent::Codex) => source.codex_home.clone(),
-                        _ => None,
-                    };
+                    let codex_home = (job.target_agent == Agent::Codex)
+                        .then(|| job.target_codex_home.clone())
+                        .flatten();
                     if self.project != Some(project) || self.section != Section::Terminal {
                         self.section = Section::Terminal;
                         self.select_project(project, tx);
@@ -2911,6 +2955,92 @@ mod tests {
         let mut job = state.handovers.pop().expect("test handover");
         job.baseline_seq = Some(0);
         (state, job)
+    }
+
+    #[test]
+    fn handover_launch_uses_the_confirmed_codex_account() {
+        let account_a = PathBuf::from(r"C:\profiles\.codex-account-a");
+        let account_b = PathBuf::from(r"C:\profiles\.codex-account-b");
+        // A file as the working directory lets us inspect the pending launch without starting a CLI.
+        let cwd = std::env::current_exe().unwrap();
+        let mut state = State::open();
+        state.catalog_path = None;
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let source = state.add_session_for_test(0, cwd.clone(), None);
+        let (_sender, receiver) = mpsc::channel();
+        state.session_mut(source).unwrap().process =
+            Some(TerminalSession::from_test_events(receiver));
+        let mut tx = Tx::default();
+
+        for (source_agent, target_agent, selected, expected) in [
+            (
+                Agent::Codex,
+                Agent::Codex,
+                Some(&account_a),
+                Some(&account_a),
+            ),
+            (Agent::Codex, Agent::Codex, None, None),
+            (
+                Agent::Antigravity,
+                Agent::Codex,
+                Some(&account_b),
+                Some(&account_b),
+            ),
+            (Agent::Codex, Agent::Claude, Some(&account_b), None),
+        ] {
+            state.set_handover_agent_for_test(source, source_agent, Status::Done);
+            state.set_codex_home_for_test(source, Some(account_b.clone()));
+            state.open_handover_dialog_with_accounts(source, Vec::new);
+            let dialog = state.handover_dialog.as_ref().unwrap();
+            assert_eq!(
+                dialog.target_codex_home.as_ref(),
+                (source_agent == Agent::Codex).then_some(&account_b)
+            );
+            state.set_handover_codex_home(selected.cloned());
+            state.set_handover_target(Agent::Antigravity);
+            state.set_handover_target(Agent::Codex);
+            assert_eq!(
+                state
+                    .handover_dialog
+                    .as_ref()
+                    .unwrap()
+                    .target_codex_home
+                    .as_ref(),
+                selected
+            );
+            state.set_handover_target(target_agent);
+            state.confirm_handover(&mut tx);
+            let mut job = state.handovers.pop().unwrap();
+            assert_eq!(job.target_codex_home.as_ref(), expected);
+
+            job.stage = HandoverStage::BuildingHandoverDoc;
+            job.document = Some(HandoverDocViewer {
+                title: "交接文档".into(),
+                path: cwd.join("handover.md"),
+                content: "摘要正文".into(),
+            });
+            assert!(matches!(
+                state.advance_handover(&mut job, Instant::now(), &mut tx),
+                Ok(HandoverProgress::Changed)
+            ));
+            let target = job.target_session_id.unwrap();
+            assert_eq!(
+                state.pending_launches[&target].codex_home.as_ref(),
+                expected
+            );
+            let result = state
+                .launch_receiver
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(result.id, target);
+            assert!(result.process.is_err());
+            state.pending_launches.remove(&target);
+        }
     }
 
     #[test]
