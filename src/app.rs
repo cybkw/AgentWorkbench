@@ -16,11 +16,16 @@ use crate::handover::{
     HandoverStage, HandoverTask, HandoverWorkerResult, build_handover_prompt,
     build_target_delivery_line, extract_screen_summary, generate_nonce, validate_summary,
 };
-use crate::launch::{AGENT_LAUNCH_FAILED, ResumeSession, powershell, powershell_for_agent};
-use crate::projects::{
-    Catalog, HistorySnapshot, Project, canonical_compatible_path, delete_conversation,
-    load_history, normalized_path_len, same_path,
+use crate::launch::{
+    AGENT_LAUNCH_FAILED, AgentAccount, ResumeSession, SessionAccount, agent_accounts,
+    detect_installed_agents, powershell, powershell_for_agent,
 };
+use crate::projects::{
+    Catalog, ConversationMessages, HistorySnapshot, Project, canonical_compatible_path,
+    delete_conversation, load_history, normalized_path_len, same_path,
+};
+use crate::quota::{QuotaAccount, QuotaLabel, QuotaRefresh};
+use crate::terminal_links::{LinkTarget, resolve_local};
 use crate::terminal_view::{TerminalDisplay, terminal_key};
 
 const EXITED_TERMINAL_LIMIT: usize = 8;
@@ -32,6 +37,9 @@ const TARGET_READY_TIMEOUT: Duration = Duration::from_secs(35);
 const TARGET_BLOCKED_TIMEOUT: Duration = Duration::from_secs(120);
 const HANDOVER_PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const HANDOVER_SCREEN_QUIET: Duration = Duration::from_millis(400);
+const PTY_EVENTS_PER_SESSION: usize = 24;
+const PTY_EVENTS_PER_POLL: usize = 96;
+const PTY_POLL_TIME: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -69,6 +77,35 @@ impl ExternalProjectTarget {
             .unwrap_or(self.root.as_os_str())
             .to_string_lossy()
             .into_owned()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LauncherHover {
+    Agent(Agent),
+    Shell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalLauncher {
+    pub project: usize,
+    pub agents: Vec<Agent>,
+    pub accounts: Vec<(Agent, Vec<AgentAccount>)>,
+    pub selected_agent: Option<Agent>,
+    pub hovered: Option<LauncherHover>,
+    pub pointer_entered: bool,
+}
+
+impl TerminalLauncher {
+    pub fn accounts_for(&self, agent: Agent) -> &[AgentAccount] {
+        self.accounts
+            .iter()
+            .find(|(candidate, _)| *candidate == agent)
+            .map_or(&[], |(_, accounts)| accounts.as_slice())
+    }
+
+    pub fn has_multiple_accounts(&self, agent: Agent) -> bool {
+        self.accounts_for(agent).len() > 1
     }
 }
 
@@ -111,9 +148,31 @@ pub struct Session {
     seen_shell_prompt: u64,
 }
 
+#[derive(Default)]
+struct TerminalUpdate {
+    output: bool,
+    exited: bool,
+    agent_changed: bool,
+    commands_changed: bool,
+}
+
 impl Session {
     pub fn working_dir(&self) -> &Path {
         &self.cwd
+    }
+
+    pub fn account(&self) -> Option<SessionAccount> {
+        if matches!(self.agent, Some((agent, _)) if agent != Agent::Codex) {
+            return None;
+        }
+        self.codex_home
+            .as_deref()
+            .map(SessionAccount::from_codex_home)
+    }
+
+    fn quota_account(&self) -> Option<QuotaAccount> {
+        let agent = self.detected?;
+        QuotaAccount::for_agent(agent, self.process.as_ref()?.codex_home())
     }
 
     fn handover_composer(&self, expected: Agent) -> Option<Status> {
@@ -252,6 +311,59 @@ impl Session {
         self.agent = next;
         changed
     }
+
+    fn drain_terminal(&mut self, remaining: &mut usize, deadline: Instant) -> TerminalUpdate {
+        let Some(process) = &self.process else {
+            return TerminalUpdate::default();
+        };
+        let mut update = TerminalUpdate::default();
+        let mut processes_changed = false;
+        self.pty_pending = true;
+        for step in 0..PTY_EVENTS_PER_SESSION.min(*remaining) {
+            if step > 0 && Instant::now() >= deadline {
+                break;
+            }
+            let event = process.try_recv();
+            if event.is_ok() {
+                *remaining -= 1;
+            }
+            match event {
+                Ok(TerminalEvent::Output(bytes)) => {
+                    self.display.process(&bytes);
+                    update.output = true;
+                }
+                Ok(TerminalEvent::Processes(processes)) => {
+                    self.detected = agent_status::identify(&processes);
+                    processes_changed = true;
+                }
+                Ok(TerminalEvent::Exited) | Err(TryRecvError::Disconnected) => {
+                    self.process = None;
+                    self.detected = None;
+                    self.external_root = None;
+                    self.exited = true;
+                    self.pty_pending = false;
+                    update.exited = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.pty_pending = false;
+                    break;
+                }
+            }
+        }
+        if update.output {
+            self.last_output_at = Some(Instant::now());
+        }
+        if !update.exited && (processes_changed || (update.output && self.detected.is_some())) {
+            update.agent_changed = self.observe_agent();
+        }
+        if update.output || update.exited || processes_changed {
+            update.commands_changed = self
+                .display
+                .index_turns(matches!(self.agent, Some((Agent::Codex, _))));
+        }
+        update
+    }
 }
 
 struct LaunchResult {
@@ -322,27 +434,36 @@ pub struct State {
     pub sidebar_width: Option<f32>,
     pub sidebar_list_width: Option<f32>,
     pub window_width: f32,
+    pub outline_open: Option<bool>,
+    pub history_agent_filter: Option<String>,
     pub agent_icons: Option<AgentIcons>,
     pub catalog_busy: bool,
     pub project: Option<usize>,
     pub section: Section,
     pub sessions: Vec<Session>,
+    quota: QuotaRefresh,
+    next_pty_poll: usize,
     pending_launches: HashMap<u64, PendingLaunch>,
     launch_sender: Sender<LaunchResult>,
     launch_receiver: Receiver<LaunchResult>,
     focus_on_launch: Option<u64>,
     selected_sessions: HashMap<usize, u64>,
     collapsed_projects: HashSet<usize>,
+    pub pending_session_reveal: Option<u64>,
     terminal_size: Option<(u16, u16)>,
     ime_owner: Option<u64>,
     next_session: u64,
     pub closing: Option<CloseTarget>,
+    pub quit_dialog: bool,
+    pub terminal_launcher: Option<TerminalLauncher>,
     pub history: History,
     pub conversation: Option<usize>,
     pub history_page: usize,
     pub message_page: usize,
     pub message_detail: Option<(usize, usize)>,
     history_request: Latest<io::Result<HistorySnapshot>>,
+    history_messages_request: Latest<(usize, io::Result<ConversationMessages>)>,
+    pub history_message_error: Option<String>,
     pub history_deletion: Option<HistoryDeletion>,
     pub history_delete_busy: bool,
     history_delete_request: Latest<(PathBuf, io::Result<()>)>,
@@ -397,26 +518,35 @@ impl State {
             sidebar_width: None,
             sidebar_list_width: None,
             window_width: 1240.0,
+            outline_open: None,
+            history_agent_filter: None,
             agent_icons: None,
             catalog_busy: false,
             section: Section::Terminal,
             sessions: Vec::new(),
+            quota: QuotaRefresh::default(),
+            next_pty_poll: 0,
             pending_launches: HashMap::new(),
             launch_sender,
             launch_receiver,
             focus_on_launch: None,
             selected_sessions: HashMap::new(),
             collapsed_projects: HashSet::new(),
+            pending_session_reveal: None,
             terminal_size: None,
             ime_owner: None,
             next_session: 1,
             closing: None,
+            quit_dialog: false,
+            terminal_launcher: None,
             history: History::Empty,
             conversation: None,
             history_page: 0,
             message_page: 0,
             message_detail: None,
             history_request: Latest::default(),
+            history_messages_request: Latest::default(),
+            history_message_error: None,
             history_deletion: None,
             history_delete_busy: false,
             history_delete_request: Latest::default(),
@@ -444,11 +574,14 @@ impl State {
 
     pub fn setup(&mut self, waker: Waker) {
         self.history_request.set_waker(waker.clone());
+        self.history_messages_request.set_waker(waker.clone());
         self.history_delete_request.set_waker(waker.clone());
         self.history_fork_request.set_waker(waker.clone());
         self.recording_request.set_waker(waker.clone());
         self.catalog_request.set_waker(waker.clone());
         self.agent_icons = Some(AgentIcons::load(waker.clone()));
+        #[cfg(windows)]
+        crate::platform::register_window_waker(waker.clone());
         self.waker = Some(waker);
         if self.catalog_path.is_some() {
             if let Some(selected) = self
@@ -731,6 +864,30 @@ impl State {
     }
 
     #[cfg(test)]
+    pub fn set_codex_home_for_test(&mut self, id: u64, codex_home: Option<PathBuf>) {
+        if let Some(session) = self.session_mut(id) {
+            session.codex_home = codex_home;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn open_terminal_launcher_for_test(
+        &mut self,
+        project: usize,
+        agents: Vec<Agent>,
+        accounts: Vec<(Agent, Vec<AgentAccount>)>,
+    ) {
+        self.terminal_launcher = Some(TerminalLauncher {
+            project,
+            agents,
+            accounts,
+            selected_agent: None,
+            hovered: None,
+            pointer_entered: false,
+        });
+    }
+
+    #[cfg(test)]
     pub fn set_handover_agent_for_test(&mut self, id: u64, agent: Agent, status: Status) {
         let session = self.session_mut(id).expect("test session");
         if session.process.is_none() {
@@ -747,7 +904,7 @@ impl State {
                     &std::env::current_dir().unwrap(),
                     session.size.0,
                     session.size.1,
-                    None,
+                    &crate::conpty::CodexHome::Inherit,
                 )
                 .unwrap(),
             );
@@ -817,12 +974,45 @@ impl State {
         }
     }
 
+    pub fn active_session_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|session| session.process.is_some())
+            .count()
+    }
+
+    pub fn request_quit(&mut self, tx: &mut Tx) {
+        self.quit_dialog = true;
+        tx.instant();
+    }
+
+    pub fn minimize_to_tray(&mut self, tx: &mut Tx) {
+        self.quit_dialog = false;
+        #[cfg(windows)]
+        let minimized = crate::platform::minimize_to_tray();
+        #[cfg(not(windows))]
+        let minimized = false;
+        if !minimized {
+            tx.minimize();
+        }
+        tx.instant();
+    }
+
+    pub fn outline_visible(&self) -> bool {
+        self.outline_open.unwrap_or(self.window_width >= 1040.0)
+    }
+
+    pub fn toggle_outline(&mut self) {
+        let next = !self.outline_visible();
+        self.outline_open = Some(next);
+    }
+
     fn clear_history(&mut self) {
         self.history_request.cancel();
+        self.select_history_conversation(None);
         self.history_deletion = None;
         self.history = History::Empty;
-        self.conversation = None;
-        self.message_detail = None;
+        self.history_agent_filter = None;
     }
 
     pub fn refresh_history(&mut self) {
@@ -838,15 +1028,41 @@ impl State {
             self.enqueue_recording(path.clone(), true);
             self.pump_recording_queue();
         }
+        self.select_history_conversation(None);
         self.history = History::Loading;
         self.history_deletion = None;
-        self.conversation = None;
         self.history_page = 0;
-        self.message_page = 0;
-        self.message_detail = None;
         let deletions = self.history_deletion_path();
         self.history_request
             .request(path, move |path| load_history(&path, deletions.as_deref()));
+    }
+
+    pub fn select_history_conversation(&mut self, index: Option<usize>) {
+        self.history_messages_request.cancel();
+        self.history_message_error = None;
+        self.message_page = 0;
+        self.message_detail = None;
+        let previous = std::mem::replace(&mut self.conversation, index);
+        let History::Ready(snapshot) = &mut self.history else {
+            return;
+        };
+        if previous != index
+            && let Some(conversation) =
+                previous.and_then(|index| snapshot.conversations.get_mut(index))
+        {
+            conversation.release_messages();
+        }
+        if let Some((index, conversation)) =
+            index.and_then(|index| Some((index, snapshot.conversations.get(index)?)))
+            && let Some(source) = conversation.message_source()
+        {
+            let agent = conversation.agent.clone();
+            let session_id = conversation.session_id.clone();
+            self.history_messages_request
+                .request(source, move |source| {
+                    (index, source.read(&agent, &session_id))
+                });
+        }
     }
 
     fn history_deletion_path(&self) -> Option<PathBuf> {
@@ -927,7 +1143,10 @@ impl State {
             return None;
         };
         let conversation = snapshot.conversations.get(index)?;
-        if conversation.agent != agent || conversation.session_id != session_id {
+        if conversation.agent != agent
+            || conversation.session_id != session_id
+            || conversation.resume_cwd_pending()
+        {
             return None;
         }
         let cwd = conversation
@@ -1002,6 +1221,10 @@ impl State {
         self.sessions.iter().find(|session| session.id == *id)
     }
 
+    pub fn quota_label(&self, session: &Session) -> Option<QuotaLabel> {
+        self.quota.label(session.id, &session.quota_account()?)
+    }
+
     pub fn project_expanded(&self, project: usize) -> bool {
         !self.collapsed_projects.contains(&project)
     }
@@ -1013,12 +1236,129 @@ impl State {
     }
 
     pub fn open_project_terminal(&mut self, project: usize, tx: &mut Tx) {
+        if project >= self.catalog.projects.len() {
+            return;
+        }
         if self.project != Some(project) || self.section != Section::Terminal {
             self.section = Section::Terminal;
             self.select_project(project, tx);
         }
+        self.collapsed_projects.remove(&project);
         let cwd = self.catalog.projects[project].working_dir().to_owned();
         self.start_terminal(project, cwd, LaunchTarget::Shell, None);
+    }
+
+    pub fn open_terminal_launcher(&mut self, project: usize) {
+        if self.catalog_busy || project >= self.catalog.projects.len() {
+            return;
+        }
+        let agents = detect_installed_agents();
+        let accounts = agents
+            .iter()
+            .filter_map(|&agent| {
+                let list = agent_accounts(agent);
+                (!list.is_empty()).then_some((agent, list))
+            })
+            .collect();
+        self.terminal_launcher = Some(TerminalLauncher {
+            project,
+            agents,
+            accounts,
+            selected_agent: None,
+            hovered: None,
+            pointer_entered: false,
+        });
+    }
+
+    pub fn close_terminal_launcher(&mut self, _tx: &mut Tx) {
+        self.terminal_launcher = None;
+    }
+
+    pub fn set_launcher_hover(&mut self, target: LauncherHover, inside: bool) {
+        let Some(launcher) = self.terminal_launcher.as_mut() else {
+            return;
+        };
+        if inside {
+            launcher.hovered = Some(target);
+        } else if launcher.hovered == Some(target) {
+            launcher.hovered = None;
+        }
+    }
+
+    pub fn set_launcher_pointer_inside(&mut self, inside: bool, tx: &mut Tx) {
+        let Some(launcher) = self.terminal_launcher.as_mut() else {
+            return;
+        };
+        if inside {
+            launcher.pointer_entered = true;
+        } else if launcher.pointer_entered {
+            self.close_terminal_launcher(tx);
+        }
+    }
+
+    pub fn back_to_launcher_agents(&mut self) {
+        if let Some(launcher) = self.terminal_launcher.as_mut() {
+            launcher.selected_agent = None;
+            launcher.hovered = None;
+        }
+    }
+
+    pub fn select_launcher_agent(&mut self, agent: Agent, tx: &mut Tx) {
+        let Some(launcher) = self.terminal_launcher.as_mut() else {
+            return;
+        };
+        if launcher.has_multiple_accounts(agent) {
+            launcher.selected_agent = Some(agent);
+            launcher.hovered = Some(LauncherHover::Agent(agent));
+            return;
+        }
+        let project = launcher.project;
+        self.terminal_launcher = None;
+        self.launch_project_agent(project, agent, None, tx);
+    }
+
+    pub fn launch_launcher_shell(&mut self, tx: &mut Tx) {
+        let Some(launcher) = self.terminal_launcher.take() else {
+            return;
+        };
+        self.open_project_terminal(launcher.project, tx);
+    }
+
+    pub fn launch_launcher_account(
+        &mut self,
+        agent: Agent,
+        config_dir: Option<PathBuf>,
+        tx: &mut Tx,
+    ) {
+        let Some(launcher) = self.terminal_launcher.take() else {
+            return;
+        };
+        self.launch_project_agent(launcher.project, agent, config_dir, tx);
+    }
+
+    fn launch_project_agent(
+        &mut self,
+        project: usize,
+        agent: Agent,
+        config_dir: Option<PathBuf>,
+        tx: &mut Tx,
+    ) {
+        if project >= self.catalog.projects.len() {
+            return;
+        }
+        if self.project != Some(project) || self.section != Section::Terminal {
+            self.section = Section::Terminal;
+            self.select_project(project, tx);
+        }
+        self.collapsed_projects.remove(&project);
+        let cwd = self.catalog.projects[project].working_dir().to_owned();
+        let codex_home = (agent == Agent::Codex).then_some(config_dir).flatten();
+        self.start_terminal(
+            project,
+            cwd,
+            LaunchTarget::Agent { agent, codex_home },
+            None,
+        );
     }
 
     pub fn launching(&self) -> usize {
@@ -1059,7 +1399,7 @@ impl State {
                         &cwd,
                         size.0,
                         size.1,
-                        launch.codex_home.as_deref(),
+                        &launch.codex_home,
                     )
                 });
                 let result = LaunchResult {
@@ -1486,7 +1826,7 @@ impl State {
             agent: job.source_agent,
             nonce: job.nonce.clone(),
             baseline_seq: job.baseline_seq.expect("source prompt already prepared"),
-            include_native: matches!(job.stage, HandoverStage::ExtractingSummary),
+            include_native: matches!(job.stage, HandoverStage::ExtractingSummary { .. }),
         })?;
         job.probe_in_flight = true;
         job.next_probe_at = Some(now + HANDOVER_PROBE_INTERVAL);
@@ -1654,88 +1994,107 @@ impl State {
                 if let Some(progress) = self.try_build_handover_document(job)? {
                     return Ok(progress);
                 }
-                if source.agent == Some((job.source_agent, Status::Working)) {
-                    job.stage = HandoverStage::WaitingSourceFinish;
-                    job.deadline = Some(now + SOURCE_FINISH_TIMEOUT);
-                    return Ok(HandoverProgress::Changed);
-                }
-                if let Some(summary) =
-                    self.sessions[source_index].handover_screen_summary(&job.nonce, now)
-                {
-                    job.summary = Some(validate_summary(&summary).map_err(str::to_owned)?);
-                    return self
-                        .try_build_handover_document(job)
-                        .map(|result| result.expect("screen summary supplied"));
-                }
-                if timed_out {
-                    return Err("原会话未响应交接提示词。".into());
-                }
-                self.probe_handover_summary(job, now)
-                    .map_err(|error| format!("无法读取交接摘要：{error}"))?;
-                if !job.submit_retried
+                let source = &mut self.sessions[source_index];
+                let can_retry = !job.submit_retried
                     && job
                         .deadline
-                        .is_some_and(|deadline| now + Duration::from_secs(7) >= deadline)
-                    && let source = &mut self.sessions[source_index]
+                        .is_some_and(|deadline| now + Duration::from_secs(7) >= deadline);
+                let draft_is_staged = (can_retry || timed_out)
                     && source.manual_input == job.source_manual_input
                     && source.handover_can_submit(job.source_agent)
                     && agent_status::handover_composer_has(
                         job.source_agent,
                         &source.display.live_screen(),
                         &job.nonce,
-                    )
+                    );
+                // Some redraws clear the draft without showing a working
+                // indicator. A missing indicator alone cannot time out submission.
+                if source.agent == Some((job.source_agent, Status::Working))
+                    || source.handover_can_stage(job.source_agent)
+                    || (timed_out && !draft_is_staged)
                 {
+                    job.stage = HandoverStage::WaitingSourceFinish;
+                    job.deadline = Some(now + SOURCE_FINISH_TIMEOUT);
+                    return Ok(HandoverProgress::Changed);
+                }
+                if let Some(summary) = source.handover_screen_summary(&job.nonce, now) {
+                    job.summary = Some(validate_summary(&summary).map_err(str::to_owned)?);
+                    return self
+                        .try_build_handover_document(job)
+                        .map(|result| result.expect("screen summary supplied"));
+                }
+                if timed_out {
+                    return Err("交接提示词仍停留在原会话输入框，未能提交。".into());
+                }
+                if draft_is_staged {
                     source
                         .write_handover(job.source_agent, b"\r".to_vec())
                         .map_err(input_error)?;
                     job.submit_retried = true;
                 }
+                self.probe_handover_summary(job, now)
+                    .map_err(|error| format!("无法读取交接摘要：{error}"))?;
             }
-            HandoverStage::WaitingSourceFinish => {
-                if source.handover_can_submit(job.source_agent) {
-                    job.stage = HandoverStage::ExtractingSummary;
-                    job.deadline = Some(
-                        now + if project_context::RECORDING_AGENTS
-                            .contains(&job.source_agent.history_key())
-                        {
-                            LEDGER_GRACE
-                        } else {
-                            Duration::ZERO
-                        },
-                    );
-                    job.next_probe_at = None;
-                    return Ok(HandoverProgress::Changed);
-                }
-                if timed_out {
-                    return Err("原会话生成交接摘要超时。".into());
-                }
-            }
-            HandoverStage::ExtractingSummary => {
+            HandoverStage::WaitingSourceFinish | HandoverStage::ExtractingSummary { .. } => {
                 if let Some(progress) = self.try_build_handover_document(job)? {
                     return Ok(progress);
                 }
-                if !timed_out {
-                    self.probe_handover_summary(job, now)
-                        .map_err(|error| format!("无法读取交接摘要：{error}"))?;
-                } else if let source = &mut self.sessions[source_index]
-                    && !source.pty_pending
-                    && source
-                        .last_output_at
-                        .is_some_and(|last| now.duration_since(last) >= HANDOVER_SCREEN_QUIET)
+                if !timed_out
+                    && matches!(job.stage, HandoverStage::ExtractingSummary { .. })
+                    && source.agent == Some((job.source_agent, Status::Working))
                 {
-                    let summary = source
-                        .handover_screen_summary(&job.nonce, now)
-                        .ok_or_else(|| "未找到本轮交接摘要，请检查原会话回复后重试。".to_owned())?;
+                    job.stage = HandoverStage::WaitingSourceFinish;
+                    return Ok(HandoverProgress::Changed);
+                }
+                if !timed_out
+                    && matches!(job.stage, HandoverStage::WaitingSourceFinish)
+                    && source.handover_can_submit(job.source_agent)
+                {
+                    // A ready composer may precede the summary. Give the ledger
+                    // priority without shortening the reply deadline.
+                    let grace = if project_context::RECORDING_AGENTS
+                        .contains(&job.source_agent.history_key())
+                    {
+                        LEDGER_GRACE
+                    } else {
+                        Duration::ZERO
+                    };
+                    job.stage = HandoverStage::ExtractingSummary {
+                        screen_fallback_at: now + grace,
+                    };
+                    job.next_probe_at = None;
+                    return Ok(HandoverProgress::Changed);
+                }
+                let screen_fallback = timed_out
+                    || matches!(
+                        job.stage,
+                        HandoverStage::ExtractingSummary { screen_fallback_at }
+                            if now >= screen_fallback_at
+                    );
+                let source = &mut self.sessions[source_index];
+                if screen_fallback
+                    && let Some(summary) = source.handover_screen_summary(&job.nonce, now)
+                {
                     job.summary = Some(validate_summary(&summary).map_err(str::to_owned)?);
                     return self
                         .try_build_handover_document(job)
                         .map(|result| result.expect("screen summary supplied"));
-                } else if job
-                    .deadline
-                    .is_some_and(|deadline| now.duration_since(deadline) >= Duration::from_secs(3))
-                {
-                    return Err("原会话输出尚未稳定，未能提取交接摘要。".into());
                 }
+                if timed_out {
+                    if job.deadline.is_some_and(|deadline| {
+                        now.duration_since(deadline) < Duration::from_secs(3)
+                    }) && (job.probe_in_flight
+                        || source.pty_pending
+                        || source
+                            .last_output_at
+                            .is_some_and(|last| now.duration_since(last) < HANDOVER_SCREEN_QUIET))
+                    {
+                        return Ok(HandoverProgress::Pending);
+                    }
+                    return Err("等待原会话返回完整交接摘要超时。".into());
+                }
+                self.probe_handover_summary(job, now)
+                    .map_err(|error| format!("无法读取交接摘要：{error}"))?;
             }
             HandoverStage::BuildingHandoverDoc => {
                 if let Some(doc) = &job.document {
@@ -1790,9 +2149,7 @@ impl State {
                 let Some(target) = target else {
                     return Err("新会话已关闭。".into());
                 };
-                if target.agent == Some((job.target_agent, Status::Ready))
-                    && target.handover_can_stage(job.target_agent)
-                {
+                if target.handover_can_stage(job.target_agent) {
                     let since = *ready_since.get_or_insert(now);
                     if now.duration_since(since) >= Duration::from_millis(500) {
                         if target.manual_input != job.target_manual_input {
@@ -1916,6 +2273,7 @@ impl State {
             .find(|session| session.id == id)
             .map(|s| s.project)
         {
+            self.pending_session_reveal = None;
             self.cancel_history_fork();
             if self.section == Section::History {
                 self.clear_history();
@@ -1931,6 +2289,17 @@ impl State {
             self.closing = None;
             self.focus_terminal(tx);
         }
+    }
+
+    pub fn reveal_pending_session(&mut self, project: usize, id: u64, tx: &mut Tx) {
+        self.pending_session_reveal = Some(id);
+        self.collapsed_projects.remove(&project);
+        if !self.project_filter.text.is_empty() {
+            self.project_filter = TextEdit::default();
+        }
+        let key = format!("select-agent-{id}");
+        tx.scroll_into_view(&key);
+        tx.focus_when_shown(key, true);
     }
 
     fn focus_terminal(&mut self, tx: &mut Tx) {
@@ -2054,6 +2423,13 @@ impl State {
             .filter_map(|index| after_removal(index, removed))
             .collect();
         self.closing = None;
+        if let Some(launcher) = self.terminal_launcher.as_mut() {
+            if let Some(next) = after_removal(launcher.project, removed) {
+                launcher.project = next;
+            } else {
+                self.terminal_launcher = None;
+            }
+        }
         if self.project == Some(removed) {
             if self.catalog.projects.is_empty() {
                 self.project = None;
@@ -2072,6 +2448,29 @@ impl State {
 
     pub fn terminal_display_mut(&mut self, id: u64) -> Option<&mut TerminalDisplay> {
         self.session_mut(id).map(|session| &mut session.display)
+    }
+
+    pub fn open_terminal_link(&mut self, id: u64, link: LinkTarget, tx: &mut Tx) {
+        let error = match link {
+            LinkTarget::Web(url) => tx.open_url(&url).err().map(|error| error.to_string()),
+            LinkTarget::Local(path) => {
+                let Some(session) = self.sessions.iter().find(|session| session.id == id) else {
+                    return;
+                };
+                let root = self
+                    .catalog
+                    .projects
+                    .get(session.project)
+                    .map(|project| project.path.as_path());
+                resolve_local(&path, session.working_dir(), root)
+                    .and_then(|path| crate::platform::open_local_path(&path))
+                    .err()
+                    .map(|error| format!("{}（{error}）", path.display()))
+            }
+        };
+        if let Some(error) = error {
+            self.notice = Some(format!("无法打开链接：{error}"));
+        }
     }
 
     pub fn input(&mut self, id: u64, bytes: Vec<u8>) {
@@ -2146,8 +2545,19 @@ impl State {
         focused.is_some()
     }
 
-    pub fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
+    pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        #[cfg(windows)]
+        if crate::platform::take_tray_quit_requested() {
+            self.quit_dialog = false;
+            tx.quit();
+            return true;
+        }
         let mut changed = false;
+        #[cfg(windows)]
+        if crate::platform::take_close_requested() {
+            self.request_quit(tx);
+            changed = true;
+        }
         while let Ok(result) = self.launch_receiver.try_recv() {
             self.finish_launch(result, tx);
             changed = true;
@@ -2225,13 +2635,39 @@ impl State {
         if let Some(result) = self.history_request.take() {
             match result {
                 Ok(snapshot) if snapshot.conversations.is_empty() && !snapshot.limited => {
+                    self.history_agent_filter = None;
+                    self.conversation = None;
                     self.history = History::Empty;
                 }
                 Ok(snapshot) => {
-                    self.conversation = (!snapshot.conversations.is_empty()).then_some(0);
+                    if let Some(filter) = self.history_agent_filter.as_deref()
+                        && !snapshot
+                            .conversations
+                            .iter()
+                            .any(|conv| conv.agent == filter)
+                    {
+                        self.history_agent_filter = None;
+                    }
+                    let selected = snapshot.conversations.iter().position(|conv| {
+                        self.history_agent_filter
+                            .as_deref()
+                            .is_none_or(|agent| conv.agent == agent)
+                    });
                     self.history = History::Ready(snapshot);
+                    self.select_history_conversation(selected);
                 }
                 Err(error) => self.history = History::Error(error.to_string()),
+            }
+            changed |= self.section == Section::History;
+        }
+        if let Some((index, result)) = self.history_messages_request.take()
+            && self.conversation == Some(index)
+            && let History::Ready(snapshot) = &mut self.history
+            && let Some(conversation) = snapshot.conversations.get_mut(index)
+        {
+            match result {
+                Ok(messages) => conversation.load_messages(messages),
+                Err(error) => self.history_message_error = Some(error.to_string()),
             }
             changed |= self.section == Section::History;
         }
@@ -2268,91 +2704,12 @@ impl State {
             changed = true;
         }
 
-        let visible = (self.section == Section::Terminal)
-            .then(|| self.selected_session().map(|session| session.id))
-            .flatten();
-        let mut exited_sessions = Vec::new();
-        for session in &mut self.sessions {
-            let Some(process) = &session.process else {
-                continue;
-            };
-            let mut output = false;
-            let mut processes_changed = false;
-            let mut drained = false;
-            let mut exited = false;
-            let was_codex = matches!(session.agent, Some((Agent::Codex, _)));
-            // Limit work per session and yield back to Rune when output is bursty.
-            for _ in 0..24 {
-                match process.try_recv() {
-                    Ok(TerminalEvent::Output(bytes)) => {
-                        session.display.process(&bytes);
-                        session.last_output_at = Some(Instant::now());
-                        output = true;
-                    }
-                    Ok(TerminalEvent::Processes(processes)) => {
-                        session.detected = agent_status::identify(&processes);
-                        processes_changed = true;
-                    }
-                    Ok(TerminalEvent::Exited) | Err(TryRecvError::Disconnected) => {
-                        session.process = None;
-                        session.detected = None;
-                        session.external_root = None;
-                        session.exited = true;
-                        processes_changed = true;
-                        exited = true;
-                        exited_sessions.push(session.id);
-                        drained = true;
-                        changed = true;
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => {
-                        drained = true;
-                        break;
-                    }
-                }
-            }
-            session.pty_pending = !drained;
-            if !drained {
-                tx.wake_after(Duration::from_millis(1));
-            }
-            if processes_changed || (output && session.detected.is_some()) {
-                changed |= session.observe_agent();
-            }
-            if output || processes_changed {
-                let commands_changed = session.display.index_turns(
-                    was_codex && exited || matches!(session.agent, Some((Agent::Codex, _))),
-                );
-                changed |= commands_changed && visible == Some(session.id);
-            }
-            if output {
-                if session.handover_from.is_some() && session.agent.is_none() {
-                    session.handover_launch_failed =
-                        session.display.live_screen().contains(AGENT_LAUNCH_FAILED);
-                }
-                let project = &mut self.catalog.projects[session.project];
-                let (cwd_changed, project_dir_changed) = session.update_working_dir(project);
-                if cwd_changed {
-                    changed = true;
-                }
-                if project_dir_changed && self.catalog_path.is_some() {
-                    self.pending_working_dirs
-                        .insert(project.path.clone(), project.working_dir.clone());
-                }
-            }
-            if exited {
-                session.display.preserve_final_screen();
-            }
-            if (output || exited) && visible == Some(session.id) {
-                session.display.refresh();
-                // Cursor and key modes can change independently of the cells.
-                changed = true;
-            }
-        }
-        if !exited_sessions.is_empty() {
-            for id in exited_sessions {
-                self.stop_handover_for_session(id);
-            }
-            self.prune_exited_terminals(visible, tx);
+        changed |= self.poll_terminals(now, tx);
+        if let Some(wake) = &self.waker {
+            let selected = self
+                .selected_session()
+                .and_then(|session| Some((session.id, session.quota_account()?)));
+            changed |= self.quota.poll(selected, now, wake, tx);
         }
         if !self.catalog_busy
             && !self.pending_working_dirs.is_empty()
@@ -2369,12 +2726,174 @@ impl State {
         }
         changed | self.poll_handovers(tx)
     }
+
+    fn poll_terminals(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        let visible = (self.section == Section::Terminal)
+            .then(|| self.selected_session().map(|session| session.id))
+            .flatten();
+        let mut exited_sessions = Vec::new();
+        let session_count = self.sessions.len();
+        let mut remaining = PTY_EVENTS_PER_POLL;
+        let deadline = Instant::now() + PTY_POLL_TIME;
+        let mut next = None;
+        let mut needs_poll = false;
+        // Keep session storage order for the sidebar. Rotate only the polling order.
+        for step in 0..session_count {
+            let index = (self.next_pty_poll + step) % session_count;
+            let session = &mut self.sessions[index];
+            if visible == Some(session.id) {
+                let (scrolled, keep_polling) = session.display.poll_selection_scroll(now);
+                if scrolled {
+                    changed = true;
+                }
+                if keep_polling {
+                    tx.wake_after(Duration::from_millis(16));
+                }
+            } else {
+                session.display.stop_selection_drag();
+            }
+            if session.process.is_none() {
+                continue;
+            }
+            if next.is_some()
+                || (remaining < PTY_EVENTS_PER_POLL
+                    && (remaining == 0 || Instant::now() >= deadline))
+            {
+                next.get_or_insert(index);
+                // Handover must wait until this session's event queue has been checked.
+                session.pty_pending = true;
+                needs_poll = true;
+                continue;
+            }
+            let update = session.drain_terminal(&mut remaining, deadline);
+            needs_poll |= session.pty_pending;
+            changed |=
+                update.agent_changed || (update.commands_changed && visible == Some(session.id));
+            if update.output {
+                if session.handover_from.is_some() && session.agent.is_none() {
+                    session.handover_launch_failed =
+                        session.display.live_screen().contains(AGENT_LAUNCH_FAILED);
+                }
+                let project = &mut self.catalog.projects[session.project];
+                let (cwd_changed, project_dir_changed) = session.update_working_dir(project);
+                if cwd_changed {
+                    changed = true;
+                }
+                if project_dir_changed && self.catalog_path.is_some() {
+                    self.pending_working_dirs
+                        .insert(project.path.clone(), project.working_dir.clone());
+                }
+            }
+            if update.exited {
+                exited_sessions.push(session.id);
+                session.display.preserve_final_screen();
+                changed = true;
+            }
+            if (update.output || update.exited) && visible == Some(session.id) {
+                session.display.refresh();
+                // Cursor and key modes can change independently of the cells.
+                changed = true;
+            }
+        }
+        if let Some(next) = next {
+            self.next_pty_poll = next;
+        }
+        if needs_poll {
+            tx.wake_after(Duration::from_millis(1));
+        }
+        if !exited_sessions.is_empty() {
+            for id in exited_sessions {
+                self.stop_handover_for_session(id);
+            }
+            self.prune_exited_terminals(visible, tx);
+        }
+        changed
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn terminal_poll_yields_under_load_and_reaches_every_session() {
+        let mut state = State::open();
+        let cwd = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let mut senders = Vec::new();
+        for _ in 0..16 {
+            let id = state.add_session_for_test(0, cwd.clone(), None);
+            let (sender, receiver) = mpsc::channel();
+            for _ in 1..PTY_EVENTS_PER_SESSION {
+                sender
+                    .send(TerminalEvent::Output(b"row\r\n".to_vec()))
+                    .unwrap();
+            }
+            sender
+                .send(TerminalEvent::Output(b"finished".to_vec()))
+                .unwrap();
+            senders.push(sender);
+            state.session_mut(id).unwrap().process =
+                Some(TerminalSession::from_test_events(receiver));
+        }
+        let mut tx = Tx::default();
+        state.poll_terminals(0.0, &mut tx);
+        let completed = |session: &mut Session| session.display.live_screen().contains("finished");
+        let first_batch = state
+            .sessions
+            .iter_mut()
+            .map(completed)
+            .filter(|done| *done)
+            .count();
+        assert!(first_batch <= PTY_EVENTS_PER_POLL / PTY_EVENTS_PER_SESSION);
+        assert!(state.next_pty_poll > 0);
+        for _ in 0..(16 * PTY_EVENTS_PER_SESSION + 16) {
+            if state.sessions.iter().all(|session| !session.pty_pending) {
+                break;
+            }
+            state.poll_terminals(0.0, &mut tx);
+        }
+        assert!(
+            state
+                .sessions
+                .iter_mut()
+                .all(|session| completed(session) && !session.pty_pending)
+        );
+        drop(senders);
+    }
+
+    #[test]
+    fn terminal_keeps_the_last_output_when_exit_spills_into_the_next_poll() {
+        let mut state = State::open();
+        let cwd = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        let id = state.add_session_for_test(0, cwd, None);
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(TerminalEvent::Output(b"final output".to_vec()))
+            .unwrap();
+        sender.send(TerminalEvent::Exited).unwrap();
+        let session = state.session_mut(id).unwrap();
+        session.process = Some(TerminalSession::from_test_events(receiver));
+        let update = session.drain_terminal(&mut 1, Instant::now() + PTY_POLL_TIME);
+        assert!(update.output && !update.exited && session.pty_pending);
+
+        state.poll_terminals(0.0, &mut Tx::default());
+        let session = state.session_mut(id).unwrap();
+        assert!(session.exited && session.process.is_none() && !session.pty_pending);
+        assert!(session.display.live_screen().contains("final output"));
+    }
 
     fn handover_fixture() -> (State, HandoverJob) {
         let mut state = State::open();
@@ -2392,6 +2911,39 @@ mod tests {
         let mut job = state.handovers.pop().expect("test handover");
         job.baseline_seq = Some(0);
         (state, job)
+    }
+
+    #[test]
+    fn handover_stages_in_a_tall_target_after_startup_activity() {
+        for source_agent in [Agent::Codex, Agent::Antigravity] {
+            let (mut state, mut job) = handover_fixture();
+            job.source_agent = source_agent;
+            state.set_handover_agent_for_test(job.source_session_id, source_agent, Status::Done);
+            let target = state.add_session_for_test(0, job.cwd.clone(), None);
+            job.target_agent = Agent::Antigravity;
+            job.target_session_id = Some(target);
+            state.set_handover_agent_for_test(target, job.target_agent, Status::Working);
+            let session = state.session_mut(target).unwrap();
+            session.display = TerminalDisplay::new(100, 55);
+            session.display.process(
+                "Antigravity CLI\x1b[8;1H────────────────\r\n>\r\n────────────────\r\n? for shortcuts".as_bytes(),
+            );
+            session.observe_agent();
+            assert!(session.handover_can_stage(job.target_agent));
+            let now = Instant::now();
+            job.stage = HandoverStage::WaitingTargetReady {
+                ready_since: Some(now - Duration::from_secs(1)),
+            };
+            job.document = Some(HandoverDocViewer {
+                title: String::new(),
+                path: job.cwd.join("handover-test.md"),
+                content: String::new(),
+            });
+            state
+                .advance_handover(&mut job, now, &mut Tx::default())
+                .unwrap();
+            assert!(matches!(job.stage, HandoverStage::SubmittingTarget { .. }));
+        }
     }
 
     #[test]
@@ -2423,6 +2975,10 @@ mod tests {
         job.stage = HandoverStage::WaitingSourceStart;
         job.deadline = Some(now + SOURCE_START_TIMEOUT);
         job.next_probe_at = job.deadline;
+        state
+            .session_mut(job.source_session_id)
+            .unwrap()
+            .handover_empty = false;
         assert!(matches!(
             state.advance_handover(&mut job, now, &mut tx),
             Ok(HandoverProgress::Pending)
@@ -2453,8 +3009,58 @@ mod tests {
             state.advance_handover(&mut job, later, &mut tx),
             Ok(HandoverProgress::Changed)
         ));
-        assert!(matches!(job.stage, HandoverStage::ExtractingSummary));
-        assert_eq!(job.deadline, Some(later + LEDGER_GRACE));
+        assert!(matches!(
+            job.stage,
+            HandoverStage::ExtractingSummary { screen_fallback_at }
+                if screen_fallback_at == later + LEDGER_GRACE
+        ));
+        assert_eq!(job.deadline, Some(later + SOURCE_FINISH_TIMEOUT));
+    }
+
+    #[test]
+    fn handover_waits_for_a_reply_after_the_submitted_draft_disappears() {
+        let (mut state, mut job) = handover_fixture();
+        let now = Instant::now();
+        job.stage = HandoverStage::WaitingSourceStart;
+        job.deadline = Some(now + SOURCE_START_TIMEOUT);
+        job.next_probe_at = job.deadline;
+        let source = state.session_mut(job.source_session_id).unwrap();
+        source
+            .display
+            .process("\x1b[2J\x1b[H›\r\n? for shortcuts".as_bytes());
+        source.observe_agent();
+        assert!(source.handover_can_stage(job.source_agent));
+
+        let mut tx = Tx::default();
+        state.advance_handover(&mut job, now, &mut tx).unwrap();
+        let result = state.advance_handover(
+            &mut job,
+            now + SOURCE_START_TIMEOUT + Duration::from_secs(1),
+            &mut tx,
+        );
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(matches!(job.stage, HandoverStage::ExtractingSummary { .. }));
+    }
+
+    #[test]
+    fn handover_keeps_waiting_if_the_composer_returns_before_the_summary() {
+        let (mut state, mut job) = handover_fixture();
+        let now = Instant::now();
+        job.stage = HandoverStage::WaitingSourceFinish;
+        job.deadline = Some(now + SOURCE_FINISH_TIMEOUT);
+        let mut tx = Tx::default();
+        let source = state.session_mut(job.source_session_id).unwrap();
+        source.last_output_at = Some(now);
+
+        assert!(state.advance_handover(&mut job, now, &mut tx).is_ok());
+        let result = state.advance_handover(
+            &mut job,
+            now + LEDGER_GRACE + Duration::from_secs(1),
+            &mut tx,
+        );
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(matches!(job.stage, HandoverStage::ExtractingSummary { .. }));
+        assert_eq!(job.deadline, Some(now + SOURCE_FINISH_TIMEOUT));
     }
 
     #[test]
@@ -2613,7 +3219,8 @@ mod tests {
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
-        assert!(runtime.presented("terminal-command-rows-1").is_some());
+        assert_eq!(runtime.state.sessions[0].display.command_count(), 0);
+        assert!(runtime.presented("terminal-command-rows-1").is_none());
         assert!(runtime.presented("terminal-command-1-1").is_none());
     }
 
@@ -2664,10 +3271,12 @@ mod tests {
     }
 
     #[test]
-    fn terminal_tab_close_confirms_the_clicked_session() {
+    fn sidebar_terminal_close_confirms_the_clicked_session() {
         fn click(runtime: &mut rune::Runtime<State>, key: &str) {
             let ([x, y, w, h], _) = runtime.presented(key).expect(key);
             let (x, y) = (x + w / 2.0, y + h / 2.0);
+            runtime.pointer_move(x, y);
+            runtime.frame(1.0 / 60.0);
             runtime.pointer_down(x, y);
             runtime.pointer_up(x, y);
             runtime.frame(1.0 / 60.0);
@@ -2727,7 +3336,7 @@ mod tests {
         ));
         assert_eq!(runtime.state.selected_session().unwrap().id, 1);
         assert_eq!(runtime.state.sessions.len(), 2);
-        click(&mut runtime, "terminal-tab-2");
+        click(&mut runtime, "select-agent-2");
         assert_eq!(runtime.state.selected_session().unwrap().id, 1);
 
         runtime.key(rune::KeyEvent {
@@ -2772,6 +3381,7 @@ mod tests {
                 session_id: "01944141-a9e8-7b89-92fe-011231231234".into(),
                 cwd,
                 messages: Vec::new(),
+                body: None,
             })
             .collect(),
             limited: false,
@@ -3158,5 +3768,135 @@ mod tests {
         assert!(project.join(".agents-go/project.json").is_file());
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn launcher_branches_into_account_picker_only_when_multiple_accounts_exist() {
+        let cwd = std::env::temp_dir();
+        let mut state = State::open();
+        state.catalog_path = None;
+        state.catalog.projects = vec![Project {
+            path: cwd,
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let account_b = PathBuf::from(r"C:\Users\demo\.codex-account-b");
+        state.open_terminal_launcher_for_test(
+            0,
+            vec![Agent::Antigravity, Agent::Codex],
+            vec![(
+                Agent::Codex,
+                vec![
+                    AgentAccount {
+                        id: "default".into(),
+                        label: "默认账号".into(),
+                        path_hint: "~/.codex".into(),
+                        tag: None,
+                        badge: None,
+                        config_dir: None,
+                    },
+                    AgentAccount {
+                        id: "account-b".into(),
+                        label: "账号 B".into(),
+                        path_hint: "~/.codex-account-b".into(),
+                        tag: Some("account-b".into()),
+                        badge: Some("B".into()),
+                        config_dir: Some(account_b.clone()),
+                    },
+                ],
+            )],
+        );
+
+        let mut tx = Tx::default();
+        // Selecting Codex opens the multi-account step instead of launching immediately.
+        state.select_launcher_agent(Agent::Codex, &mut tx);
+        assert_eq!(
+            state
+                .terminal_launcher
+                .as_ref()
+                .and_then(|launcher| launcher.selected_agent),
+            Some(Agent::Codex)
+        );
+        assert_eq!(state.launching(), 0);
+
+        // Backing out returns to the top-level wheel.
+        state.back_to_launcher_agents();
+        assert_eq!(
+            state
+                .terminal_launcher
+                .as_ref()
+                .and_then(|launcher| launcher.selected_agent),
+            None
+        );
+
+        // Selecting an account launches Codex with that codex_home and closes the launcher.
+        state.select_launcher_agent(Agent::Codex, &mut tx);
+        state.launch_launcher_account(Agent::Codex, Some(account_b.clone()), &mut tx);
+        assert!(state.terminal_launcher.is_none());
+        assert_eq!(state.launching(), 1);
+        let pending = state.pending_launches.values().next().unwrap();
+        assert_eq!(pending.codex_home.as_deref(), Some(account_b.as_path()));
+    }
+
+    #[test]
+    fn launcher_handles_single_account_direct_launch_shell_project_removal_and_agent_switch() {
+        let cwd = std::env::temp_dir();
+        let mut state = State::open();
+        state.catalog_path = None;
+        state.catalog.projects = vec![
+            Project {
+                path: cwd.join("proj-a"),
+                pinned: false,
+                working_dir: None,
+            },
+            Project {
+                path: cwd.clone(),
+                pinned: false,
+                working_dir: None,
+            },
+        ];
+        state.project = Some(1);
+        let mut tx = Tx::default();
+
+        // Single-account agent launches immediately and closes the launcher.
+        state.open_terminal_launcher_for_test(1, vec![Agent::Claude], vec![]);
+        state.select_launcher_agent(Agent::Claude, &mut tx);
+        assert!(state.terminal_launcher.is_none());
+        assert_eq!(state.launching(), 1);
+
+        // Shell launch closes launcher and queues a PowerShell session.
+        state.open_terminal_launcher_for_test(1, vec![], vec![]);
+        state.launch_launcher_shell(&mut tx);
+        assert!(state.terminal_launcher.is_none());
+        assert_eq!(state.launching(), 2);
+
+        // Removing an earlier project shifts launcher.project; removing the target clears it.
+        state.open_terminal_launcher_for_test(1, vec![Agent::Codex], vec![]);
+        state.close_project(0, &mut tx);
+        assert_eq!(state.terminal_launcher.as_ref().map(|l| l.project), Some(0));
+        state.close_project(0, &mut tx);
+        assert!(state.terminal_launcher.is_none());
+
+        // Session::account() shows Codex account when idle or running Codex,
+        // and hides it if the user starts a non-Codex agent in the same shell.
+        state.catalog.projects.push(Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        });
+        let sid = state.add_session_for_test(0, cwd, None);
+        state.set_codex_home_for_test(sid, Some(PathBuf::from(r"C:\Users\demo\.codex-account-b")));
+        assert_eq!(
+            state.sessions[0].account().map(|a| a.tag),
+            Some("account-b".into())
+        );
+        state.sessions[0].agent = Some((Agent::Codex, Status::Ready));
+        assert_eq!(
+            state.sessions[0].account().map(|a| a.badge),
+            Some("B".into())
+        );
+        state.sessions[0].agent = Some((Agent::Claude, Status::Ready));
+        assert!(state.sessions[0].account().is_none());
     }
 }

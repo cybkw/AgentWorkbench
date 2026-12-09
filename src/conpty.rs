@@ -4,9 +4,9 @@ use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -41,27 +41,113 @@ pub use proc_evidence::ProcessEvidence;
 
 pub enum TerminalEvent {
     Output(Vec<u8>),
-    Processes(Vec<ProcessEvidence>),
+    Processes(Arc<[ProcessEvidence]>),
     Exited,
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub enum CodexHome {
+    Inherit,
+    Default,
+    Custom(PathBuf),
+}
+
 pub struct TerminalSession {
-    input: SyncSender<Vec<u8>>,
+    input: InputQueue,
     events: Receiver<TerminalEvent>,
     control: Arc<Control>,
     waker: Arc<Mutex<Option<Wake>>>,
+    codex_home: CodexHome,
+}
+
+const MAX_INPUT_BYTES: usize = 1024 * 1024;
+const INPUT_QUEUE_BYTES: usize = 2 * MAX_INPUT_BYTES;
+
+struct InputQueue {
+    sender: SyncSender<QueuedInput>,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl InputQueue {
+    fn new() -> (Self, Receiver<QueuedInput>) {
+        let (sender, receiver) = mpsc::sync_channel(64);
+        (
+            Self {
+                sender,
+                bytes: Arc::new(AtomicUsize::new(0)),
+            },
+            receiver,
+        )
+    }
+
+    fn try_send(&self, bytes: Vec<u8>) -> io::Result<()> {
+        if bytes.len() > MAX_INPUT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "terminal input exceeds 1 MiB",
+            ));
+        }
+        let len = bytes.len();
+        self.bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+                (pending + len <= INPUT_QUEUE_BYTES).then_some(pending + len)
+            })
+            .map_err(|_| input_queue_full())?;
+        self.sender
+            .try_send(QueuedInput {
+                bytes: bytes.into_boxed_slice(),
+                pending: Arc::clone(&self.bytes),
+            })
+            .map_err(|error| match error {
+                TrySendError::Full(_) => input_queue_full(),
+                TrySendError::Disconnected(_) => closed_terminal(),
+            })
+    }
+}
+
+struct QueuedInput {
+    bytes: Box<[u8]>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedInput {
+    fn drop(&mut self) {
+        self.pending.fetch_sub(self.bytes.len(), Ordering::Relaxed);
+    }
+}
+
+fn input_queue_full() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "terminal input queue is full")
 }
 
 impl TerminalSession {
+    #[cfg(test)]
+    pub fn from_test_events(events: Receiver<TerminalEvent>) -> Self {
+        // SAFETY: INVALID_HANDLE_VALUE creates a standalone port for the drop signal.
+        let port = owned(unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) })
+            .unwrap();
+        Self {
+            input: InputQueue::new().0,
+            events,
+            control: Arc::new(Control {
+                port,
+                dimensions: AtomicU32::new(pack_size(80, 24)),
+                watch_processes: AtomicBool::new(false),
+            }),
+            waker: Arc::new(Mutex::new(None)),
+            codex_home: CodexHome::Inherit,
+        }
+    }
+
     pub fn spawn(
         program: &Path,
         args: &[OsString],
         cwd: &Path,
         cols: u16,
         rows: u16,
-        codex_home: Option<&Path>,
+        codex_home: &CodexHome,
     ) -> io::Result<Self> {
         let size = geometry(cols, rows)?;
         let command = ChildCommand::new(program, args, cwd, codex_home)?;
@@ -75,7 +161,7 @@ impl TerminalSession {
             dimensions: AtomicU32::new(pack_size(cols, rows)),
             watch_processes: AtomicBool::new(false),
         });
-        let (input, input_rx) = mpsc::sync_channel::<Vec<u8>>(64);
+        let (input, input_rx) = InputQueue::new();
         let (output_tx, events) = mpsc::sync_channel(128);
         let waker = Arc::new(Mutex::new(None));
 
@@ -88,8 +174,8 @@ impl TerminalSession {
             .name("workbench-pty-input".into())
             .spawn(move || {
                 let mut pipe = File::from(input_write);
-                while let Ok(bytes) = input_rx.recv() {
-                    if pipe.write_all(&bytes).is_err() {
+                while let Ok(input) = input_rx.recv() {
+                    if pipe.write_all(&input.bytes).is_err() {
                         break;
                     }
                 }
@@ -141,7 +227,17 @@ impl TerminalSession {
             events,
             control,
             waker,
+            codex_home: match codex_home {
+                CodexHome::Inherit => std::env::var_os("CODEX_HOME")
+                    .filter(|home| !home.is_empty())
+                    .map_or(CodexHome::Default, |home| CodexHome::Custom(cwd.join(home))),
+                home => home.clone(),
+            },
         })
+    }
+
+    pub fn codex_home(&self) -> &CodexHome {
+        &self.codex_home
     }
 
     pub fn set_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
@@ -163,19 +259,8 @@ impl TerminalSession {
         if self.control.dimensions.load(Ordering::Acquire) == 0 {
             return Err(closed_terminal());
         }
-        if bytes.len() > 1024 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "terminal input exceeds 1 MiB",
-            ));
-        }
         let submitted = matches!(bytes.last(), Some(b'\r' | b'\n'));
-        self.input.try_send(bytes).map_err(|err| match err {
-            TrySendError::Full(_) => {
-                io::Error::new(io::ErrorKind::WouldBlock, "terminal input queue is full")
-            }
-            TrySendError::Disconnected(_) => closed_terminal(),
-        })?;
+        self.input.try_send(bytes)?;
         if submitted && self.control.watch_processes.load(Ordering::Acquire) {
             let _ = self.control.post(COMMAND_PACKET);
         }
@@ -383,7 +468,7 @@ unsafe extern "system" fn post_exit(
 
 struct EvidenceWatch {
     job: JobEvidence,
-    published: Vec<ProcessEvidence>,
+    published: Arc<[ProcessEvidence]>,
     next_check: Option<Instant>,
     command_grace: Option<Instant>,
 }
@@ -392,7 +477,7 @@ impl EvidenceWatch {
     fn new() -> Self {
         Self {
             job: JobEvidence::new(),
-            published: Vec::new(),
+            published: Arc::default(),
             next_check: Some(Instant::now()),
             command_grace: None,
         }
@@ -447,12 +532,16 @@ impl EvidenceWatch {
             return;
         };
         self.next_check = during_start.or_else(|| has_children.then_some(retry));
-        if evidence == self.published {
+        if Arc::ptr_eq(evidence, &self.published) {
             return;
         }
-        match events.try_send(TerminalEvent::Processes(evidence.clone())) {
+        if evidence == &self.published {
+            self.published = Arc::clone(evidence);
+            return;
+        }
+        match events.try_send(TerminalEvent::Processes(Arc::clone(evidence))) {
             Ok(()) => {
-                self.published = evidence;
+                self.published = Arc::clone(evidence);
                 notify(waker);
             }
             Err(TrySendError::Full(_)) => {
@@ -510,7 +599,7 @@ impl ChildCommand {
         program: &Path,
         args: &[OsString],
         cwd: &Path,
-        codex_home: Option<&Path>,
+        codex_home: &CodexHome,
     ) -> io::Result<Self> {
         let mut command_line = Vec::new();
         push_arg(&mut command_line, program.as_os_str())?;
@@ -745,20 +834,28 @@ fn push_arg(command: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-fn child_environment(codex_home: Option<&Path>) -> Vec<u16> {
+fn child_environment(codex_home: &CodexHome) -> Vec<u16> {
+    child_environment_from(std::env::vars_os(), codex_home)
+}
+
+fn child_environment_from(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    codex_home: &CodexHome,
+) -> Vec<u16> {
+    let override_codex = !matches!(codex_home, CodexHome::Inherit);
     // An independently hosted CLI must not report existing global hooks to an enclosing Herdr.
-    let mut variables: Vec<_> = std::env::vars_os()
+    let mut variables: Vec<_> = vars
+        .into_iter()
         .filter(|(key, _)| {
             let key = key.to_string_lossy().to_ascii_uppercase();
             !key.starts_with("HERDR_")
                 && !matches!(key.as_str(), "TERM" | "COLORTERM")
-                && !(codex_home.is_some()
-                    && matches!(key.as_str(), "CODEX_HOME" | "CODEX_SQLITE_HOME"))
+                && !(override_codex && matches!(key.as_str(), "CODEX_HOME" | "CODEX_SQLITE_HOME"))
         })
         .collect();
     variables.push(("TERM".into(), "xterm-256color".into()));
     variables.push(("COLORTERM".into(), "truecolor".into()));
-    if let Some(home) = codex_home {
+    if let CodexHome::Custom(home) = codex_home {
         variables.push(("CODEX_HOME".into(), home.as_os_str().to_owned()));
     }
     variables.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
@@ -794,7 +891,7 @@ mod tests {
             &std::env::current_dir().unwrap(),
             80,
             24,
-            None,
+            &CodexHome::Inherit,
         )
         .unwrap()
     }
@@ -834,6 +931,48 @@ mod tests {
         output
             .windows(text.len())
             .any(|window| window == text.as_bytes())
+    }
+
+    #[test]
+    fn input_queue_releases_byte_budget_after_writing_or_rejecting_input() {
+        let (queue, receiver) = InputQueue::new();
+        queue.try_send(vec![1; MAX_INPUT_BYTES]).unwrap();
+        let writing = receiver.recv().unwrap();
+        queue.try_send(vec![2; MAX_INPUT_BYTES]).unwrap();
+        assert_eq!(
+            queue.try_send(vec![3]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            queue
+                .try_send(vec![0; MAX_INPUT_BYTES + 1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        drop(writing);
+        queue.try_send(vec![3]).unwrap();
+        let second = receiver.recv().unwrap();
+        assert_eq!(second.bytes[0], 2);
+        assert_eq!(*receiver.recv().unwrap().bytes, [3]);
+        drop(second);
+
+        for _ in 0..64 {
+            queue.try_send(vec![4]).unwrap();
+        }
+        assert_eq!(
+            queue.try_send(vec![5]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(queue.bytes.load(Ordering::Relaxed), 64);
+        drop(receiver);
+
+        assert_eq!(
+            queue.try_send(vec![6]).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(queue.bytes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -953,8 +1092,59 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let absent = cwd.join("definitely-does-not-exist-conpty-test.exe");
         assert!(matches!(
-            TerminalSession::spawn(&absent, &[], &cwd, 80, 24, None),
+            TerminalSession::spawn(&absent, &[], &cwd, 80, 24, &CodexHome::Inherit),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         ));
+    }
+
+    #[test]
+    fn child_environment_distinguishes_inherit_default_and_custom_codex_home() {
+        let decode = |block: Vec<u16>| -> Vec<String> {
+            block
+                .split(|&unit| unit == 0)
+                .filter(|slice| !slice.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect()
+        };
+        let base = vec![
+            (OsString::from("CODEX_HOME"), OsString::from(r"C:\old")),
+            (
+                OsString::from("CODEX_SQLITE_HOME"),
+                OsString::from(r"C:\old-sqlite"),
+            ),
+            (OsString::from("KEEP"), OsString::from("1")),
+        ];
+
+        let inherited = decode(child_environment_from(base.clone(), &CodexHome::Inherit));
+        assert!(inherited.iter().any(|entry| entry == r"CODEX_HOME=C:\old"));
+        assert!(
+            inherited
+                .iter()
+                .any(|entry| entry == r"CODEX_SQLITE_HOME=C:\old-sqlite")
+        );
+
+        let cleared = decode(child_environment_from(base.clone(), &CodexHome::Default));
+        assert!(!cleared.iter().any(|entry| entry.starts_with("CODEX_HOME=")));
+        assert!(
+            !cleared
+                .iter()
+                .any(|entry| entry.starts_with("CODEX_SQLITE_HOME="))
+        );
+        assert!(cleared.iter().any(|entry| entry == "KEEP=1"));
+
+        let custom = decode(child_environment_from(
+            base,
+            &CodexHome::Custom(PathBuf::from(r"C:\Users\demo\.codex-account-b")),
+        ));
+        assert!(
+            custom
+                .iter()
+                .any(|entry| entry == r"CODEX_HOME=C:\Users\demo\.codex-account-b")
+        );
+        assert!(
+            !custom
+                .iter()
+                .any(|entry| entry.starts_with("CODEX_SQLITE_HOME="))
+        );
     }
 }

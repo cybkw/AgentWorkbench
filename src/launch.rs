@@ -1,5 +1,5 @@
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use crate::agent_status::Agent;
+use crate::conpty::CodexHome;
 
 pub const AGENT_LAUNCH_FAILED: &str = "[AWB_AGENT_LAUNCH_FAILED]";
 
@@ -27,12 +28,12 @@ function global:prompt {
 pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<OsString>,
-    pub codex_home: Option<PathBuf>,
+    pub codex_home: CodexHome,
 }
 
 #[derive(Debug)]
 pub struct ResumeSession {
-    executable: &'static str,
+    agent: Agent,
     option: &'static str,
     id: String,
     codex_home: Option<PathBuf>,
@@ -41,10 +42,10 @@ pub struct ResumeSession {
 
 impl ResumeSession {
     pub fn from_history(agent: &str, id: &str) -> Option<Self> {
-        let (executable, option) = match agent {
-            "codex" => ("codex", "resume"),
-            "claude" => ("claude", "--resume"),
-            "agy" => ("agy", "--conversation"),
+        let (agent, option) = match agent {
+            "codex" => (Agent::Codex, "resume"),
+            "claude" => (Agent::Claude, "--resume"),
+            "agy" => (Agent::Antigravity, "--conversation"),
             _ => return None,
         };
         // Hook records carry UUIDs. Names can select a different session or open a picker.
@@ -57,7 +58,7 @@ impl ResumeSession {
                 }
             });
         valid.then(|| Self {
-            executable,
+            agent,
             option,
             id: id.to_owned(),
             codex_home: None,
@@ -66,7 +67,7 @@ impl ResumeSession {
     }
 
     pub fn into_fork(mut self, codex_home: PathBuf) -> Option<Self> {
-        if self.executable != "codex"
+        if self.agent != Agent::Codex
             || !codex_home.is_absolute()
             || codex_home.to_string_lossy().chars().any(char::is_control)
         {
@@ -86,13 +87,163 @@ impl ResumeSession {
     }
 }
 
-pub fn codex_accounts() -> Vec<(String, PathBuf)> {
-    let Some(user_home) = env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-    else {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentAccount {
+    pub id: String,
+    pub label: String,
+    pub path_hint: String,
+    pub tag: Option<String>,
+    pub badge: Option<String>,
+    pub config_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionAccount {
+    pub label: String,
+    pub tag: String,
+    pub badge: String,
+}
+
+fn strip_codex_account_prefix(name: &str) -> Option<&str> {
+    const PREFIX: &str = ".codex-account-";
+    if name.len() > PREFIX.len()
+        && name.is_char_boundary(PREFIX.len())
+        && name[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    {
+        Some(&name[PREFIX.len()..])
+    } else {
+        None
+    }
+}
+
+impl SessionAccount {
+    pub fn from_codex_home(codex_home: &Path) -> Self {
+        let dir_name = codex_home
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|name| !name.is_empty());
+        if let Some(suffix) = dir_name.and_then(strip_codex_account_prefix) {
+            return Self {
+                label: format!("账号 {}", suffix.to_uppercase()),
+                tag: format!("account-{suffix}"),
+                badge: account_badge(suffix),
+            };
+        }
+        let fallback = dir_name
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| codex_home.display().to_string());
+        Self {
+            badge: account_badge(&fallback),
+            label: fallback.clone(),
+            tag: fallback,
+        }
+    }
+}
+
+fn account_badge(raw: &str) -> String {
+    raw.chars()
+        .find(|ch| ch.is_alphanumeric())
+        .or_else(|| raw.chars().next())
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".into())
+}
+
+pub fn agent_command_candidates(agent: Agent) -> &'static [&'static str] {
+    match agent {
+        Agent::Codex => &["codex"],
+        Agent::Claude => &["claude", "claude-code"],
+        Agent::Antigravity => &["agy", "antigravity-cli"],
+        Agent::OpenCode => &["opencode"],
+        Agent::Kimi => &["kimi", "kimi-code"],
+    }
+}
+
+fn full_access_flag(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Codex => "--dangerously-bypass-approvals-and-sandbox",
+        Agent::Claude | Agent::Antigravity => "--dangerously-skip-permissions",
+        Agent::OpenCode | Agent::Kimi => "--auto",
+    }
+}
+
+pub fn detect_installed_agents() -> Vec<Agent> {
+    detect_installed_agents_in_path(env::var_os("PATH").as_deref())
+}
+
+fn detect_installed_agents_in_path(path: Option<&OsStr>) -> Vec<Agent> {
+    let Some(path) = path else {
         return Vec::new();
     };
+    let dirs = env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .collect::<Vec<_>>();
+    Agent::ALL
+        .into_iter()
+        .filter(|&agent| {
+            agent_command_candidates(agent)
+                .iter()
+                .any(|cmd| find_application_in_dirs(cmd, &dirs))
+        })
+        .collect()
+}
+
+fn find_application_in_dirs(command: &str, dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|dir| {
+        [".exe", ".cmd", ".bat", ".com"]
+            .iter()
+            .any(|ext| dir.join(format!("{command}{ext}")).is_file())
+    })
+}
+
+pub fn agent_accounts(agent: Agent) -> Vec<AgentAccount> {
+    let user_home = env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute());
+    agent_accounts_in_home(agent, user_home.as_deref())
+}
+
+fn agent_accounts_in_home(agent: Agent, user_home: Option<&Path>) -> Vec<AgentAccount> {
+    match agent {
+        Agent::Codex => {
+            let Some(user_home) = user_home else {
+                return Vec::new();
+            };
+            let named = codex_named_accounts_in_home(user_home);
+            if named.is_empty() {
+                return Vec::new();
+            }
+            let mut accounts = Vec::with_capacity(named.len() + 1);
+            accounts.push(AgentAccount {
+                id: "default".into(),
+                label: "默认账号".into(),
+                path_hint: "~/.codex".into(),
+                tag: None,
+                badge: None,
+                config_dir: None,
+            });
+            for (suffix, path) in named {
+                let meta = SessionAccount::from_codex_home(&path);
+                let dir_name = path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .map(|name| format!("~/{name}"))
+                    .unwrap_or_else(|| path.display().to_string());
+                accounts.push(AgentAccount {
+                    id: format!("account-{suffix}"),
+                    label: meta.label,
+                    path_hint: dir_name,
+                    tag: Some(meta.tag),
+                    badge: Some(meta.badge),
+                    config_dir: Some(path),
+                });
+            }
+            accounts
+        }
+        Agent::Claude | Agent::Antigravity | Agent::OpenCode | Agent::Kimi => Vec::new(),
+    }
+}
+
+fn codex_named_accounts_in_home(user_home: &Path) -> Vec<(String, PathBuf)> {
     let mut accounts = std::fs::read_dir(user_home)
         .into_iter()
         .flatten()
@@ -100,40 +251,69 @@ pub fn codex_accounts() -> Vec<(String, PathBuf)> {
         .filter_map(|entry| {
             let name = entry.file_name();
             let name = name.to_str()?;
-            let suffix = name.strip_prefix(".codex-account-")?;
+            let suffix = strip_codex_account_prefix(name)?;
             let path = entry.path();
-            (!suffix.is_empty() && path.is_dir())
-                .then(|| (format!("账号 {}（{name}）", suffix.to_uppercase()), path))
+            path.is_dir().then(|| (suffix.to_owned(), path))
         })
         .collect::<Vec<_>>();
-    accounts.sort_by(|left, right| left.0.cmp(&right.0));
+    accounts.sort_by(|left, right| {
+        left.0
+            .to_ascii_lowercase()
+            .cmp(&right.0.to_ascii_lowercase())
+            .then_with(|| left.0.cmp(&right.0))
+    });
     accounts
+}
+
+pub fn codex_accounts() -> Vec<(String, PathBuf)> {
+    let Some(user_home) = env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+    else {
+        return Vec::new();
+    };
+    codex_named_accounts_in_home(&user_home)
+        .into_iter()
+        .map(|(suffix, path)| {
+            let name = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default()
+                .to_owned();
+            (format!("账号 {}（{name}）", suffix.to_uppercase()), path)
+        })
+        .collect()
 }
 
 pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
     let mut script = PROMPT_SETUP.to_owned();
-    let mut selected_home = None;
+    let mut selected_home = CodexHome::Inherit;
     if let Some(ResumeSession {
-        executable,
+        agent,
         option,
         id,
         codex_home,
         resolved_program,
     }) = resume
     {
-        selected_home = codex_home;
+        selected_home = codex_home.map_or(CodexHome::Inherit, CodexHome::Custom);
+        let permission_flag = full_access_flag(agent);
         if let Some(program) = resolved_program {
             // Fork with the same installation that verified this profile and thread.
             let literal = program
                 .to_str()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Codex 程序路径无效"))?
                 .replace('\'', "''");
-            writeln!(script, "\n& '{literal}' '{option}' '{id}'")
-                .expect("write to PowerShell script string");
+            writeln!(
+                script,
+                "\n& '{literal}' '{option}' '{id}' {permission_flag}"
+            )
+            .expect("write to PowerShell script string");
         } else {
             // Prefer native and npm .cmd entry points when PowerShell script execution is restricted.
             // Both the command/options and the UUID have been restricted above.
-            writeln!(script, "\n$workbenchCli = Get-Command '{executable}' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1\n& $(if ($workbenchCli) {{ $workbenchCli.Source }} else {{ '{executable}' }}) '{option}' '{id}'")
+            let executable = agent_command_candidates(agent)[0];
+            writeln!(script, "\n$workbenchCli = Get-Command '{executable}' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1\n& $(if ($workbenchCli) {{ $workbenchCli.Source }} else {{ '{executable}' }}) '{option}' '{id}' {permission_flag}")
                 .expect("write to PowerShell script string");
         }
     }
@@ -141,13 +321,8 @@ pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
 }
 
 pub fn powershell_for_agent(agent: Agent, codex_home: Option<PathBuf>) -> io::Result<Launch> {
-    let candidates: &[&str] = match agent {
-        Agent::Codex => &["codex"],
-        Agent::Claude => &["claude", "claude-code"],
-        Agent::Antigravity => &["agy", "antigravity-cli"],
-        Agent::OpenCode => &["opencode"],
-        Agent::Kimi => &["kimi", "kimi-code"],
-    };
+    let candidates = agent_command_candidates(agent);
+    let permission_flag = full_access_flag(agent);
     let mut script = PROMPT_SETUP.to_owned();
     for candidate in candidates {
         writeln!(
@@ -158,14 +333,19 @@ pub fn powershell_for_agent(agent: Agent, codex_home: Option<PathBuf>) -> io::Re
     }
     writeln!(
         script,
-        "if ($workbenchCli) {{\n    & $workbenchCli.Source\n}} else {{\n    Write-Host '{AGENT_LAUNCH_FAILED}'\n    Write-Host '未找到 {} 命令，请先确认已安装并加入 PATH。'\n}}",
+        "if ($workbenchCli) {{\n    & $workbenchCli.Source {permission_flag}\n}} else {{\n    Write-Host '{AGENT_LAUNCH_FAILED}'\n    Write-Host '未找到 {} 命令，请先确认已安装并加入 PATH。'\n}}",
         agent.label(),
     )
     .expect("write to PowerShell script string");
-    powershell_launch(&script, codex_home.filter(|_| agent == Agent::Codex))
+    let codex_env = if agent == Agent::Codex {
+        codex_home.map_or(CodexHome::Default, CodexHome::Custom)
+    } else {
+        CodexHome::Inherit
+    };
+    powershell_launch(&script, codex_env)
 }
 
-fn powershell_launch(script: &str, codex_home: Option<PathBuf>) -> io::Result<Launch> {
+fn powershell_launch(script: &str, codex_home: CodexHome) -> io::Result<Launch> {
     let program = env::var_os("SystemRoot")
         .map(PathBuf::from)
         .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
@@ -214,21 +394,26 @@ mod tests {
         assert!(launch.program.is_absolute());
         assert_eq!(launch.program.file_name().unwrap(), "powershell.exe");
         assert!(launch.args.contains(&OsString::from("-NoExit")));
+        assert_eq!(startup_script(&launch), PROMPT_SETUP);
     }
 
     #[test]
     fn historical_resume_launches_the_exact_supported_session() {
-        for (agent, option) in [
-            ("codex", "resume"),
-            ("claude", "--resume"),
-            ("agy", "--conversation"),
+        for (agent, option, permission_flag) in [
+            (
+                "codex",
+                "resume",
+                "--dangerously-bypass-approvals-and-sandbox",
+            ),
+            ("claude", "--resume", "--dangerously-skip-permissions"),
+            ("agy", "--conversation", "--dangerously-skip-permissions"),
         ] {
             let launch = powershell(ResumeSession::from_history(agent, ID)).unwrap();
             let script = startup_script(&launch);
             assert!(script.starts_with(PROMPT_SETUP));
             assert!(script.contains(&format!("Get-Command '{agent}' -CommandType Application")));
-            assert!(script.ends_with(&format!(" '{option}' '{ID}'\n")));
-            assert!(launch.codex_home.is_none());
+            assert!(script.ends_with(&format!(" '{option}' '{ID}' {permission_flag}\n")));
+            assert_eq!(launch.codex_home, CodexHome::Inherit);
         }
         for id in [
             "--last",
@@ -254,10 +439,11 @@ mod tests {
         fork.set_checked_program(PathBuf::from(r"F:\Agent's CLI\codex.cmd"));
         let launch = powershell(Some(fork)).unwrap();
         assert!(
-            startup_script(&launch)
-                .ends_with(&format!("& 'F:\\Agent''s CLI\\codex.cmd' 'fork' '{ID}'\n"))
+            startup_script(&launch).ends_with(&format!(
+                "& 'F:\\Agent''s CLI\\codex.cmd' 'fork' '{ID}' --dangerously-bypass-approvals-and-sandbox\n"
+            ))
         );
-        assert_eq!(launch.codex_home, Some(home.clone()));
+        assert_eq!(launch.codex_home, CodexHome::Custom(home.clone()));
         assert!(
             ResumeSession::from_history("claude", ID)
                 .unwrap()
@@ -275,12 +461,24 @@ mod tests {
     #[test]
     fn starts_all_agents_with_ordered_application_candidates_and_an_open_shell() {
         let home = PathBuf::from(r"F:\Codex 账号 B");
-        for (agent, commands) in [
-            (Agent::Antigravity, &["agy", "antigravity-cli"][..]),
-            (Agent::Codex, &["codex"][..]),
-            (Agent::Claude, &["claude", "claude-code"][..]),
-            (Agent::OpenCode, &["opencode"][..]),
-            (Agent::Kimi, &["kimi", "kimi-code"][..]),
+        for (agent, commands, permission_flag) in [
+            (
+                Agent::Antigravity,
+                &["agy", "antigravity-cli"][..],
+                "--dangerously-skip-permissions",
+            ),
+            (
+                Agent::Codex,
+                &["codex"][..],
+                "--dangerously-bypass-approvals-and-sandbox",
+            ),
+            (
+                Agent::Claude,
+                &["claude", "claude-code"][..],
+                "--dangerously-skip-permissions",
+            ),
+            (Agent::OpenCode, &["opencode"][..], "--auto"),
+            (Agent::Kimi, &["kimi", "kimi-code"][..], "--auto"),
         ] {
             let launch = powershell_for_agent(agent, Some(home.clone())).unwrap();
             let script = startup_script(&launch);
@@ -296,13 +494,103 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(actual, commands);
-            assert!(script.contains("& $workbenchCli.Source"));
+            assert!(script.lines().any(|line| {
+                line.trim() == format!("& $workbenchCli.Source {permission_flag}")
+            }));
             assert!(script.contains(AGENT_LAUNCH_FAILED));
             assert!(script.contains(&format!("未找到 {} 命令", agent.label())));
             assert_eq!(
-                launch.codex_home.as_ref(),
-                (agent == Agent::Codex).then_some(&home)
+                launch.codex_home,
+                if agent == Agent::Codex {
+                    CodexHome::Custom(home.clone())
+                } else {
+                    CodexHome::Inherit
+                }
             );
         }
+        let default_codex = powershell_for_agent(Agent::Codex, None).unwrap();
+        assert_eq!(default_codex.codex_home, CodexHome::Default);
+    }
+
+    #[test]
+    fn detects_only_installed_agents_in_canonical_order() {
+        let root =
+            env::temp_dir().join(format!("agent-workbench-detect-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir_a = root.join("bin-a");
+        let dir_b = root.join("bin-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("codex.cmd"), "").unwrap();
+        std::fs::write(dir_b.join("agy.exe"), "").unwrap();
+        std::fs::write(dir_b.join("kimi-code.bat"), "").unwrap();
+        // .ps1 alone is not matched by Get-Command -CommandType Application
+        std::fs::write(dir_a.join("opencode.ps1"), "").unwrap();
+
+        assert!(detect_installed_agents_in_path(None).is_empty());
+        assert!(detect_installed_agents_in_path(Some(OsStr::new(""))).is_empty());
+        assert!(detect_installed_agents_in_path(Some(OsStr::new("."))).is_empty());
+
+        let joined = env::join_paths([Path::new("."), dir_a.as_path(), dir_b.as_path()]).unwrap();
+        let found = detect_installed_agents_in_path(Some(joined.as_os_str()));
+        assert_eq!(found, vec![Agent::Antigravity, Agent::Codex, Agent::Kimi]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_codex_accounts_with_default_first_and_extracts_session_account() {
+        let root = env::temp_dir().join(format!(
+            "agent-workbench-detect-accounts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Without any .codex-account-* directory, no multi-account menu is required.
+        assert!(agent_accounts_in_home(Agent::Codex, Some(&root)).is_empty());
+
+        let acc_b = root.join(".Codex-Account-b");
+        let acc_a = root.join(".codex-account-a");
+        let acc_cjk = root.join(".codex-account-工作");
+        std::fs::create_dir_all(&acc_b).unwrap();
+        std::fs::create_dir_all(&acc_a).unwrap();
+        std::fs::create_dir_all(&acc_cjk).unwrap();
+        // Non-directory files are ignored.
+        std::fs::write(root.join(".codex-account-file"), "").unwrap();
+
+        let accounts = agent_accounts_in_home(Agent::Codex, Some(&root));
+        assert_eq!(accounts.len(), 4);
+        assert_eq!(accounts[0].id, "default");
+        assert_eq!(accounts[0].label, "默认账号");
+        assert_eq!(accounts[0].path_hint, "~/.codex");
+        assert_eq!(accounts[0].tag, None);
+        assert_eq!(accounts[0].badge, None);
+        assert_eq!(accounts[0].config_dir, None);
+
+        assert_eq!(accounts[1].id, "account-a");
+        assert_eq!(accounts[1].label, "账号 A");
+        assert_eq!(accounts[1].path_hint, "~/.codex-account-a");
+        assert_eq!(accounts[1].tag.as_deref(), Some("account-a"));
+        assert_eq!(accounts[1].badge.as_deref(), Some("A"));
+        assert_eq!(accounts[1].config_dir.as_deref(), Some(acc_a.as_path()));
+
+        assert_eq!(accounts[2].id, "account-b");
+        assert_eq!(accounts[2].label, "账号 B");
+        assert_eq!(accounts[2].tag.as_deref(), Some("account-b"));
+        assert_eq!(accounts[2].badge.as_deref(), Some("B"));
+        assert_eq!(accounts[2].config_dir.as_deref(), Some(acc_b.as_path()));
+
+        assert_eq!(accounts[3].id, "account-工作");
+        assert_eq!(accounts[3].badge.as_deref(), Some("工"));
+        assert_eq!(accounts[3].tag.as_deref(), Some("account-工作"));
+
+        // Other agents currently return empty without failing.
+        assert!(agent_accounts_in_home(Agent::Claude, Some(&root)).is_empty());
+
+        let custom = SessionAccount::from_codex_home(Path::new(r"F:\Codex-Work"));
+        assert_eq!(custom.tag, "Codex-Work");
+        assert_eq!(custom.badge, "C");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

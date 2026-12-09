@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -317,23 +318,173 @@ pub struct Conversation {
     pub session_id: String,
     pub cwd: Option<PathBuf>,
     pub messages: Vec<Message>,
+    pub(crate) body: Option<ConversationBody>,
 }
 
 impl Conversation {
     pub fn title(&self) -> String {
-        let first_prompt_line = self
-            .messages
-            .iter()
-            .filter(|message| message.role == "user")
-            .flat_map(|message| message.text.lines())
-            .map(str::trim)
-            .find(|line| !line.is_empty());
-        let mut chars = first_prompt_line.unwrap_or(&self.session_id).chars();
-        let mut title: String = chars.by_ref().take(72).collect();
-        if chars.next().is_some() {
-            title.push('…');
+        match &self.body {
+            Some(body) => body.title.clone(),
+            None => message_title(&self.messages),
         }
-        title
+        .unwrap_or_else(|| truncate_title(&self.session_id))
+    }
+
+    pub fn message_count(&self) -> Option<usize> {
+        self.body
+            .as_ref()
+            .map_or(Some(self.messages.len()), |body| body.message_count)
+    }
+
+    pub fn message_source(&self) -> Option<ConversationSource> {
+        let body = self.body.as_ref()?;
+        (!body.loaded).then(|| body.source.clone())
+    }
+
+    pub fn messages_loaded(&self) -> bool {
+        self.body.as_ref().is_none_or(|body| body.loaded)
+    }
+
+    pub fn resume_cwd_pending(&self) -> bool {
+        self.body.as_ref().is_some_and(|body| {
+            body.message_count.is_none()
+                && body.source.native.is_some()
+                && body.source.ledger.is_some()
+        })
+    }
+
+    pub fn load_messages(&mut self, contents: ConversationMessages) {
+        if let Some(body) = &mut self.body {
+            body.loaded = true;
+            body.title = message_title(&contents.messages);
+            body.message_count = Some(contents.messages.len());
+        }
+        self.cwd = contents.cwd;
+        self.messages = contents.messages;
+    }
+
+    pub fn release_messages(&mut self) {
+        if let Some(body) = &mut self.body {
+            body.loaded = false;
+            self.messages = Vec::new();
+        }
+    }
+}
+
+pub(crate) fn prompt_title(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(truncate_title)
+}
+
+fn message_title(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .find_map(|message| prompt_title(&message.text))
+}
+
+fn truncate_title(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut title: String = chars.by_ref().take(72).collect();
+    if chars.next().is_some() {
+        title.push('…');
+    }
+    title
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationSource {
+    ledger: Option<LedgerSource>,
+    native: Option<NativeSource>,
+}
+
+pub struct ConversationMessages {
+    messages: Vec<Message>,
+    cwd: Option<PathBuf>,
+}
+
+impl ConversationSource {
+    pub fn read(self, agent: &str, session_id: &str) -> io::Result<ConversationMessages> {
+        if let Some(native) = self.native {
+            match antigravity_history::read_transcript(&native.path) {
+                Ok(messages) if !messages.is_empty() || self.ledger.is_none() => {
+                    return Ok(ConversationMessages {
+                        messages,
+                        cwd: Some(native.cwd),
+                    });
+                }
+                Err(error) if self.ledger.is_none() => return Err(error),
+                _ => {}
+            }
+        }
+        let ledger = self.ledger.expect("indexed conversation has a source");
+        let messages = ledger.read(agent, session_id)?;
+        Ok(ConversationMessages {
+            messages,
+            cwd: ledger.cwd,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConversationBody {
+    source: ConversationSource,
+    title: Option<String>,
+    message_count: Option<usize>,
+    loaded: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LedgerSource {
+    path: Arc<Path>,
+    messages: Arc<[LedgerMessage]>,
+    cwd: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeSource {
+    path: PathBuf,
+    cwd: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LedgerMessage {
+    offset: u64,
+    len: usize,
+    seq: u64,
+}
+
+impl LedgerSource {
+    fn read(&self, agent: &str, session_id: &str) -> io::Result<Vec<Message>> {
+        let file = File::open(&self.path)?;
+        lock_file(&file, &self.path, true)?;
+        let mut file = BufReader::with_capacity(64 * 1024, file);
+        let mut offset = 0;
+        let mut line = Vec::new();
+        self.messages
+            .iter()
+            .map(|location| {
+                if offset == 0 {
+                    file.seek(SeekFrom::Start(location.offset))?;
+                } else if location.offset != offset {
+                    file.seek_relative((location.offset - offset) as i64)?;
+                }
+                line.resize(location.len, 0);
+                file.read_exact(&mut line)?;
+                offset = location.offset + location.len as u64;
+                let record: HistoryRecord =
+                    serde_json::from_slice(&line).map_err(|error| invalid(&self.path, error))?;
+                if record.agent != agent
+                    || record.session_id != session_id
+                    || record.message.seq != location.seq
+                {
+                    return Err(invalid(&self.path, "对话记录已变更，请刷新后再试"));
+                }
+                Ok(record.message)
+            })
+            .collect()
     }
 }
 
@@ -354,10 +505,13 @@ pub struct HistorySnapshot {
     pub limited: bool,
 }
 
+#[derive(Default)]
 struct GroupedConversation {
-    messages: Vec<Message>,
+    messages: Vec<LedgerMessage>,
+    title: Option<String>,
     cwd: Option<PathBuf>,
     last_timestamp_ms: Option<u64>,
+    native: Option<NativeSource>,
 }
 
 type GroupedConversations = HashMap<(String, String), GroupedConversation>;
@@ -394,7 +548,7 @@ pub fn delete_conversation(
     Ok(())
 }
 
-/// Read project ledger and native history, then apply the Workbench's local deletions.
+/// Discover sessions and index ledger offsets. Read the chosen body separately.
 pub fn load_history(project: &Path, deletions: Option<&Path>) -> io::Result<HistorySnapshot> {
     let agy_root = antigravity_history::default_root();
     load_history_with_agy_root(project, agy_root.as_deref(), deletions)
@@ -497,55 +651,45 @@ fn load_history_with_agy_root(
     let ledger_root = agent_workbench::project_context::project_root(project)
         .unwrap_or_else(|_| project.to_path_buf());
     let path = ledger_root.join(".agents-go").join("history.jsonl");
-    let (mut grouped, limited) = read_ledger_grouped(&path, HISTORY_LIMIT, HISTORY_RECORD_LIMIT)?;
-    for native in antigravity_history::load_conversations(project, agy_root) {
-        let key = ("agy".to_owned(), native.session_id);
-        match grouped.get_mut(&key) {
-            Some(existing) => {
-                existing.messages = native.messages;
-                existing.cwd = Some(native.cwd);
-                existing.last_timestamp_ms =
-                    match (existing.last_timestamp_ms, native.last_timestamp_ms) {
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                        (a, b) => a.or(b),
-                    };
-            }
-            None => {
-                grouped.insert(
-                    key,
-                    GroupedConversation {
-                        messages: native.messages,
-                        cwd: Some(native.cwd),
-                        last_timestamp_ms: native.last_timestamp_ms,
-                    },
-                );
-            }
-        }
-    }
-    if let Some(path) = deletions
-        && let Some(deleted) = read_deleted_conversations(path)?.get(&deletion_project_key(project))
-    {
-        let keys: HashSet<_> = deleted
-            .iter()
-            .map(|(agent, session_id)| (agent.as_str(), session_id.as_str()))
-            .collect();
-        grouped.retain(|(agent, session_id), _| {
-            !keys.contains(&(agent.as_str(), session_id.as_str()))
+    let deleted = match deletions {
+        Some(path) => read_deleted_conversations(path)?
+            .remove(&deletion_project_key(project))
+            .unwrap_or_default(),
+        None => BTreeSet::new(),
+    };
+    let (mut grouped, limited) =
+        index_ledger(&path, HISTORY_LIMIT, HISTORY_RECORD_LIMIT, &deleted)?;
+    let deleted_native: HashSet<&str> = deleted
+        .iter()
+        .filter_map(|(agent, session_id)| (agent == "agy").then_some(session_id.as_str()))
+        .collect();
+    for native in antigravity_history::list_conversations(project, agy_root, |session_id| {
+        !deleted_native.contains(session_id)
+    }) {
+        let entry = grouped
+            .entry(("agy".to_owned(), native.session_id))
+            .or_default();
+        entry.native = Some(NativeSource {
+            path: native.transcript,
+            cwd: native.cwd,
         });
+        entry.title = native.title.or(entry.title.take());
+        entry.last_timestamp_ms = entry.last_timestamp_ms.max(native.last_timestamp_ms);
     }
-    Ok(finalize_snapshot(grouped, limited))
+    Ok(finalize_snapshot(grouped, limited, &path))
 }
 
 #[cfg(test)]
 fn read_history(path: &Path, byte_limit: u64, record_limit: usize) -> io::Result<HistorySnapshot> {
-    let (grouped, limited) = read_ledger_grouped(path, byte_limit, record_limit)?;
-    Ok(finalize_snapshot(grouped, limited))
+    let (grouped, limited) = index_ledger(path, byte_limit, record_limit, &BTreeSet::new())?;
+    materialize_history(finalize_snapshot(grouped, limited, path))
 }
 
-fn read_ledger_grouped(
+fn index_ledger(
     path: &Path,
     byte_limit: u64,
     record_limit: usize,
+    deleted: &BTreeSet<(String, String)>,
 ) -> io::Result<(GroupedConversations, bool)> {
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -583,20 +727,29 @@ fn read_ledger_grouped(
     } else {
         lines
             .next_back()
-            .map(serde_json::from_slice::<HistoryRecord>)
-            .filter(|record| !matches!(record, Err(error) if error.is_eof()))
+            .map(|line| (line, serde_json::from_slice::<HistoryRecord>(line)))
+            .filter(|(_, record)| !matches!(record, Err(error) if error.is_eof()))
     };
     let complete_count = lines.clone().count();
     let skipped = (complete_count + usize::from(trailing.is_some())).saturating_sub(record_limit);
     let records = lines
+        .scan(size - bytes.len() as u64, |offset, line| {
+            let start = *offset;
+            *offset += line.len() as u64;
+            Some((start, line))
+        })
         .enumerate()
         .skip(skipped)
-        .map(|(index, line)| (index, serde_json::from_slice(line)))
-        .chain(trailing.into_iter().map(|record| (complete_count, record)));
+        .map(|(index, (offset, line))| (index, offset, line.len(), serde_json::from_slice(line)))
+        .chain(
+            trailing.into_iter().map(|(line, record)| {
+                (complete_count, size - line.len() as u64, line.len(), record)
+            }),
+        );
     let mut grouped = HashMap::<(String, String), GroupedConversation>::new();
     let mut last_seq = 0;
     let scope = if offset == 0 { "" } else { "最近记录" };
-    for (index, record) in records {
+    for (index, offset, len, record) in records {
         let line_number = index + 1;
         let record = record.map_err(|error| {
             invalid(path, format!("{scope}第 {line_number} 行无法读取：{error}"))
@@ -612,14 +765,19 @@ fn read_ledger_grouped(
             ));
         }
         last_seq = record.message.seq;
-        let entry = grouped
-            .entry((record.agent, record.session_id))
-            .or_insert_with(|| GroupedConversation {
-                messages: Vec::new(),
-                cwd: None,
-                last_timestamp_ms: None,
-            });
-        entry.messages.push(record.message);
+        let key = (record.agent, record.session_id);
+        if deleted.contains(&key) {
+            continue;
+        }
+        let entry = grouped.entry(key).or_default();
+        if entry.title.is_none() && record.message.role == "user" {
+            entry.title = prompt_title(&record.message.text);
+        }
+        entry.messages.push(LedgerMessage {
+            offset,
+            len,
+            seq: last_seq,
+        });
         if let Some(ts) = record.timestamp_ms {
             entry.last_timestamp_ms = Some(entry.last_timestamp_ms.map_or(ts, |old| old.max(ts)));
         }
@@ -635,19 +793,40 @@ fn read_ledger_grouped(
     Ok((grouped, offset != 0 || skipped != 0))
 }
 
-fn finalize_snapshot(grouped: GroupedConversations, limited: bool) -> HistorySnapshot {
+fn finalize_snapshot(grouped: GroupedConversations, limited: bool, path: &Path) -> HistorySnapshot {
+    let path: Arc<Path> = Arc::from(path);
     let mut items: Vec<_> = grouped
         .into_iter()
         .map(|((agent, session_id), entry)| {
             let last_seq = entry.messages.last().map_or(0, |message| message.seq);
+            let message_count = entry.native.is_none().then_some(entry.messages.len());
+            let cwd = entry
+                .native
+                .as_ref()
+                .map(|native| native.cwd.clone())
+                .or_else(|| entry.cwd.clone());
+            let ledger = (!entry.messages.is_empty()).then(|| LedgerSource {
+                path: path.clone(),
+                messages: entry.messages.into(),
+                cwd: entry.cwd,
+            });
             (
                 entry.last_timestamp_ms.unwrap_or(0),
                 last_seq,
                 Conversation {
                     agent,
                     session_id,
-                    cwd: entry.cwd,
-                    messages: entry.messages,
+                    cwd,
+                    messages: Vec::new(),
+                    body: Some(ConversationBody {
+                        source: ConversationSource {
+                            ledger,
+                            native: entry.native,
+                        },
+                        title: entry.title,
+                        message_count,
+                        loaded: false,
+                    }),
                 },
             )
         })
@@ -661,6 +840,16 @@ fn finalize_snapshot(grouped: GroupedConversations, limited: bool) -> HistorySna
         conversations: items.into_iter().map(|(_, _, conv)| conv).collect(),
         limited,
     }
+}
+
+#[cfg(test)]
+fn materialize_history(mut snapshot: HistorySnapshot) -> io::Result<HistorySnapshot> {
+    for conversation in &mut snapshot.conversations {
+        if let Some(source) = conversation.message_source() {
+            conversation.load_messages(source.read(&conversation.agent, &conversation.session_id)?);
+        }
+    }
+    Ok(snapshot)
 }
 
 fn lock_file(file: &File, path: &Path, shared: bool) -> io::Result<()> {
@@ -1146,7 +1335,7 @@ mod tests {
         );
 
         let HistorySnapshot {
-            conversations: first_history,
+            conversations: mut first_history,
             limited,
         } = load_history(&first, None).unwrap();
         assert!(!limited);
@@ -1154,13 +1343,28 @@ mod tests {
         assert_eq!(first_history.len(), 2);
         assert_eq!(first_history[0].agent, "codex");
         assert_eq!(first_history[0].title(), "开始");
+        assert_eq!(first_history[0].message_count(), Some(2));
+        assert!(
+            first_history
+                .iter()
+                .all(|conversation| !conversation.messages_loaded())
+        );
         assert_eq!(
             first_history[0].cwd.as_deref(),
             Some(Path::new(r"F:\新目录"))
         );
+        let messages = first_history[0]
+            .message_source()
+            .unwrap()
+            .read("codex", "same")
+            .unwrap();
+        first_history[0].load_messages(messages);
         assert_eq!(first_history[0].messages[1].seq, 3);
         assert_eq!(first_history[0].messages[1].role, "assistant");
         assert_eq!(first_history[0].messages[1].text, "第一行\n第二行");
+        first_history[0].release_messages();
+        assert!(first_history[0].messages.is_empty());
+        assert_eq!(first_history[0].title(), "开始");
         assert_eq!(first_history[1].agent, "claude");
         assert_eq!(first_history[1].cwd.as_deref(), Some(Path::new("F:/项目")));
         assert_eq!(second_history.len(), 1);
@@ -1176,10 +1380,8 @@ mod tests {
         bytes.extend_from_slice(&"中".as_bytes()[..2]);
         write_history(&temp.0, &bytes);
         assert_eq!(
-            load_history(&temp.0, None).unwrap().conversations[0]
-                .messages
-                .len(),
-            1
+            load_history(&temp.0, None).unwrap().conversations[0].message_count(),
+            Some(1)
         );
 
         bytes.push(b'\n');
@@ -1192,10 +1394,8 @@ mod tests {
         assert!(load_history(&temp.0, None).is_err());
         write_history(&temp.0, &first);
         assert_eq!(
-            load_history(&temp.0, None).unwrap().conversations[0]
-                .messages
-                .len(),
-            1
+            load_history(&temp.0, None).unwrap().conversations[0].message_count(),
+            Some(1)
         );
     }
 
@@ -1257,6 +1457,7 @@ mod tests {
         let temp = TestDirectory::new();
         let project = temp.project("wx-writer-project");
         let agy_root = temp.project("antigravity-cli");
+        let ledger_cwd = project.join("ledger-cwd");
 
         let codex_row = serde_json::json!({
             "seq": 1,
@@ -1275,7 +1476,7 @@ mod tests {
             "role": "user",
             "text": "账本里的部分消息",
             "timestamp_ms": 1_796_094_000_000u64,
-            "cwd": project.to_string_lossy(),
+            "cwd": ledger_cwd.to_string_lossy(),
         })
         .to_string();
         write_history(&project, format!("{codex_row}\n{partial_agy_row}\n"));
@@ -1337,7 +1538,10 @@ mod tests {
             .unwrap();
         }
 
-        let snapshot = load_history_with_agy_root(&project, Some(&agy_root), None).unwrap();
+        let listed = load_history_with_agy_root(&project, Some(&agy_root), None).unwrap();
+        assert!(listed.conversations.iter().all(|c| c.messages.is_empty()));
+        assert_eq!(listed.conversations[0].message_count(), None);
+        let snapshot = materialize_history(listed).unwrap();
         assert_eq!(snapshot.conversations.len(), 3);
         assert_eq!(snapshot.conversations[0].agent, "agy");
         assert_eq!(snapshot.conversations[0].session_id, "agy-newest");
@@ -1369,10 +1573,27 @@ mod tests {
         assert_eq!(visible.conversations[0].session_id, "codex-1");
         assert_eq!(
             load_history_with_agy_root(&project, Some(&agy_root), None)
+                .and_then(materialize_history)
                 .unwrap()
                 .conversations,
             snapshot.conversations
         );
+
+        fs::write(
+            agy_root.join("brain/agy-overlap/.system_generated/logs/transcript_full.jsonl"),
+            "{invalid transcript}\n",
+        )
+        .unwrap();
+        let fallback = load_history_with_agy_root(&project, Some(&agy_root), None)
+            .and_then(materialize_history)
+            .unwrap();
+        let conversation = fallback
+            .conversations
+            .iter()
+            .find(|conversation| conversation.session_id == "agy-overlap")
+            .unwrap();
+        assert_eq!(conversation.cwd.as_deref(), Some(ledger_cwd.as_path()));
+        assert_eq!(conversation.messages[0].text, "账本里的部分消息");
 
         let other = temp.project("other");
         write_history(
@@ -1385,6 +1606,63 @@ mod tests {
                 .conversations
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn large_native_history_only_materializes_the_selected_transcript() {
+        let temp = TestDirectory::new();
+        let project = temp.project("large-native-history");
+        let agy_root = temp.project("antigravity-cli");
+        let transcript = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "content": "x".repeat(64 * 1024),
+        });
+        let mut index = String::new();
+        for n in 0..100 {
+            let id = format!("agy-{n:03}");
+            let logs = agy_root
+                .join("brain")
+                .join(&id)
+                .join(".system_generated/logs");
+            fs::create_dir_all(&logs).unwrap();
+            fs::write(logs.join("transcript_full.jsonl"), transcript.to_string()).unwrap();
+            index.push_str(
+                &serde_json::json!({
+                    "conversationId": id,
+                    "workspace": project.to_string_lossy(),
+                    "timestamp": 1_796_097_000_000u64 + n,
+                })
+                .to_string(),
+            );
+            index.push('\n');
+        }
+        fs::write(agy_root.join("history.jsonl"), index).unwrap();
+        let mut snapshot = load_history_with_agy_root(&project, Some(&agy_root), None).unwrap();
+        assert_eq!(snapshot.conversations.len(), 100);
+        assert!(
+            snapshot
+                .conversations
+                .iter()
+                .all(|conversation| conversation.messages.is_empty())
+        );
+        let selected = &mut snapshot.conversations[0];
+        let body = selected
+            .message_source()
+            .unwrap()
+            .read(&selected.agent, &selected.session_id)
+            .unwrap();
+        selected.load_messages(body);
+        assert_eq!(selected.messages[0].text.len(), 64 * 1024);
+        selected.release_messages();
+        assert!(
+            snapshot
+                .conversations
+                .iter()
+                .all(|conversation| conversation.messages.is_empty())
         );
     }
 
@@ -1426,7 +1704,9 @@ mod tests {
         .unwrap();
 
         assert!(!project.join(".agents-go").exists());
-        let snapshot = load_history_with_agy_root(&project, Some(&agy_root), None).unwrap();
+        let snapshot = load_history_with_agy_root(&project, Some(&agy_root), None)
+            .and_then(materialize_history)
+            .unwrap();
         assert_eq!(snapshot.conversations.len(), 1);
         assert_eq!(snapshot.conversations[0].agent, "agy");
         assert_eq!(snapshot.conversations[0].title(), "无账本项目中的 Agy 对话");
@@ -1449,7 +1729,7 @@ mod tests {
         assert_eq!(snapshot.conversations.len(), 1);
         assert_eq!(snapshot.conversations[0].agent, "agy");
         assert_eq!(snapshot.conversations[0].session_id, "portable-agy");
-        assert_eq!(snapshot.conversations[0].messages.len(), 2);
+        assert_eq!(snapshot.conversations[0].message_count(), Some(2));
         assert_eq!(snapshot.conversations[0].title(), "换新电脑仍可读账本");
     }
 

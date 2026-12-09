@@ -7,18 +7,18 @@ use std::time::UNIX_EPOCH;
 
 use serde::Deserialize;
 
-use crate::projects::Message;
+use crate::projects::{Message, prompt_title};
 
 const SUMMARY_LIMIT: u64 = 16 * 1024 * 1024;
 const INDEX_HISTORY_LIMIT: u64 = 16 * 1024 * 1024;
 const TRANSCRIPT_LIMIT: u64 = 32 * 1024 * 1024;
 const MESSAGE_LIMIT: usize = 20_000;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct NativeConversation {
+pub struct NativeConversationSource {
     pub session_id: String,
     pub cwd: PathBuf,
-    pub messages: Vec<Message>,
+    pub transcript: PathBuf,
+    pub title: Option<String>,
     pub last_timestamp_ms: Option<u64>,
 }
 
@@ -27,6 +27,7 @@ struct Candidate {
     session_id: String,
     workspace: PathBuf,
     last_timestamp_ms: Option<u64>,
+    first_prompt: Option<(u64, String)>,
 }
 
 pub fn default_root() -> Option<PathBuf> {
@@ -38,10 +39,12 @@ pub fn default_root() -> Option<PathBuf> {
     root.is_dir().then_some(root)
 }
 
-/// Read top-level Antigravity CLI conversations belonging to `project`.
-/// Missing or unreadable native storage degrades gracefully to an empty list so
-/// project-local `.agents-go/history.jsonl` remains usable.
-pub fn load_conversations(project: &Path, agy_root: Option<&Path>) -> Vec<NativeConversation> {
+/// Discover top-level conversations without opening transcript bodies.
+pub fn list_conversations(
+    project: &Path,
+    agy_root: Option<&Path>,
+    include: impl Fn(&str) -> bool,
+) -> Vec<NativeConversationSource> {
     let Some(agy_root) = agy_root else {
         return Vec::new();
     };
@@ -67,7 +70,7 @@ pub fn load_conversations(project: &Path, agy_root: Option<&Path>) -> Vec<Native
     let brain = agy_root.join("brain");
     let mut conversations = Vec::new();
     for candidate in candidates.into_values() {
-        if !is_safe_session_id(&candidate.session_id) {
+        if !is_safe_session_id(&candidate.session_id) || !include(&candidate.session_id) {
             continue;
         }
         let logs = brain
@@ -83,18 +86,23 @@ pub fn load_conversations(project: &Path, agy_root: Option<&Path>) -> Vec<Native
         } else {
             continue;
         };
-        let Ok((messages, file_mtime_ms)) = read_transcript(&transcript_path) else {
+        let Ok(metadata) = transcript_path.metadata() else {
             continue;
         };
-        if messages.is_empty() {
+        if metadata.len() == 0 {
             continue;
         }
-        let last_timestamp_ms = candidate.last_timestamp_ms.or(file_mtime_ms);
-        conversations.push(NativeConversation {
+        let file_mtime_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+        conversations.push(NativeConversationSource {
             session_id: candidate.session_id,
             cwd: candidate.workspace,
-            messages,
-            last_timestamp_ms,
+            transcript: transcript_path,
+            title: candidate.first_prompt.map(|(_, title)| title),
+            last_timestamp_ms: candidate.last_timestamp_ms.or(file_mtime_ms),
         });
     }
     conversations
@@ -420,6 +428,7 @@ fn collect_from_summary_proto(
                 session_id: session_id.to_owned(),
                 workspace,
                 last_timestamp_ms,
+                first_prompt: None,
             },
         );
     }
@@ -431,6 +440,9 @@ struct HistoryIndexEntry {
     conversation_id: Option<String>,
     workspace: Option<String>,
     timestamp: Option<u64>,
+    display: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
 }
 
 fn collect_from_history_index(
@@ -457,19 +469,26 @@ fn collect_from_history_index(
         if !matches_project(&workspace, targets) {
             continue;
         }
-        candidates
-            .entry(session_id.clone())
-            .and_modify(|existing| {
-                if let Some(ts) = entry.timestamp {
-                    existing.last_timestamp_ms =
-                        Some(existing.last_timestamp_ms.map_or(ts, |old| old.max(ts)));
-                }
-            })
-            .or_insert(Candidate {
-                session_id,
-                workspace,
-                last_timestamp_ms: entry.timestamp,
-            });
+        let candidate = candidates.entry(session_id.clone()).or_insert(Candidate {
+            session_id,
+            workspace,
+            last_timestamp_ms: None,
+            first_prompt: None,
+        });
+        if let Some(ts) = entry.timestamp {
+            candidate.last_timestamp_ms =
+                Some(candidate.last_timestamp_ms.map_or(ts, |old| old.max(ts)));
+        }
+        let timestamp = entry.timestamp.unwrap_or(u64::MAX);
+        if entry.kind.is_none()
+            && candidate
+                .first_prompt
+                .as_ref()
+                .is_none_or(|(old, _)| timestamp < *old)
+            && let Some(title) = entry.display.as_deref().and_then(prompt_title)
+        {
+            candidate.first_prompt = Some((timestamp, title));
+        }
     }
 }
 
@@ -501,14 +520,9 @@ impl TranscriptStep {
     }
 }
 
-fn read_transcript(path: &Path) -> io::Result<(Vec<Message>, Option<u64>)> {
+pub fn read_transcript(path: &Path) -> io::Result<Vec<Message>> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
-    let file_mtime_ms = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
     let size = metadata.len();
     let offset = size.saturating_sub(TRANSCRIPT_LIMIT);
     let mut boundary = *b"\n";
@@ -538,7 +552,7 @@ fn read_transcript(path: &Path) -> io::Result<(Vec<Message>, Option<u64>)> {
         let Ok(row) = serde_json::from_slice::<TranscriptRow>(line) else {
             continue;
         };
-        match row {
+        let (role, text, index) = match row {
             TranscriptRow::User(step)
                 if step.source == "USER_EXPLICIT" && step.status == "DONE" =>
             {
@@ -552,13 +566,7 @@ fn read_transcript(path: &Path) -> io::Result<(Vec<Message>, Option<u64>)> {
                 if step.content_is_truncated() {
                     text.push_str("\n\n[Antigravity 日志已截断此消息]");
                 }
-                let seq = step.step_index.saturating_add(1).max(last_seq + 1);
-                last_seq = seq;
-                messages.push(Message {
-                    role: "user".to_owned(),
-                    text,
-                    seq,
-                });
+                ("user", text, step.step_index)
             }
             TranscriptRow::Planner(step)
                 if step.source == "MODEL"
@@ -573,21 +581,29 @@ fn read_transcript(path: &Path) -> io::Result<(Vec<Message>, Option<u64>)> {
                 } else {
                     content.to_owned()
                 };
-                let seq = step.step_index.saturating_add(1).max(last_seq + 1);
-                last_seq = seq;
-                messages.push(Message {
-                    role: "assistant".to_owned(),
-                    text,
-                    seq,
-                });
+                ("assistant", text, step.step_index)
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        let Some(next_seq) = last_seq.checked_add(1) else {
+            break;
+        };
+        // Leave room to number every remaining row even if an index is corrupt.
+        let seq = index
+            .checked_add(1)
+            .filter(|&seq| seq <= u64::MAX - TRANSCRIPT_LIMIT)
+            .map_or(next_seq, |seq| seq.max(next_seq));
+        last_seq = seq;
+        messages.push(Message {
+            role: role.to_owned(),
+            text,
+            seq,
+        });
     }
     if messages.len() > MESSAGE_LIMIT {
         messages.drain(..messages.len() - MESSAGE_LIMIT);
     }
-    Ok((messages, file_mtime_ms))
+    Ok(messages)
 }
 
 fn extract_user_request(content: &str) -> String {
@@ -742,6 +758,33 @@ mod tests {
     }
 
     #[test]
+    fn transcript_step_overflow_does_not_hide_following_messages() {
+        let temp = TestDir::new();
+        let transcript = temp.0.join("transcript.jsonl");
+        let records: String = [u64::MAX, u64::MAX - 1, 2]
+            .into_iter()
+            .map(|index| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "status": "DONE",
+                        "step_index": index,
+                        "content": "message"
+                    })
+                )
+            })
+            .collect();
+        fs::write(&transcript, records).unwrap();
+        let messages = read_transcript(&transcript).unwrap();
+        assert_eq!(
+            messages.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+    }
+
+    #[test]
     fn converts_percent_encoded_file_uris_and_matches_windows_paths() {
         let uri = "file:///F:/wx-writer-project/%E4%B8%AD%E6%96%87%20%E7%9B%AE%E5%BD%95";
         let path = file_uri_to_path(uri).unwrap();
@@ -873,24 +916,25 @@ mod tests {
             .to_string()],
         );
 
-        let mut loaded = load_conversations(&project, Some(&agy_root));
+        let mut loaded = list_conversations(&project, Some(&agy_root), |_| true);
         loaded.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         assert_eq!(loaded.len(), 2);
 
         assert_eq!(loaded[0].session_id, "11111111-1111-1111-1111-111111111111");
         assert_eq!(loaded[0].last_timestamp_ms, Some(1_796_097_163_500));
-        assert_eq!(loaded[0].messages.len(), 2);
-        assert_eq!(loaded[0].messages[0].role, "user");
-        assert_eq!(loaded[0].messages[0].text, "最近一次任务是什么？");
-        assert_eq!(loaded[0].messages[0].seq, 1);
-        assert_eq!(loaded[0].messages[1].role, "assistant");
-        assert_eq!(loaded[0].messages[1].text, "主人，最近一次任务已完成。");
-        assert_eq!(loaded[0].messages[1].seq, 4);
+        let first = read_transcript(&loaded[0].transcript).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].role, "user");
+        assert_eq!(first[0].text, "最近一次任务是什么？");
+        assert_eq!(first[0].seq, 1);
+        assert_eq!(first[1].role, "assistant");
+        assert_eq!(first[1].text, "主人，最近一次任务已完成。");
+        assert_eq!(first[1].seq, 4);
 
         assert_eq!(loaded[1].session_id, "44444444-4444-4444-4444-444444444444");
         assert_eq!(loaded[1].last_timestamp_ms, Some(1_796_098_000_000));
         assert_eq!(
-            loaded[1].messages[0].text,
+            read_transcript(&loaded[1].transcript).unwrap()[0].text,
             "索引回退会话\n\n[Antigravity 日志已截断此消息]"
         );
     }

@@ -11,6 +11,8 @@ mod launch;
 #[cfg(windows)]
 mod platform;
 mod projects;
+mod quota;
+mod terminal_links;
 mod terminal_view;
 mod ui;
 
@@ -31,6 +33,10 @@ fn main() {
     };
     let app = rune::App::new(spec).on_ime(app::State::ime);
     #[cfg(windows)]
-    let app = app.on_window(platform::minimize_on_close);
+    let app = app
+        .titlebar(rune::Titlebar::new(ui::TITLEBAR_HEIGHT))
+        .on_window(platform::install_window_controls)
+        .keep_running()
+        .on_close(platform::confirm_rune_close);
     app.run();
 }

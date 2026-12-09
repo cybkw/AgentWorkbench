@@ -1,0 +1,910 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Agent Workbench · 视觉改版原型</title>
+  <script defer src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/lucide@0.468.0/dist/umd/lucide.min.js"></script>
+  <style>
+    :root {
+      --frame: #14191b; --sidebar: #191f21; --panel: #1c2325; --raised: #232b2d;
+      --terminal: #101517; --line: #333e40; --subline: #293234;
+      --text: #e6edeb; --muted: #a2b0af; --quiet: #91a19f;
+      --accent: #82d9c7; --active: #233735; --active-line: #3a6560;
+      --working: #97baff; --done: #a7d49a; --pending: #f1bf84; --danger: #f1a9a5;
+      --pending-bg: #2d261d; --pending-line: #524330;
+      --ui: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      --mono: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+      --shadow: 0 20px 60px #0008;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body { margin: 0; height: 100%; }
+    body { background: var(--frame); color: var(--text); font: 13px/20px var(--ui); }
+    button, input, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; background: none; border: 0; padding: 0; }
+    button:disabled { opacity: .52; cursor: default; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    :where(button, input, textarea) { -webkit-tap-highlight-color: transparent; }
+    h1, h2, h3, p, pre { margin: 0; }
+    svg, i[data-lucide] { flex: none; width: 16px; height: 16px; vertical-align: middle; }
+    img { display: block; object-fit: contain; }
+    ::selection { background: #4c726d; color: #fff; }
+    ::-webkit-scrollbar { width: 9px; height: 9px; }
+    ::-webkit-scrollbar-thumb { background: #465354; border: 2px solid var(--terminal); border-radius: 8px; }
+    .app-shell { display: grid; grid-template-rows: 48px minmax(0, 1fr) 30px; height: 100dvh; min-height: 440px; }
+    .bar, .bar-left, .bar-right, .workspace-id, .workspace-actions, .project-line, .section-nav,
+    .tab-tools, .statusbar, .status-group, .row, .row-between { display: flex; align-items: center; }
+    .bar, .row-between { justify-content: space-between; }
+    .bar { padding: 0 17px; border-bottom: 1px solid var(--line); gap: 16px; user-select: none; }
+    .bar-left, .bar-right, .workspace-actions, .tab-tools { gap: 8px; }
+    .brand { display: flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 650; white-space: nowrap; }
+    .brand img { width: 25px; height: 25px; }
+    .rule { width: 1px; height: 18px; background: var(--line); margin: 0 5px; }
+    .preview { color: var(--quiet); font-size: 11px; white-space: nowrap; }
+    .button, .icon-button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 30px;
+      padding: 0 9px; color: var(--muted); border: 1px solid transparent; border-radius: 6px;
+      font-size: 12px; font-weight: 550; white-space: nowrap; flex: none;
+    }
+    .icon-button { width: 28px; min-height: 28px; padding: 0; }
+    .button:hover:not(:disabled), .icon-button:hover:not(:disabled) { background: var(--raised); color: var(--text); }
+    .bordered { border-color: var(--line); color: var(--text); }
+    .primary { background: var(--accent); color: #122420; border-color: var(--accent); }
+    .primary:hover:not(:disabled) { background: #a0e8da; color: #122420; }
+    .soft-accent { background: var(--active); color: var(--accent); border-color: var(--active-line); }
+    .soft-accent:hover:not(:disabled) { background: #2c4743; color: var(--accent); }
+    .danger { background: #663835; border-color: #86504d; color: #fff0ef; }
+    .danger:hover:not(:disabled) { background: #79443f; color: #fff0ef; }
+    .body { display: grid; grid-template-columns: var(--sidebar-width, 252px) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0; position: relative; }
+    .sidebar { background: var(--sidebar); border-right: 1px solid var(--line); min-width: 0; display: flex; flex-direction: column; position: relative; }
+    .sidebar-drag { position: absolute; z-index: 3; top: 0; bottom: 0; right: -4px; width: 7px; cursor: col-resize; touch-action: none; }
+    .sidebar-drag:hover, .sidebar-drag.dragging { background: var(--active-line); }
+    .sidebar-head { padding: 16px 14px 12px; }
+    .sidebar-head h2 { font-size: 14px; font-weight: 650; line-height: 22px; padding-left: 1px; }
+    .search { display: flex; height: 32px; align-items: center; gap: 8px; padding: 0 9px; margin-top: 10px; background: var(--frame); border: 1px solid var(--line); border-radius: 6px; color: var(--quiet); }
+    .search:focus-within { border-color: var(--accent); }
+    .search input { outline: 0; border: 0; background: transparent; width: 100%; min-width: 0; padding: 0; font-size: 12px; }
+    .search input::placeholder { color: var(--quiet); }
+    .attention { display: flex; align-items: center; gap: 8px; text-align: left; min-height: 35px; margin: 0 14px 14px; padding: 0 9px; border-radius: 6px; color: var(--pending); background: var(--pending-bg); border: 1px solid var(--pending-line); font-weight: 600; font-size: 12px; }
+    .attention:hover { background: #382e21; }
+    .attention svg:last-child { margin-left: auto; }
+    .tree { overflow-y: auto; padding: 0 9px 15px; }
+    .tree-label { line-height: 18px; margin: 7px 6px 6px; color: var(--quiet); font-size: 11px; font-weight: 550; }
+    .tree-group + .tree-group { margin-top: 16px; }
+    .tree-project { border-radius: 7px; margin: 0 0 4px; }
+    .project-line { min-height: 35px; padding: 2px 4px 2px 1px; gap: 1px; border: 1px solid transparent; border-radius: 6px; }
+    .project-line.selected { background: var(--raised); border-color: var(--line); }
+    .project-line:not(.selected):hover { background: var(--raised); }
+    .project-line .icon-button { width: 24px; min-height: 26px; }
+    .project-line .icon-button svg { width: 13px; height: 13px; }
+    .project-name { display: flex; align-items: center; text-align: left; gap: 7px; min-width: 0; flex: 1; font-weight: 600; }
+    .project-name svg { color: var(--accent); width: 15px; height: 15px; }
+    .project-line:not(.selected) .project-name svg { color: var(--muted); }
+    .truncate { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+    .tree-count { padding: 0 4px; color: var(--quiet); font: 11px/16px var(--mono); }
+    .branches { display: grid; gap: 3px; margin: 5px 0 2px 13px; padding-left: 9px; border-left: 1px solid var(--line); }
+    .tree-session { position: relative; display: flex; align-items: center; gap: 7px; width: 100%; min-height: 45px; border-radius: 6px; border: 1px solid transparent; padding: 5px 7px; text-align: left; }
+    .tree-session::before { content: ""; position: absolute; top: 21px; left: -10px; width: 9px; border-top: 1px solid var(--line); }
+    .tree-session.active, .history-item.active { background: var(--active); border-color: var(--active-line); }
+    .tree-session:not(.active):hover, .history-item:not(.active):hover { background: var(--raised); }
+    .tree-session .session-text { min-width: 0; flex: 1; }
+    .session-name { display: block; font-weight: 600; line-height: 17px; }
+    .session-label { display: block; color: var(--muted); font-size: 11px; line-height: 16px; }
+    .agent-icon { width: 21px; height: 21px; flex: none; display: inline-grid; place-items: center; border-radius: 5px; background: #313b3c; }
+    .agent-icon img { width: 15px; height: 15px; }
+    .agent-icon.claude { background: #372a25; }
+    .agent-icon.codex { background: #30343e; }
+    .agent-icon.antigravity { background: #252d3b; }
+    .agent-icon svg { width: 13px; height: 13px; }
+    .status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .status.working { color: var(--working); }
+    .status.done { color: var(--done); }
+    .status.blocked { color: var(--pending); }
+    .status.ready, .status.exited { color: var(--quiet); }
+    .status-mark { width: 7px; height: 7px; display: inline-block; border: 1px solid currentColor; border-radius: 50%; flex: none; }
+    .status-mark.working { border-width: 2px; width: 9px; height: 9px; border-right-color: transparent; animation: spin 1s linear infinite; }
+    .status-mark.done { background: currentColor; }
+    .status-mark.blocked { border-radius: 1px; transform: rotate(45deg); background: currentColor; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0s !important; scroll-behavior: auto !important; } }
+    .empty-small { color: var(--quiet); padding: 10px 10px; font-size: 12px; }
+    .workspace { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+    .workspace-head { padding: 16px 19px 0; background: var(--frame); border-bottom: 1px solid var(--line); }
+    .workspace-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .workspace-id { min-width: 0; gap: 10px; }
+    .workspace-symbol { display: grid; place-items: center; width: 37px; height: 37px; flex: none; border: 1px solid var(--active-line); border-radius: 8px; color: var(--accent); background: var(--active); }
+    .workspace-symbol svg { width: 19px; height: 19px; }
+    .workspace-title { min-width: 0; }
+    .workspace-title h1 { font-size: 21px; font-weight: 650; line-height: 28px; letter-spacing: -.3px; }
+    .path { color: var(--quiet); font: 11px/17px var(--mono); }
+    .section-nav { gap: 17px; height: 39px; margin-top: 8px; }
+    .section-button { height: 100%; display: inline-flex; align-items: center; gap: 7px; padding: 0 3px; color: var(--muted); border-bottom: 2px solid transparent; font-weight: 550; }
+    .section-button[aria-selected=true] { color: var(--accent); border-color: var(--accent); }
+    .section-button:hover { color: var(--text); }
+    .counter { font: 11px/15px var(--mono); color: var(--quiet); background: var(--raised); padding: 0 4px; border-radius: 4px; }
+    .section-button[aria-selected=true] .counter { color: var(--accent); background: var(--active); }
+    .workspace-view { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 13px 18px 14px; }
+    .surface { flex: 1; min-height: 0; min-width: 0; overflow: hidden; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+    .tab-bar { display: flex; align-items: stretch; gap: 8px; height: 39px; border-bottom: 1px solid var(--line); padding: 0 8px; flex: none; background: var(--panel); }
+    .tabs { display: flex; flex: 1; min-width: 0; align-items: stretch; gap: 2px; overflow-x: auto; scrollbar-width: none; }
+    .term-tab { flex: none; display: flex; align-items: center; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+    .term-tab.active { border-color: var(--accent); background: #202b2c; }
+    .term-tab > button:first-child { display: flex; align-items: center; gap: 6px; padding: 0 8px; color: var(--muted); height: 100%; font-size: 12px; font-weight: 550; }
+    .term-tab.active > button:first-child { color: var(--text); }
+    .term-tab > button:hover { color: var(--text); }
+    .term-tab .agent-icon { width: 19px; height: 19px; }
+    .term-tab .agent-icon img { width: 13px; height: 13px; }
+    .tab-id { color: var(--quiet); font: 11px/16px var(--mono); }
+    .term-tab .icon-button { width: 22px; min-height: 24px; margin-right: 4px; }
+    .term-tab .icon-button svg { width: 12px; height: 12px; }
+    .tab-tools { gap: 4px; }
+    .pane { flex: 1; min-height: 0; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 231px; position: relative; }
+    .pane.no-index { grid-template-columns: minmax(0, 1fr); }
+    .terminal { min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--terminal); }
+    .session-bar, .index-head, .history-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex: none; height: 35px; border-bottom: 1px solid var(--subline); padding: 0 13px; }
+    .session-bar { font-size: 11px; background: #161d1f; color: var(--quiet); }
+    .session-bar .row { min-width: 0; gap: 8px; }
+    .session-bar svg { width: 13px; height: 13px; }
+    .terminal-body { flex: 1; min-height: 0; overflow: auto; padding: 14px 17px 12px; color: #d6e1df; font: 13px/20px var(--mono); }
+    .term-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .term-line:empty::after { content: " "; }
+    .term-line.review-line { outline: 1px solid #456d68; background: var(--active); margin-left: -7px; padding-left: 7px; border-radius: 3px; }
+    .term-line.prompt { color: var(--accent); }
+    .term-line.output { color: #aab9b7; }
+    .term-line.good { color: var(--done); }
+    .term-line.warn { color: var(--pending); }
+    .term-line.emphasis { color: #e6edeb; font-weight: 650; }
+    .terminal-bottom { display: flex; align-items: center; justify-content: space-between; gap: 9px; border-top: 1px solid var(--subline); background: var(--terminal); padding: 6px 11px 6px 17px; min-height: 38px; }
+    .terminal-bottom .row { gap: 8px; }
+    .terminal-bottom .button { min-height: 24px; }
+    .mode { color: var(--quiet); font-size: 11px; }
+    .mode.review { color: var(--accent); }
+    .index { display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-left: 1px solid var(--line); }
+    .index-head { min-height: 35px; justify-content: flex-start; font-size: 12px; font-weight: 650; }
+    .index-head > svg { color: var(--muted); width: 14px; height: 14px; }
+    .index-head .icon-button { margin-left: auto; }
+    .index-list { padding: 9px 8px; display: grid; align-content: start; gap: 4px; overflow: auto; }
+    .index-item { display: flex; align-items: baseline; text-align: left; width: 100%; padding: 7px; gap: 8px; border: 1px solid transparent; border-radius: 6px; }
+    .index-item:hover { background: var(--raised); }
+    .index-item[aria-current=true] { background: var(--active); border-color: var(--active-line); }
+    .index-number { flex: none; font: 11px/18px var(--mono); color: var(--accent); }
+    .index-title { display: block; font-size: 12px; line-height: 18px; }
+    .index-time { font: 10.5px/17px var(--mono); color: var(--quiet); display: block; }
+    .statusbar { padding: 0 15px; column-gap: 12px; justify-content: space-between; min-width: 0; background: var(--frame); border-top: 1px solid var(--line); color: var(--quiet); font-size: 11px; }
+    .status-group { flex: none; gap: 13px; }
+    .status-group .status + .status { border-left: 1px solid var(--line); padding-left: 13px; }
+    .status-context { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .status-context svg { width: 13px; height: 13px; }
+    .empty { flex: 1; min-height: 0; display: grid; place-content: center; justify-items: center; gap: 9px; text-align: center; padding: 18px; color: var(--muted); }
+    .empty > svg { width: 28px; height: 28px; color: var(--quiet); }
+    .empty h2 { font-size: 15px; color: var(--text); font-weight: 600; line-height: 22px; }
+    .history-head { height: 39px; }
+    .history-head .row { gap: 8px; }
+    .history-layout { display: grid; grid-template-columns: minmax(194px, 29%) minmax(0, 1fr); min-height: 0; flex: 1; }
+    .history-list { border-right: 1px solid var(--line); padding: 9px 8px; overflow: auto; }
+    .history-item { display: block; text-align: left; width: 100%; padding: 9px 8px; border-radius: 6px; border: 1px solid transparent; margin-bottom: 4px; }
+    .history-item h3 { font-size: 13px; font-weight: 600; }
+    .history-item .row { gap: 6px; color: var(--quiet); font-size: 11px; }
+    .history-item .agent-icon { width: 16px; height: 16px; margin-top: 2px; }
+    .history-item .agent-icon img { width: 12px; height: 12px; }
+    .history-detail { background: var(--terminal); overflow: auto; padding: 20px 22px; }
+    .detail-title { font-weight: 650; font-size: 18px; line-height: 25px; }
+    .detail-meta { color: var(--quiet); font: 11px/17px var(--mono); margin-top: 3px; }
+    .detail-head { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--line); padding-bottom: 15px; }
+    .message { max-width: 780px; background: var(--panel); border: 1px solid var(--subline); border-radius: 8px; padding: 12px 13px; margin-top: 12px; }
+    .message h3 { color: var(--muted); font-size: 12px; margin-bottom: 6px; font-weight: 600; }
+    .message p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 22px; }
+    .menu { position: fixed; z-index: 7; min-width: 156px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 4px; box-shadow: var(--shadow); }
+    .menu button { display: flex; align-items: center; gap: 8px; text-align: left; padding: 7px 8px; width: 100%; border-radius: 5px; }
+    .menu button:hover { background: var(--raised); }
+    .menu .menu-danger { color: var(--danger); }
+    dialog { width: min(495px, calc(100% - 28px)); max-height: min(620px, calc(100% - 28px)); overflow: auto; margin: auto; padding: 0; border: 1px solid var(--line); border-radius: 12px; color: var(--text); background: var(--panel); box-shadow: var(--shadow); }
+    dialog::backdrop { background: #050809b6; }
+    .dialog-inner { padding: 16px 17px 17px; }
+    .dialog-title { font-size: 17px; line-height: 24px; font-weight: 650; }
+    .dialog-body { margin-top: 13px; }
+    .dialog-body p { margin-bottom: 11px; color: var(--muted); white-space: pre-wrap; }
+    .dialog-body label { display: block; margin-bottom: 5px; color: var(--muted); font-weight: 550; font-size: 12px; }
+    .dialog-body input, .dialog-body textarea { display: block; width: 100%; padding: 7px 9px; background: var(--terminal); border: 1px solid var(--line); border-radius: 6px; margin: 0 0 10px; }
+    .dialog-body textarea { resize: vertical; min-height: 70px; }
+    .dialog-footer { margin-top: 15px; display: flex; gap: 8px; justify-content: flex-end; }
+    .agent-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 6px; margin: 6px 0 13px; }
+    .agent-choices .button { justify-content: flex-start; }
+    .agent-choices .button[aria-pressed=true] { color: var(--accent); border-color: var(--active-line); background: var(--active); }
+    .agent-choices .agent-icon { width: 17px; height: 17px; }
+    .agent-choices .agent-icon img { width: 13px; height: 13px; }
+    .toast { position: fixed; z-index: 10; bottom: 43px; left: 50%; transform: translateX(-50%); padding: 8px 12px; border: 1px solid var(--active-line); border-radius: 7px; background: var(--active); color: var(--text); box-shadow: var(--shadow); max-width: calc(100vw - 24px); }
+    .index-close { display: none; }
+    @media (min-width: 1041px) {
+      .body.hide-sidebar { grid-template-columns: minmax(0, 1fr); }
+      .body.hide-sidebar .sidebar { display: none; }
+    }
+    @media (max-width: 1040px) {
+      .pane { grid-template-columns: minmax(0, 1fr); }
+      .index { position: absolute; z-index: 2; inset: 0 0 0 auto; width: 231px; box-shadow: -8px 0 28px #0006; }
+      .index-close { display: inline-flex; }
+      .body.hide-sidebar { grid-template-columns: minmax(0, 1fr); }
+      .body.hide-sidebar .sidebar { display: none; }
+      .workspace-head { padding-left: 14px; padding-right: 14px; }
+      .workspace-view { padding: 10px 12px 12px; }
+    }
+    @media (max-width: 680px) {
+      .body { grid-template-columns: minmax(0, 1fr); }
+      .sidebar { display: none; }
+      .body.mobile-sidebar .sidebar { display: flex; position: absolute; z-index: 5; inset: 0 auto 0 0; width: min(252px, 87vw); box-shadow: 12px 0 35px #0009; }
+      .sidebar-drag, .bar-right .button-label, .workspace-actions .button-label, .tab-tools .button-label { display: none; }
+      .bar { padding: 0 9px; gap: 6px; }
+      .bar-left, .bar-right { gap: 5px; }
+      .rule { margin: 0 1px; }
+      .workspace-top { gap: 7px; }
+      .workspace-head { padding: 12px 10px 0; }
+      .workspace-view { padding: 7px; }
+      .workspace-symbol { width: 31px; height: 31px; }
+      .workspace-title h1 { font-size: 17px; line-height: 24px; }
+      .history-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(80px, 30%) minmax(0, 1fr); }
+      .history-list { border-right: 0; border-bottom: 1px solid var(--line); }
+      .history-detail { padding: 12px; }
+      .tab-bar { padding: 0 3px; gap: 2px; }
+      .tab-tools { gap: 1px; }
+      .tab-tools .button { padding: 0 6px; }
+      .statusbar { padding: 0 8px; }
+      .status-group { gap: 7px; }
+      .status-group .status + .status { padding-left: 7px; }
+      .status-context { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="bar select-none">
+      <div class="bar-left">
+        <button class="icon-button" data-do="toggle-sidebar" aria-label="显示或隐藏项目栏" title="显示或隐藏项目栏"><i data-lucide="panel-left"></i></button>
+        <div class="brand"><img src="data:image/png;base64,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" alt="">Agent Workbench</div>
+        <span class="rule"></span><span class="preview">交互原型</span>
+      </div>
+      <div class="bar-right">
+        <button class="button bordered" data-do="about" aria-label="原型说明"><i data-lucide="info"></i><span class="button-label">原型说明</span></button>
+      </div>
+    </header>
+    <div class="body" id="app-body">
+      <aside class="sidebar" id="sidebar" aria-label="项目栏">
+        <div class="sidebar-head">
+          <div class="row-between">
+            <h2>项目</h2>
+            <button class="icon-button bordered" data-do="project-add-menu" aria-label="新建或添加项目" title="新建或添加项目"><i data-lucide="plus"></i></button>
+          </div>
+          <label class="search"><i data-lucide="search"></i><input id="project-search" type="search" placeholder="筛选项目" aria-label="筛选项目" autocomplete="off"></label>
+        </div>
+        <div id="attention-slot"></div>
+        <div class="tree" id="project-tree"></div>
+        <div class="sidebar-drag" role="separator" tabindex="0" aria-label="调整项目栏宽度" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="420" aria-valuenow="252"></div>
+      </aside>
+      <main class="workspace" id="workspace"></main>
+    </div>
+    <footer class="statusbar" id="statusbar"></footer>
+  </div>
+  <div class="menu" id="menu" hidden></div>
+  <dialog id="modal" aria-labelledby="dialog-title"></dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <!--
+  Lucide 0.468.0
+  ISC License
+
+  Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+  Permission to use, copy, modify, and/or distribute this software for any
+  purpose with or without fee is hereby granted, provided that the above
+  copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+  -->
+  <script>
+    const $ = (selector, root = document) => root.querySelector(selector);
+    const esc = (value = '') => String(value).replace(/[&<>"']/g, character => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[character]);
+    const assets = {
+      codex: 'data:image/png;base64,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', claude: 'data:image/png;base64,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', antigravity: 'data:image/png;base64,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',
+      opencode: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAIASURBVGhD7ZrRSgJBFIZX1Iw0HFd7gOgtRISgNKLULNPSeoy6qm6Kgu7qdZQ0CCqjsrVrH6LuT5xDgcyukxs7jBvzw3c3nHO+WXdZhzVMxi5TiUTTZMx34NxGkrH7OdOEVCLhO3Bu49sEkoz5DpxbC6hEC6jmTwJmPC4Vvp8I1wK4biYSgUgoJA02O0t9+N5OuBLA3cHhr6+uoNNuS2Mxm4XpcNjW3wnXAlPBIDx1uyAzlc1NCBqGrb8TrgXwEuMuycxGsQihQMDW3wktICNaYBS/CZwcHUFuaYkGEFEqFGAll4Ner8eXoCgTwOENw6DmIvAJg+tazSZfgqJMYNzGXtVBtMBwxm3sVR3EU4HC2hr9tlksJiQejdJ90L654UtQlAkcHhxAJp2G/PKyELzZs5kMvDw/8yUoygQuzs/pPWa/0RCyV69DtVKB936fL0FRJnB2ekrP+N1aTchOtQrlUgn6lsWXoGiBUWgBLWBHCwxHC3xHqUBxfZ0GFFHb3qYhJ07g5PiYXhVwd0XggKv5PLxN2h+awWAAvddX2lkRlmXR8J8fH3wJijIBr6IFRvFvBG47Hb6np5EqgGejjw8PfE9Ps1UuyzkbRfDoG0+PcZdksTA/D/FYzNbbCdcCuA6PvvESywKHdzOPK4FJQwuoRguo5keg5WuBJGN3fv5a5QurVolnh1bFrQAAAABJRU5ErkJggg==', kimi: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAArySURBVGhD7Vh7cFT1Fb7S1vYPtSqQB6XII4GQdwISMRgfgBQRCHls3maTYMBAVB6KBSRhE/IkD0JIIJII5L3sbp6iQKhatU6dzjiOWKWl4zhas2pHsTgVYe/5Ouf+7t3HXcBHS6UznJlvdnPv7977fed859zfRpKuxbW4uqLwCN202ko+2Wb4ZdlobJEZ1+vX/JAYX0L3+1VSpW85mcaZKEp//gdFgRk3GK20MNNMprReGkrtoncMnfSJoZP+aeigs4YO+tzQSe+ndtOrGb20L+swZedYMFV/n28L3+1U618L+NcB/vWAXyU5/IopW7/uO4fRStFZFmpM66UP061A+gBgsAAruoHlHcDSQwLL2oH4LiDJDKT2ARn9QFoPncuy0FGjhdLz9+Fn+nvrw2cHzfevAXx3AL4lAn6VgG8pfT22iCbo1182cnsoNNtCvRlmIGMASOgCljwL/KYVuH8/sOAZgfktLvDfC58BFu0HFrcBy9uBVCuQNQhkWegd4+HLZ9KnhMo48xp5p4gaYLyJEvTrLxk5Vno6y0LnMgeB+HbggTZBmkne1wLcu0/gHsZe9VOFcs5NEAte+iyQchgwDgFGKx3P7kSQ/pkcPiaqZvvoBfjvBHxKsEC/3isy2sk/x0ojuUeAJM54m8gmk9EI370XiGM0A3c1kxf4OK/RxLBgrsriVmD5QVENow1njL2Uon++IoArUOoC94FPCZ28rQi/0K/3iNxempHbR6eNw0D8QZF1zuB97sSbCfOaCLFNhDv3XBx8jtcoYvaSUiEWMl+1Flcj1QzkcTUO00Z3Dj4lVDVhN+BXIbzPn74V9Oo4EwW6r/OKvF4KyLXRR9lsmYMiW1rWBXEI4nsIcxsJdzQSYna7MMftO5/jNZoYFqJVhKvBVlQs1Q3kPw/k9NCTGg9uVP9aih2/nWLHV1Hs+HKK8GR6kXisDzfnWelUzhCwgsm3eZJnAkxEI85kb28gzN4lMEuF8neDOKcJ0oTwPWIagehdwOwGYcHlB4DUHiD/OWClmTL0vL5zrDTTYP4LQFK7mDJsG3fyTICJuBOPrheIqJUxtULGbWUyplfJiFKPK4JUISyajye2E2wngeF3gTyLEMEJy7QAK/vo3Gorheq5fWusOkwPFxwDUjqBZQdEebnM7uS1rGvEI+tkBcE7ZQRVySjsJ5T/jpDcLmNKuayI4vNMmoXw5917CX//Es44+w2Q1iWSldgO5A0DD1vwp2QzfqLneMkoPELj8230ebYNSDjksg57lZuVbaMnH1EnI7xWRshOkXnb2+QkJROwYYgwaYeMsBohJKpORmAV4fEB1zotml4H5uxWrdQJrDkOrLLRWj3PS8ZqG1XzRVr2F+53WYcblm3DPmYraOSZGJNnkikdsp4TPjoDBFXLmFElI7RGiA2olLHK6i2g76ToB552bN+cPvA6+xP9dKOeq1essdHYVTb60mgVF/NNtOxr1olpFJ7XbKORZ4J+Jhn5Fm9S5x1AXJOMyWUygquFCBbzYBvhgk7v6x8AMbuFbXnysaUKR4A1fVSo5+sVa/uo4NERIL0bWHEIWNTq8r6WfbYOeziyjpy2mVktY3qljAklDize710BjsRDMvxNgrjSJ9UyYnbL+PQrz3Xvfy6ex89VxmonkD8MrLbRWwCu03P2iDV9eOmRI0Bql2ofdfLwvNe8r2WfrcOZZPJMKqDCgYmlDkTUOvDl156kOAr7ZYwtcihCmTxfx5/v2D3XnT0nnn1Xs2qjDiDbDKwdBtb3X2YL/dsR8i3oo3/l2YTqB9XRKewDYR/V+zxBtOzzxAmslDG13IFflzowscSBv3zmbaPqlwi/3OpQhLJgFsA9c+yU59pvHMBSVQDvlxLagcwe4PETQOEAbdLzdsa6IXrg8aOA0Qwkd4jZz695fuU7/e+0j4ywWmEFLftTyoSAm7Y68PLfvAV0vUnKORbKVWABPF6zewgON9eZ3xJNzJXnLQZbOaMbKDyqCBjQ83bGugHatP4EkN0rBDgbWBUwd4+7/0XzckPyi2pahQOTVQE/f8qB2pe9+6D4mIwbtwgBXDG2D1swoEJGRheh5Y+AaUTYdF6T2GuxAG5kFlAwDDw6QO8VAWP03JVYN0hN31eA0rw6AeOKHJhUegEvnnZVYfjPpJz7VYm3AH4vBFUTAioJwTvFc7iJtQrEqxVYNaAI+OIpG43Vc1di/SDM6467BCgW0o9QfQV0Fpqk9sAtTztw67YLWNTiwMIW/u6A73Yh0t1CioA6WRkKPBx4yvG0U6aQzkKr+oDHBun8lqM0Rc9diQ3DNLD+uOgBQ4e+iV0CLtfEt+0Qk4gz7VPswA1bRE9MMDkwaYcQqTRxpbAfJ4GTwUnh6nL2nQJa1CY+JJp4dR+wbgjYeoJm6LkrsWGYbBtPALmHxSvca4yq+x/nGK11jVHOqFYFFqFNIwZ/Z/Kc/WmafaqEeE4CC+AtCSdH26GybVmA9jZ+qBd4pJ8FkPzUCxSg567EE8PUtulFYKUFSO8SzeO+ifN+kYlJpFWBRXAvcCWYLAthTFYzr5HXRqjmf80+/IZnAZwsrjpXn11g6BSuWDsErB+irzY/T/567kpsOkKmzb8H8q2iZLwbdG7kdKNUvw/SdqCiErJClsFi+JOr404+RN0PRdWL7Cv2cfM/V52Txz81eSvBrlj3PPDEc/RB0clL/I/J9CIlFf8BeHSY9+FAuhmI7wAWHQAWtAL37gfiWoDYvcAdzcCcPcCsRiCqAQjfBYTWA8F1wMxaIKgGmKGCv8+sAYJrgZA6ILweiGwAoncDt+8BYpqAOzlBnCj+b0YrsLANePAQYOjmH/tAwSCw9RXF/8f0vJ2R2fx2RH6nXc4++AkMz9ixrMmO+xvsiKu1Y261HTFVdtxeacescjsiy+wI32FHaKkdwaZRzNw+ihnFH2N68SgCi0YRsG0U01Tw94CiUQQWjyrng7aPKteElNgRXiruFV1ux+wKO+ZUimfF1tgxv96OJXvsSNxnR0arHWtsnyJr76n90vSkKVJIyjQF4ZnqRIpIj5TC005fF5lJY6IyMCbShet+JLhzUBCVCSnUcF4KSzkvhaVeUBCRcV4KTx2RpPDUeml2LqTQ5P8ewlToj/8nCEuBFJEOKSJNRTqkWTmQpLC0Bik6WxwMToY0dRmkEAOkiFRI4Vc5orIgKsACQgy4dV4e7skzQQpNgTR5qfcFVxs8BEx8AI09x5T9y2tvnsK92UWQJi2BFBDvfeHVAg8BgSsQl7UNJ09/6NyIdQ69gsBFa4UQ/cVXAzwEcA9MXY7rw1Kwseog/nHmrCLiq6/P4bGyNkWg1w1+bHgI4ANaI998D26Z8xDeOHnaWY2bY3MhzUzyvsmPCa8KBCUpvRARvwE9R16DQxY/Tmwjb+CnLCzUoF6cchFc5AFXGh4CgpMxbm4O6g4MObP+8WdfYHXxPozhzLMAFhmaCCk4HlJIAqSQFS4EL/d+wJWGfgo19YopxJmvau3H2DuMkCYudr0XmGjcZkgFb0MqeA/SI++Kz8J3ISV2C1H6h1xJeAiYnoDYh7Zh58FhhKzYKIjPSBRZ1y4IWgJpSTOkMkAqASSTinJAWvNXIZDfmPoHXSkoAsJSdjl7YHqCGJmXnDgquXlPQorbIqrBuHszpFl5Yvvgdc0VhBCQ2iTNMnqfvCRSRA+w590RyhPKrVr/C3Dipcj0ZOVLtFEc+H8Bb+TC087ofxpci2vxPePfXNa560flPEMAAAAASUVORK5CYII='
+    };
+    const agentNames = {
+      codex: 'Codex', claude: 'Claude Code', antigravity: 'Antigravity',
+      opencode: 'OpenCode', kimi: 'Kimi Code', shell: 'PowerShell'
+    };
+    const titles = { blocked: '待确认', working: '运行中', done: '已完成', ready: '空闲', exited: '已关闭' };
+    // Lucide 0.468.0 icons (ISC license). Embedded for local offline preview.
+    const fallbackIcons = {
+  "panel-left": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"></rect><path d=\"M9 3v18\"></path></svg>",
+  "info": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"10\"></circle><path d=\"M12 16v-4\"></path><path d=\"M12 8h.01\"></path></svg>",
+  "plus": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M5 12h14\"></path><path d=\"M12 5v14\"></path></svg>",
+  "search": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"11\" cy=\"11\" r=\"8\"></circle><path d=\"m21 21-4.3-4.3\"></path></svg>",
+  "terminal": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polyline points=\"4 17 10 11 4 5\"></polyline><line x1=\"12\" x2=\"20\" y1=\"19\" y2=\"19\"></line></svg>",
+  "diamond": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M2.7 10.3a2.41 2.41 0 0 0 0 3.41l7.59 7.59a2.41 2.41 0 0 0 3.41 0l7.59-7.59a2.41 2.41 0 0 0 0-3.41l-7.59-7.59a2.41 2.41 0 0 0-3.41 0Z\"></path></svg>",
+  "arrow-right": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M5 12h14\"></path><path d=\"m12 5 7 7-7 7\"></path></svg>",
+  "chevron-down": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m6 9 6 6 6-6\"></path></svg>",
+  "chevron-right": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m9 18 6-6-6-6\"></path></svg>",
+  "folder-open": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2\"></path></svg>",
+  "folder": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"></path></svg>",
+  "ellipsis": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"1\"></circle><circle cx=\"19\" cy=\"12\" r=\"1\"></circle><circle cx=\"5\" cy=\"12\" r=\"1\"></circle></svg>",
+  "history": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\"></path><path d=\"M3 3v5h5\"></path><path d=\"M12 7v5l4 2\"></path></svg>",
+  "x": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M18 6 6 18\"></path><path d=\"m6 6 12 12\"></path></svg>",
+  "file-text": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z\"></path><path d=\"M14 2v4a2 2 0 0 0 2 2h4\"></path><path d=\"M10 9H8\"></path><path d=\"M16 13H8\"></path><path d=\"M16 17H8\"></path></svg>",
+  "copy": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"></rect><path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"></path></svg>",
+  "panel-right": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect width=\"18\" height=\"18\" x=\"3\" y=\"3\" rx=\"2\"></rect><path d=\"M15 3v18\"></path></svg>",
+  "arrow-down-to-line": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 17V3\"></path><path d=\"m6 11 6 6 6-6\"></path><path d=\"M19 21H5\"></path></svg>",
+  "list-tree": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M21 12h-8\"></path><path d=\"M21 6H8\"></path><path d=\"M21 18h-8\"></path><path d=\"M3 6v4c0 1.1.9 2 2 2h3\"></path><path d=\"M3 10v6c0 1.1.9 2 2 2h3\"></path></svg>",
+  "refresh-cw": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\"></path><path d=\"M21 3v5h-5\"></path><path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\"></path><path d=\"M8 16H3v5\"></path></svg>",
+  "play": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><polygon points=\"6 3 20 12 6 21 6 3\"></polygon></svg>",
+  "git-branch": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><line x1=\"6\" x2=\"6\" y1=\"3\" y2=\"15\"></line><circle cx=\"18\" cy=\"6\" r=\"3\"></circle><circle cx=\"6\" cy=\"18\" r=\"3\"></circle><path d=\"M18 9a9 9 0 0 1-9 9\"></path></svg>",
+  "pin": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 17v5\"></path><path d=\"M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z\"></path></svg>",
+  "folder-plus": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.65\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 10v6\"></path><path d=\"M9 13h6\"></path><path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"></path></svg>"
+};
+    function icon(name) {
+      return `<i data-lucide="${name}" aria-hidden="true">${fallbackIcons[name] || ''}</i>`;
+    }
+    function refreshIcons() {
+      window.lucide?.createIcons({ attrs: { 'stroke-width': 1.65, 'aria-hidden': 'true' } });
+    }
+    function agentIcon(agent) {
+      return `<span class="agent-icon ${agent}">${assets[agent] ? `<img src="${assets[agent]}" alt="">` : icon('terminal')}</span>`;
+    }
+    function status(state, label = titles[state]) {
+      return `<span class="status ${state}"><span class="status-mark ${state}" aria-hidden="true"></span>${esc(label)}</span>`;
+    }
+    function button(action, label, name, kind = '', data = '', iconOnly = false) {
+      return `<button class="${iconOnly ? 'icon-button' : 'button'} ${kind}" data-do="${action}" ${data} aria-label="${esc(label)}" title="${esc(label)}">${name ? icon(name) : ''}${iconOnly ? '' : `<span class="button-label">${esc(label)}</span>`}</button>`;
+    }
+    const projects = [
+      { id: 'workbench', name: 'AgentWorkbench', path: 'F:\\AgentWorkbench', pinned: true, open: true },
+      { id: 'console', name: 'DataConsole', path: 'F:\\Dev\\DataConsole', pinned: true, open: false },
+      { id: 'relay', name: 'PromptRelay', path: 'F:\\Dev\\PromptRelay', pinned: false, open: false },
+      { id: 'notes', name: 'ReleaseNotes', path: 'F:\\Dev\\ReleaseNotes', pinned: false, open: false }
+    ];
+    const sessions = [
+      { id: 12, project: 'workbench', agent: 'codex', task: '梳理终端焦点恢复', state: 'working' },
+      { id: 13, project: 'workbench', agent: 'claude', task: '检查会话交接边界', state: 'blocked' },
+      { id: 14, project: 'workbench', agent: 'shell', task: '项目 PowerShell', state: 'ready' },
+      { id: 6, project: 'console', agent: 'antigravity', task: '整理日志字段', state: 'done' },
+      { id: 8, project: 'relay', agent: 'kimi', task: '生成发布清单', state: 'working' }
+    ];
+    const makeHistory = (id, title, agent, time, question, reply) => ({ id, title, agent, time, question, reply });
+    const history = {
+      workbench: [
+        makeHistory('h1', '梳理终端焦点恢复', 'codex', '今天 14:42', '检查跨项目切换时，终端键盘焦点有没有恢复到上一次选中的会话。', '已梳理三个焦点入口：项目切换、终端标签切换和关闭确认。后续需要在最小窗口下核对目录定位后的焦点。'),
+        makeHistory('h2', '会话交接的边界检查', 'claude', '今天 13:18', '梳理交接流程里需要人工确认的场景。', '原会话执行中、目标目录需要信任、工具需要人工确认。交接面板应显示当前等待的是哪一个会话。'),
+        makeHistory('h3', '校对会话记录的空状态', 'antigravity', '昨天 19:07', '记录列表为空时，需要让用户知道下一步在哪里。', '采集已就绪时提示重开 Agent；读取出错时保留刷新入口。')
+      ],
+      console: [makeHistory('h4', '整理日志字段', 'antigravity', '今天 11:24', '核对本地采集的日志字段。', '已汇总启动时间、会话 ID 和输出位置。')],
+      relay: [makeHistory('h5', '生成发布清单', 'kimi', '昨天 16:36', '列出本次发布的检查项。', '已记录版本号、构建产物和回归验证步骤。')]
+    };
+    const indexEntries = [
+      ['检查项目与终端选择状态', '14:35', 'turn-1'],
+      ['核对对话目录定位后的焦点', '14:39', 'turn-2'],
+      ['覆盖最小窗口下的切换路径', '14:42', 'turn-3']
+    ];
+    const state = {
+      project: 'workbench', section: 'terminal', indexOverride: null, nextId: 15,
+      selected: { workbench: 12, console: 6, relay: 8 }, historyId: null,
+      review: null, pendingCursor: -1
+    };
+    const compact = matchMedia('(max-width: 1040px)');
+    const mobile = matchMedia('(max-width: 680px)');
+    const activeProject = () => projects.find(project => project.id === state.project);
+    const activeSession = () => sessions.find(session => session.id === state.selected[state.project]);
+    const activeHistory = () => (history[state.project] ?? []).find(item => item.id === state.historyId) ?? history[state.project]?.[0];
+    const projectSessions = (id = state.project) => sessions.filter(session => session.project === id);
+    const bySession = id => sessions.find(session => session.id === Number(id));
+    const blocked = () => sessions.filter(session => session.state === 'blocked');
+    const meta = session => `${agentNames[session.agent]} #${session.id}`;
+
+    function renderTree() {
+      const query = $('#project-search').value.trim().toLowerCase();
+      const filtered = projects.filter(project => `${project.name} ${project.path}`.toLowerCase().includes(query));
+      $('#attention-slot').innerHTML = blocked().length ? `
+        <button class="attention" style="width:calc(100% - 28px)" data-do="pending">
+          ${icon('diamond')} ${blocked().length} 项待确认 ${icon('arrow-right')}
+        </button>` : '';
+      function projectRow(project) {
+        const isSelected = state.project === project.id;
+        const items = projectSessions(project.id);
+        const attr = `data-project="${project.id}"`;
+        return `<div class="tree-project">
+          <div class="project-line ${isSelected ? 'selected' : ''}" data-project-context="${project.id}">
+            ${button('expand-project', project.open ? '收起项目' : '展开项目', project.open ? 'chevron-down' : 'chevron-right', '', `${attr} aria-expanded="${project.open}"`, true)}
+            <button class="project-name" data-do="project" ${attr} title="${esc(project.path)}">${icon(project.open ? 'folder-open' : 'folder')}<span class="truncate">${esc(project.name)}</span></button>
+            ${isSelected ? button('new-terminal', '在项目中新建终端', 'plus', '', attr, true) : `<span class="tree-count">${items.length || ''}</span>`}
+          </div>
+          ${project.open && items.length ? `<div class="branches">${items.map(session => {
+            const current = state.section === 'terminal' && activeSession()?.id === session.id;
+            return `<button class="tree-session ${current ? 'active' : ''}" data-do="session" data-id="${session.id}" data-session-context="${session.id}" aria-current="${current}" title="${esc(`${meta(session)} · ${session.task} · ${titles[session.state]}`)}">
+              ${agentIcon(session.agent)}
+              <span class="session-text"><span class="session-name truncate">${meta(session)}</span><span class="session-label truncate">${esc(session.task)}</span></span>
+              ${status(session.state, '')}
+            </button>`;
+          }).join('')}</div>` : ''}
+        </div>`;
+      }
+      $('#project-tree').innerHTML = filtered.length ? [true, false].map(pinned => {
+        const group = filtered.filter(project => project.pinned === pinned);
+        return group.length ? `<div class="tree-group"><div class="tree-label">${pinned ? '已置顶' : '其他项目'}</div>${group.map(projectRow).join('')}</div>` : '';
+      }).join('') : '<p class="empty-small">没有匹配的项目</p>';
+    }
+
+    function renderWorkspace() {
+      const project = activeProject();
+      const items = projectSessions();
+      const recorded = history[project.id] ?? [];
+      const navigation = (section, label, name, count) => `<button class="section-button" role="tab" aria-selected="${state.section === section}" aria-controls="workspace-view" data-do="section" data-section="${section}">${icon(name)}${label}<span class="counter">${count}</span></button>`;
+      $('#workspace').innerHTML = `
+        <header class="workspace-head">
+          <div class="workspace-top">
+            <div class="workspace-id">
+              <span class="workspace-symbol">${icon('folder-open')}</span>
+              <div class="workspace-title"><h1 class="truncate">${esc(project.name)}</h1><div class="path truncate" title="${esc(project.path)}">${esc(project.path)}</div></div>
+            </div>
+            <div class="workspace-actions">
+              ${button('new-terminal', '新建终端', 'plus', 'soft-accent')}
+              ${button('project-menu', '项目操作', 'ellipsis', 'bordered', '', true)}
+            </div>
+          </div>
+          <nav class="section-nav" role="tablist" aria-label="项目视图">${navigation('terminal', '终端', 'terminal', items.length)}${navigation('history', '对话记录', 'history', recorded.length)}</nav>
+        </header>
+        <div class="workspace-view" id="workspace-view" role="tabpanel" aria-label="${state.section === 'terminal' ? '终端' : '对话记录'}">
+          ${state.section === 'terminal' ? terminalView() : historyView(recorded)}
+        </div>`;
+    }
+
+    function terminalLines(session) {
+      const prompt = `PS ${activeProject().path}>`;
+      if (session.handover) return [
+        ['prompt', `${prompt} ${session.agent}`],
+        ['', `已从 ${session.handover.source} 接棒，交接文档已就绪。`],
+        ['output', session.handover.goal || '等待下一步任务。']
+      ];
+      if (session.resumed) return [
+        ['prompt', `${prompt} ${session.agent} ${session.agent === 'antigravity' ? '--conversation' : 'resume'} <会话 ID>`],
+        ['good', `已载入对话：${session.resumed}`], ['', ''], ['output', '等待下一步任务。']
+      ];
+      if (session.id === 12) return [
+        ['prompt', `${prompt} codex`],
+        ['output', 'OpenAI Codex  ·  AgentWorkbench'],
+        ['', ''],
+        ['emphasis', '› 检查项目与终端选择状态', 'turn-1'],
+        ['', '  我会沿着项目切换、标签切换和终端退出三条路径检查焦点。'],
+        ['', ''],
+        ['output', '  • 读取 src/app.rs 中的 select_session'],
+        ['output', '  • 核对 src/ui.rs 中标签切换与关闭确认'],
+        ['good',   '  ✓ 每个项目分别记住当前终端'],
+        ['', ''],
+        ['emphasis', '› 核对对话目录定位后的焦点', 'turn-2'],
+        ['', '  目录定位时高亮提交行，返回实时后恢复终端焦点。'],
+        ['output', '  • 对照 src/terminal_view.rs 中的目录定位与滚动恢复'],
+        ['', ''],
+        ['prompt', `  ${prompt} cargo test --locked`],
+        ['output', '  running 124 tests'],
+        ['good',   '  test result: ok. 124 passed; 0 failed'],
+        ['', ''],
+        ['emphasis', '› 覆盖最小窗口下的切换路径', 'turn-3'],
+        ['output', '  正在核对 900 × 560 窗口下的终端标签与目录宽度…']
+      ];
+      if (session.state === 'blocked') return [
+        ['prompt', `${prompt} claude`], ['emphasis', '› 检查会话交接边界'],
+        ['', ''], ['warn', '  等待人工确认'], ['', '  Agent 请求读取交接目录。'],
+        ['output', '  .agents-go/handovers/'], ['', ''], ['output', '  请在此终端处理请求。']
+      ];
+      return session.agent === 'shell'
+        ? [['output', 'PowerShell'], ['', ''], ['prompt', prompt]]
+        : [['prompt', `${prompt} ${session.agent}`], ['emphasis', `› ${session.task}`], ['', ''],
+          [session.state === 'done' ? 'good' : 'output', session.state === 'done' ? '  ✓ 已完成记录整理。' : '  正在处理会话…']];
+    }
+
+    function terminalView() {
+      const session = activeSession();
+      if (!session) return `<div class="surface"><div class="empty">${icon('terminal')}<h2>暂无终端</h2><p>在当前项目目录打开 PowerShell。</p>${button('new-terminal', '新建终端', 'plus', 'soft-accent')}</div></div>`;
+      const hasIndex = session.id === 12;
+      const showIndex = hasIndex && (state.indexOverride ?? !compact.matches);
+      const lines = terminalLines(session);
+      return `<div class="surface">
+        <div class="tab-bar">
+          <div class="tabs" role="tablist" aria-label="终端会话">${projectSessions().map(item => {
+            const selected = item.id === session.id;
+            return `<div class="term-tab ${selected ? 'active' : ''}" data-session-context="${item.id}">
+              <button role="tab" aria-selected="${selected}" aria-controls="terminal-output" data-do="session" data-id="${item.id}">
+                ${agentIcon(item.agent)}${agentNames[item.agent]} <span class="tab-id">#${item.id}</span>
+              </button>
+              ${selected ? button('close-dialog', '关闭终端', 'x', '', `data-id="${item.id}"`, true) : ''}
+            </div>`;
+          }).join('')}</div>
+          <div class="tab-tools">
+            ${session.handover ? button('handover-doc', '交接文档', 'file-text') : ''}
+            ${button('copy-terminal', '复制屏幕', 'copy', '', 'id="copy-terminal"')}
+            ${hasIndex ? button('toggle-index', '对话目录', 'panel-right', showIndex ? 'soft-accent' : 'bordered', `aria-expanded="${showIndex}" aria-controls="conversation-index"`) : ''}
+            ${button('session-menu', '会话操作', 'ellipsis', '', `data-id="${session.id}"`, true)}
+          </div>
+        </div>
+        <div class="pane ${showIndex ? '' : 'no-index'}">
+          <div class="terminal">
+            <div class="session-bar">
+              <div class="row">${icon('folder')}<span class="path truncate">${esc(activeProject().path)}</span></div>
+              ${status(session.state)}
+            </div>
+            <div id="terminal-output" class="terminal-body" role="tabpanel" aria-label="${esc(meta(session))}" tabindex="0">${lines.map(([kind, line, id]) =>
+              `<div ${id ? `id="${id}"` : ''} class="term-line ${kind}${id && id === state.review ? ' review-line' : ''}">${esc(line)}</div>`
+            ).join('')}</div>
+            <div class="terminal-bottom">
+              <span class="mode ${state.review ? 'review' : ''}">${state.review ? '正在查看历史位置' : '实时输出'}</span>
+              ${button('live', '返回实时', 'arrow-down-to-line', state.review ? 'soft-accent' : '', 'id="return-live"')}
+            </div>
+          </div>
+          ${showIndex ? `<aside class="index" id="conversation-index" aria-label="对话目录">
+            <div class="index-head">${icon('list-tree')} 对话目录 <span class="counter">${indexEntries.length}</span>
+              ${button('toggle-index', '收起对话目录', 'x', 'index-close', '', true)}
+            </div>
+            <div class="index-list">${indexEntries.map(([title, time, id], index) => `
+              <button class="index-item" aria-current="${state.review === id}" data-do="jump" data-target="${id}">
+                <span class="index-number">${String(index + 1).padStart(2, '0')}</span>
+                <span><span class="index-title">${title}</span><span class="index-time">${time}</span></span>
+              </button>`).join('')}</div>
+          </aside>` : ''}
+        </div>
+      </div>`;
+    }
+
+    function historyView(items) {
+      const selected = activeHistory();
+      return `<div class="surface">
+        <header class="history-head">
+          <div class="row"><strong>${items.length} 个会话</strong></div>
+          ${button('refresh-history', '刷新', 'refresh-cw')}
+        </header>
+        ${selected ? `
+          <div class="history-layout">
+            <div class="history-list" aria-label="历史会话">${items.map(item => `
+              <button class="history-item ${selected.id === item.id ? 'active' : ''}" aria-current="${selected.id === item.id}" data-do="history-item" data-id="${item.id}" title="${esc(item.title)}">
+                <h3 class="truncate">${esc(item.title)}</h3><span class="row">${agentIcon(item.agent)}${agentNames[item.agent]} · ${item.time}</span>
+              </button>`).join('')}</div>
+            <article class="history-detail">
+              <div class="detail-head">
+                <div><h2 class="detail-title">${esc(selected.title)}</h2><p class="detail-meta">${agentNames[selected.agent]} · ${selected.time}</p></div>
+                ${button('resume-dialog', '续接历史会话', 'play', 'soft-accent')}
+              </div>
+              <section class="message"><h3>用户</h3><p>${esc(selected.question)}</p></section>
+              <section class="message"><h3>${agentNames[selected.agent]}</h3><p>${esc(selected.reply)}</p></section>
+            </article>
+          </div>` : `<div class="empty">${icon('history')}<h2>暂无对话记录</h2><p>重开受支持的 Agent 会话后可采集新对话。</p></div>`}
+      </div>`;
+    }
+
+    function renderStatus() {
+      $('#statusbar').innerHTML = `<div class="status-group">${['blocked', 'working', 'done'].map(key => status(key, `${sessions.filter(item => item.state === key).length} ${titles[key]}`)).join('')}</div>
+        <div class="status-context">${icon(state.section === 'history' ? 'history' : 'terminal')}<span class="truncate">${esc(activeProject().name)} · ${state.section === 'history' ? '对话记录' : (activeSession() ? meta(activeSession()) : '终端')}</span></div>`;
+    }
+
+    function render() {
+      renderTree();
+      renderWorkspace();
+      renderStatus();
+      refreshIcons();
+      const output = $('#terminal-output');
+      const line = state.review && document.getElementById(state.review);
+      if (output) {
+        output.scrollTop = line ? Math.max(0, line.offsetTop - output.offsetTop - 24) : output.scrollHeight;
+      }
+    }
+    function selectProject(id) {
+      const project = projects.find(item => item.id === id);
+      if (!project) return;
+      state.project = id;
+      project.open = true;
+      state.review = null;
+      state.historyId = null;
+      $('#app-body').classList.remove('mobile-sidebar');
+    }
+    function selectSession(session) {
+      if (!session) return;
+      selectProject(session.project);
+      state.section = 'terminal';
+      state.selected[state.project] = session.id;
+    }
+    function addSession(project, agent = 'shell', data = {}) {
+      const session = {
+        id: state.nextId++, project, agent, task: data.task || '项目 PowerShell',
+        state: 'ready', ...data
+      };
+      sessions.push(session);
+      $('#project-search').value = '';
+      selectSession(session);
+      render();
+      return session;
+    }
+    let toastTimer;
+    function notify(message) {
+      const toast = $('#toast');
+      toast.textContent = message;
+      toast.hidden = false;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.hidden = true; }, 2800);
+    }
+    const menu = $('#menu');
+    const modal = $('#modal');
+    let returnFocus = null;
+    let menuAnchor = null;
+    let dialogAction;
+    let targetAgent;
+    function openMenu(anchor, contents, point) {
+      menuAnchor = anchor;
+      menu.innerHTML = contents;
+      menu.hidden = false;
+      refreshIcons();
+      const bounds = anchor.getBoundingClientRect();
+      const left = point?.clientX ?? bounds.left;
+      const top = point?.clientY ?? (bounds.bottom + 4);
+      menu.style.left = Math.max(6, Math.min(left, innerWidth - menu.offsetWidth - 6)) + 'px';
+      menu.style.top = Math.max(6, Math.min(top, innerHeight - menu.offsetHeight - 6)) + 'px';
+      $('button', menu)?.focus();
+    }
+    function menuItem(action, label, name, data = '', danger = false) {
+      return `<button data-do="${action}" ${data} class="${danger ? 'menu-danger' : ''}">${icon(name)}${esc(label)}</button>`;
+    }
+    function sessionMenu(anchor, session, point) {
+      const data = `data-id="${session.id}"`;
+      const canHandover = session.agent !== 'shell' && ['ready', 'done'].includes(session.state);
+      openMenu(anchor, (canHandover ? menuItem('handover', '交接至新会话', 'git-branch', data) : '')
+        + menuItem('close-dialog', '关闭终端…', 'x', data, true), point);
+    }
+    function projectMenu(anchor, project, point) {
+      openMenu(anchor, menuItem('toggle-pin', project.pinned ? '取消置顶' : '置顶项目', 'pin', `data-project="${project.id}"`)
+        + menuItem('new-terminal', '新建终端', 'plus', `data-project="${project.id}"`), point);
+    }
+    function showDialog(title, body, confirm, onConfirm, kind = 'primary') {
+      $('#toast').hidden = true;
+      returnFocus = menu.contains(document.activeElement) ? menuAnchor : document.activeElement;
+      dialogAction = onConfirm;
+      modal.innerHTML = `<form class="dialog-inner">
+        <header class="row-between"><h2 class="dialog-title" id="dialog-title">${title}</h2>${button('dismiss', '关闭弹窗', 'x', '', 'type="button"', true)}</header>
+        <div class="dialog-body">${body}</div>
+        <footer class="dialog-footer">
+          ${button('dismiss', onConfirm ? '取消' : '关闭', '', 'bordered', 'type="button"')}
+          ${confirm ? `<button type="submit" class="button ${kind}">${confirm}</button>` : ''}
+        </footer>
+      </form>`;
+      refreshIcons();
+      modal.showModal();
+    }
+    modal.addEventListener('submit', event => {
+      event.preventDefault();
+      const data = Object.fromEntries(new FormData(event.target));
+      modal.close();
+      dialogAction?.(data);
+    });
+    modal.addEventListener('close', () => {
+      if (returnFocus?.isConnected) returnFocus.focus();
+      else $('#terminal-output')?.focus({ preventScroll: true });
+    });
+
+    function handoverDialog(session) {
+      targetAgent = session.agent;
+      const agents = Object.keys(assets).map(agent => `
+        <button type="button" class="button bordered" data-do="handover-agent" data-agent="${agent}" aria-pressed="${agent === targetAgent}">${agentIcon(agent)}${agentNames[agent]}</button>`).join('');
+      showDialog('交接至新会话', `
+        <p>来源会话 · ${esc(meta(session))} · ${esc(session.task)}</p>
+        <label id="agent-choice-label">目标 Agent</label><div class="agent-choices" role="group" aria-labelledby="agent-choice-label">${agents}</div>
+        <label for="goal">下一阶段目标（可选）</label><textarea id="goal" name="goal" placeholder="例如：核对窄窗口下的终端布局"></textarea>
+        <p>接棒会话会在原项目中打开。可在新会话的工具栏查看交接文档。</p>`, '交接至新会话',
+        ({ goal }) => {
+          const job = { source: meta(session), goal: goal.trim() };
+          addSession(session.project, targetAgent, { task: `接棒自 #${session.id}`, handover: job });
+          notify('已打开接棒会话');
+        });
+    }
+    function setReview(target) {
+      state.review = target;
+      render();
+      const output = $('#terminal-output');
+      if (target) {
+        if (!compact.matches) $('.index-item[aria-current=true]')?.focus({ preventScroll: true });
+        else output.focus({ preventScroll: true });
+      } else output.focus({ preventScroll: true });
+    }
+    async function copyTerminal() {
+      const output = $('#terminal-output');
+      const selection = getSelection();
+      const selected = selection?.anchorNode && output.contains(selection.anchorNode) && output.contains(selection.focusNode) ? selection.toString() : '';
+      const box = output.getBoundingClientRect();
+      const visible = [...output.children].filter(line => {
+        const rect = line.getBoundingClientRect();
+        return rect.bottom > box.top && rect.top < box.bottom;
+      }).map(line => line.textContent).join('\n');
+      try {
+        await navigator.clipboard.writeText(selected || visible);
+        notify(selected ? '已复制选中文字' : '已复制当前屏幕');
+      } catch {
+        showDialog('复制终端内容', `<label for="copy-text">选中文字后按 Ctrl+C</label><textarea id="copy-text" readonly rows="8">${esc(selected || visible)}</textarea>`);
+        $('#copy-text').select();
+      }
+    }
+
+    const actions = {
+      'toggle-sidebar': () => {
+        const body = $('#app-body');
+        body.classList.toggle(mobile.matches ? 'mobile-sidebar' : 'hide-sidebar');
+      },
+      about: () => showDialog('原型说明', '<p>使用模拟项目和会话。可体验项目切换、待确认定位、终端目录回看、历史续接和会话交接。</p><p>交接示例：展开 DataConsole，右键 Antigravity #6，选择「交接至新会话」。</p>'),
+      project: element => { selectProject(element.dataset.project); render(); },
+      'expand-project': element => {
+        const project = projects.find(item => item.id === element.dataset.project);
+        project.open = !project.open;
+        renderTree();
+        refreshIcons();
+        $(`[data-do="expand-project"][data-project="${project.id}"]`)?.focus();
+      },
+      'project-add-menu': element => openMenu(element, menuItem('project-dialog', '新建项目', 'folder-plus', 'data-mode="new"')
+        + menuItem('project-dialog', '添加项目', 'folder-open', 'data-mode="add"')),
+      'project-dialog': element => {
+        const label = element.dataset.mode === 'new' ? '新建项目' : '添加项目';
+        const initial = element.dataset.mode === 'new' ? activeProject().path : '';
+        showDialog(label, `<label for="project-path">项目目录</label><input id="project-path" name="path" placeholder="F:\\Dev\\MyProject" value="${esc(initial)}" required><p>原型使用示例目录。</p>`, label, ({ path }) => {
+          path = path.trim().replace(/[\\/]+$/, '');
+          if (!path) return;
+          const existing = projects.find(item => item.path.toLowerCase() === path.toLowerCase());
+          if (existing) { addSession(existing.id); return; }
+          const id = `p${state.nextId++}`;
+          projects.push({ id, name: path.split(/[\\/]/).at(-1), path, pinned: false, open: true });
+          addSession(id);
+        });
+      },
+      'project-menu': element => projectMenu(element, activeProject()),
+      'toggle-pin': element => {
+        const project = projects.find(item => item.id === element.dataset.project);
+        project.pinned = !project.pinned;
+        render();
+        notify(project.pinned ? '已置顶项目' : '已取消置顶');
+      },
+      pending: () => {
+        const remaining = blocked();
+        state.pendingCursor = (state.pendingCursor + 1) % remaining.length;
+        selectSession(remaining[state.pendingCursor]);
+        $('#project-search').value = '';
+        render();
+        $('#terminal-output')?.focus();
+      },
+      section: element => {
+        state.section = element.dataset.section;
+        state.review = null;
+        render();
+        $(`[data-do="section"][data-section="${state.section}"]`)?.focus();
+      },
+      session: element => { selectSession(bySession(element.dataset.id)); render(); $('#terminal-output')?.focus(); },
+      'new-terminal': element => { addSession(element.dataset.project ?? state.project); notify('已打开 PowerShell'); },
+      'session-menu': element => sessionMenu(element, bySession(element.dataset.id)),
+      'toggle-index': () => { state.indexOverride = !(state.indexOverride ?? !compact.matches); render(); $('[data-do="toggle-index"]')?.focus(); },
+      jump: element => {
+        if (compact.matches) state.indexOverride = false;
+        setReview(element.dataset.target);
+      },
+      live: () => setReview(null),
+      'copy-terminal': copyTerminal,
+      'close-dialog': element => {
+        const closing = bySession(element.dataset.id);
+        showDialog('关闭终端', `<p>关闭 ${esc(meta(closing))} 会结束其中的进程。</p>`, '关闭终端', () => {
+          const position = sessions.indexOf(closing);
+          sessions.splice(position, 1);
+          if (state.selected[closing.project] === closing.id) state.selected[closing.project] = projectSessions(closing.project)[0]?.id;
+          state.review = null;
+          render();
+          notify('已关闭终端');
+        }, 'danger');
+      },
+      'history-item': element => {
+        state.historyId = element.dataset.id;
+        render();
+        $('.history-item.active')?.focus({ preventScroll: true });
+      },
+      'refresh-history': () => notify('对话记录已刷新'),
+      'resume-dialog': () => {
+        const item = activeHistory();
+        showDialog('续接历史会话', `<p>${agentNames[item.agent]} · ${esc(item.title)}</p><p>在 ${esc(activeProject().path)} 打开新终端并载入该会话。</p>`, '续接历史会话', () => {
+          addSession(state.project, item.agent, { task: item.title, resumed: item.title });
+          notify('已载入历史会话');
+        });
+      },
+      handover: element => handoverDialog(bySession(element.dataset.id)),
+      'handover-agent': element => {
+        targetAgent = element.dataset.agent;
+        modal.querySelectorAll('[data-do="handover-agent"]').forEach(choice => choice.setAttribute('aria-pressed', String(choice === element)));
+      },
+      'handover-doc': () => {
+        const { source, goal } = activeSession().handover;
+        showDialog('交接文档', `<p>来源会话 · ${esc(source)}</p>${goal ? `<h3>下一阶段目标</h3><p>${esc(goal)}</p>` : ''}<h3>阶段交接摘要</h3><p>已完成当前项目的会话上下文梳理。可从上次终端位置继续核对界面与交接状态。</p>`);
+      },
+      dismiss: () => modal.close()
+    };
+    document.addEventListener('click', event => {
+      const element = event.target.closest('[data-do]');
+      if (!menu.contains(element)) menu.hidden = true;
+      if (!element) return;
+      if (menu.contains(element)) menu.hidden = true;
+      actions[element.dataset.do]?.(element);
+    });
+    document.addEventListener('contextmenu', event => {
+      const node = event.target.closest('[data-session-context]');
+      const projectNode = event.target.closest('[data-project-context]');
+      if (node) {
+        event.preventDefault();
+        sessionMenu(node, bySession(node.dataset.sessionContext), event);
+      } else if (projectNode) {
+        event.preventDefault();
+        projectMenu(projectNode, projects.find(item => item.id === projectNode.dataset.projectContext), event);
+      }
+    });
+    document.addEventListener('keydown', event => {
+      const tab = event.target.closest('[role="tab"]');
+      if (tab && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+        event.preventDefault();
+        const tabs = [...tab.closest('[role="tablist"]').querySelectorAll('[role="tab"]')];
+        const step = event.key === 'ArrowLeft' ? -1 : 1;
+        const next = event.key === 'Home' ? tabs[0]
+          : event.key === 'End' ? tabs.at(-1)
+          : tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length];
+        next.click();
+        if (next.dataset.id) $(`[role="tab"][data-id="${next.dataset.id}"]`)?.focus();
+        return;
+      }
+      if (event.key !== 'Escape' || modal.open) return;
+      if (!menu.hidden) menu.hidden = true;
+      else if (state.review) setReview(null);
+      else $('#app-body').classList.remove('mobile-sidebar');
+    });
+    document.addEventListener('selectionchange', () => {
+      const output = $('#terminal-output');
+      const copy = $('#copy-terminal');
+      if (!output || !copy) return;
+      const selection = getSelection();
+      const text = selection?.anchorNode && output.contains(selection.anchorNode) && output.contains(selection.focusNode) && selection.toString() ? '复制选中文字' : '复制屏幕';
+      $('.button-label', copy).textContent = text;
+      copy.title = text;
+      copy.setAttribute('aria-label', text);
+    });
+    $('#project-search').addEventListener('input', () => { renderTree(); refreshIcons(); });
+    compact.addEventListener('change', () => { state.indexOverride = null; render(); });
+    mobile.addEventListener('change', () => $('#app-body').classList.remove('mobile-sidebar'));
+    const drag = $('.sidebar-drag');
+    const resizeSidebar = value => {
+      const limit = Math.min(420, Math.max(220, innerWidth - 440));
+      const width = Math.max(220, Math.min(limit, value));
+      $('#app-body').style.setProperty('--sidebar-width', width + 'px');
+      drag.setAttribute('aria-valuenow', width);
+    };
+    drag.addEventListener('pointerdown', event => {
+      drag.setPointerCapture(event.pointerId);
+      drag.classList.add('dragging');
+    });
+    drag.addEventListener('pointermove', event => {
+      if (drag.hasPointerCapture(event.pointerId)) resizeSidebar(event.clientX);
+    });
+    drag.addEventListener('lostpointercapture', () => drag.classList.remove('dragging'));
+    drag.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+      event.preventDefault();
+      resizeSidebar(Number(drag.getAttribute('aria-valuenow')) + (event.key === 'ArrowLeft' ? -12 : 12));
+    });
+    window.addEventListener('resize', () => resizeSidebar(Number(drag.getAttribute('aria-valuenow'))));
+    render();
+    window.addEventListener('DOMContentLoaded', () => {
+      document.querySelectorAll('i[data-lucide]').forEach(node => {
+        if (!node.children.length) node.innerHTML = fallbackIcons[node.dataset.lucide] || '';
+      });
+      refreshIcons();
+    });
+  </script>
+</body>
+</html>

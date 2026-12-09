@@ -1,74 +1,104 @@
-use std::{collections::HashMap, f32::consts::FRAC_PI_2};
+use std::{
+    collections::HashMap,
+    f32::consts::{FRAC_PI_2, TAU},
+    time::Duration,
+};
 
 use rune::{
-    Color, Cursor, Cx, El, FileDialogOptions, Icon, LineCap, LoopSpec, MotionIntent, Path, Phase,
-    PopupAnchor, PopupItem, PopupMenu, ScrollSpec, Shadow, Shape, Spring, TextStyle, Tx, canvas,
-    col, el, icon, row, text, text_input,
+    Align, Color, Cursor, Cx, Easing, El, FileDialogOptions, Icon, LineCap, LoopSpec, MotionIntent,
+    Path, Phase, PopupAnchor, PopupItem, PopupMenu, ScrollSpec, Shadow, Shape, Side, Spring,
+    SpringPair, TextStyle, Transition, Tx, canvas, col, el, icon, row, text, text_input,
 };
 
 use crate::agent_status::{Agent, Status};
 use crate::app::{
-    CloseTarget, ExternalProjectTarget, History, RecordingStatus, Section, Session, State,
+    CloseTarget, ExternalProjectTarget, History, LauncherHover, RecordingStatus, Section, Session,
+    State, TerminalLauncher,
 };
 use crate::handover::{HandoverDialog, HandoverDocViewer, HandoverFallback};
-use crate::launch::codex_accounts;
+use crate::launch::{AgentAccount, SessionAccount, codex_accounts};
 use crate::projects::{Conversation, HistorySnapshot, Message, Project};
-use crate::terminal_view::terminal_view;
+use crate::terminal_view::terminal_view_with_outline;
 
-const INK: u32 = 0x0c0c0e;
-const SIDEBAR: u32 = 0x131316;
-const SURFACE: u32 = 0x17171b;
-const RAISED: u32 = 0x1f1f25;
-const HOVER: u32 = 0x27272f;
-const LINE: u32 = 0x32323c;
-const FOREGROUND: u32 = 0xf5f5f7;
-const MUTED: u32 = 0x8e8e93;
+const CANVAS: u32 = 0x07080a;
+const INK: u32 = 0x0c0d10;
+const STATUSBAR_BG: u32 = 0x090a0d;
+const SIDEBAR: u32 = 0x111317;
+const RAISED: u32 = 0x17191f;
+const HOVER: u32 = 0x1e2129;
+const LINE: u32 = 0x22252c;
+const LINE_STRONG: u32 = 0x30343f;
+const FOREGROUND: u32 = 0xf4f5f7;
+const SECONDARY: u32 = 0xc6ccd6;
+const MUTED: u32 = 0x8b92a0;
+const SUBTLE: u32 = 0x5e6470;
+const PATH_TONE: u32 = 0x788090;
 const ACCENT: u32 = 0x5bc0be;
-const ACCENT_LINE: u32 = 0x469997;
-const SELECTED: u32 = 0x202a2e;
-const COPY_FILL: u32 = 0x1d4b4a;
-const COPY_HOVER: u32 = 0x24605e;
-const CLOSE_FILL: u32 = 0x7d323e;
-const CLOSE_HOVER: u32 = 0x993e4c;
-const DANGER: u32 = 0xff9b93;
-const COMPLETE: u32 = 0x8fdca0;
-const CONFIRM: u32 = 0xf5b58c;
-const CONFIRM_FILL: u32 = 0x28211e;
-const CONFIRM_LINE: u32 = 0x7c5d4d;
+const ACCENT_BRIGHT: u32 = 0x6ed6d3;
+const ACCENT_LINE: u32 = 0x3b8a88;
+const WORKING: u32 = 0x6ea8fe;
+const CLOSE_FILL: u32 = 0x6e2b33;
+const CLOSE_HOVER: u32 = 0x8b3741;
+const DANGER: u32 = 0xf28482;
+const COMPLETE: u32 = 0x5ad19a;
+const CONFIRM: u32 = 0xf2b46e;
+const CONFIRM_FILL: u32 = 0x221b14;
+const CONFIRM_LINE: u32 = 0x6f5133;
+const ACCOUNT_TONE: u32 = 0xd2a8e8;
+const ACCOUNT_BG: u32 = 0x261d2e;
+const MODAL_BG: u32 = 0x13151b;
 const HISTORY_PAGE: usize = 30;
 const MESSAGE_PAGE: usize = 20;
 const MESSAGE_PREVIEW_BYTES: usize = 2 * 1024;
 const MESSAGE_DETAIL_BYTES: usize = 8 * 1024;
-const SIDEBAR_MIN_WIDTH: f32 = 244.0;
+pub const TITLEBAR_HEIGHT: f32 = 42.0;
+const TITLEBAR_TEXT_WEIGHT: f32 = 400.0;
+const TERMINAL_TAB_WIDTH: f32 = 76.0;
+const HISTORY_TAB_WIDTH: f32 = 96.0;
+const SECTION_SWITCH_GAP: f32 = 2.0;
+const SECTION_SWITCH_PAD: f32 = 3.0;
+const SECTION_SWITCH_WIDTH: f32 =
+    TERMINAL_TAB_WIDTH + HISTORY_TAB_WIDTH + SECTION_SWITCH_GAP + 2.0 * SECTION_SWITCH_PAD;
+const TOPBAR_PULSE_PERIOD_SECS: f64 = 2.8;
+const TOPBAR_PULSE_LENGTH: f32 = 56.0;
+const SIDEBAR_MIN_WIDTH: f32 = 236.0;
 const SIDEBAR_MAX_WIDTH: f32 = 600.0;
 const WORKSPACE_MIN_WIDTH: f32 = 440.0;
-const DIVIDER_WIDTH: f32 = 4.0;
-const PROJECT_ROW_HEIGHT: f32 = 60.0;
+const DIVIDER_WIDTH: f32 = 5.0;
+const GROUP_HEADER_HEIGHT: f32 = 22.0;
+const GROUP_SECTION_GAP: f32 = 8.0;
+const PROJECT_ROW_HEIGHT: f32 = 40.0;
 const PROJECT_BRANCH_PB: f32 = 4.0;
-const AGENT_TREE_ML: f32 = 20.0;
+const AGENT_TREE_ML: f32 = 16.0;
 const AGENT_TREE_PL: f32 = 12.0;
-const AGENT_TREE_PR: f32 = 8.0;
+const AGENT_TREE_PR: f32 = 6.0;
 const AGENT_TREE_INSET: f32 = AGENT_TREE_ML + AGENT_TREE_PL;
-const AGENT_ROW_HEIGHT: f32 = 48.0;
-const AGENT_ROW_GAP: f32 = 8.0;
-const AGENT_ICON_BOX: f32 = 28.0;
-const AGENT_NODE_PADDING: f32 = 10.0;
+const AGENT_ROW_HEIGHT: f32 = 44.0;
+const AGENT_ROW_GAP: f32 = 5.0;
+const AGENT_ICON_BOX: f32 = 24.0;
+const AGENT_NODE_PADDING: f32 = 8.0;
 const AGENT_ICON_CENTER_X: f32 = AGENT_TREE_PL + AGENT_NODE_PADDING + AGENT_ICON_BOX * 0.5;
-const PROJECT_EXPANDED_PB: f32 = 8.0;
-const PROJECT_PILL_INSET_Y: f32 = 4.0;
-const PROJECT_PILL_RADIUS: f32 = 12.0;
-const AGENT_PILL_RADIUS: f32 = 12.0;
-const BORDER_BEAM_WIDTH: f32 = 1.5;
-const BORDER_BEAM_PERIOD_SECS: f64 = 3.6;
-const TREE_GUIDE_TOP_OVERLAP: f32 = 15.0;
+const PROJECT_EXPANDED_PB: f32 = 6.0;
+const PROJECT_PILL_INSET_Y: f32 = 1.0;
+const PROJECT_PILL_RADIUS: f32 = 8.0;
+const AGENT_PILL_RADIUS: f32 = 7.0;
+const BORDER_BEAM_WIDTH: f32 = 2.2;
+const BORDER_BEAM_PERIOD_SECS: f64 = 2.4;
+const TREE_GUIDE_TOP_OVERLAP: f32 = 8.0;
 const TREE_GUIDE_TRUNK_X: f32 = 2.0;
 const TREE_GUIDE_END_X: f32 = 11.5;
-const TREE_GUIDE_RADIUS: f32 = 5.5;
+const TREE_GUIDE_RADIUS: f32 = 5.0;
 // Leading edge surges forward faster than the trailing edge so the capsule stretches like a
 // liquid droplet while travelling, then settles with an elastic bounce.
 const LIQUID_LEAD: Spring = Spring::new(0.28, 0.28);
 const LIQUID_TRAIL: Spring = Spring::new(0.46, 0.20);
 const DISCLOSURE_SPRING: Spring = Spring::new(0.22, 0.85);
+const LAUNCHER_COLOR_SPRING: Spring = Spring::new(0.24, 0.88);
+const LAUNCHER_WHEEL_SPRINGS: SpringPair =
+    SpringPair::new(Spring::new(0.32, 0.70), Spring::new(0.20, 0.92));
+const LAUNCHER_PETAL_SPRINGS: SpringPair =
+    SpringPair::new(Spring::new(0.36, 0.66), Spring::new(0.18, 0.94));
+const LAUNCHER_LEAVE_DELAY: Duration = Duration::from_millis(120);
 
 static SPINNER_ARC: Icon = Icon {
     name: "agent-task-spinner-arc",
@@ -106,6 +136,18 @@ static PROJECT_PIN_FILLED: Icon = Icon {
     body: r#"<path d="M9.75 2.25 L13.75 6.25 L12.5 7.5 L11.85 6.85 L9.3 9.4 V11.25 L8.45 12.1 L3.9 7.55 L4.75 6.7 H6.6 L9.15 4.15 L8.5 3.5 Z" fill="currentColor" fill-opacity="0.34" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.15 9.85 L2.25 13.75" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>"#,
 };
 
+static LAUNCHER_CLOSE_ICON: Icon = Icon {
+    name: "launcher-close-icon",
+    view: 16.0,
+    body: r#"<path d="M4.5 4.5 L11.5 11.5 M11.5 4.5 L4.5 11.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
+};
+
+static LAUNCHER_BACK_ICON: Icon = Icon {
+    name: "launcher-back-icon",
+    view: 16.0,
+    body: r#"<path d="M9.5 3.75 L5.25 8 L9.5 12.25 M6.0 8 H12.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 fn color(hex: u32) -> Color {
     color_alpha(hex, 1.0)
 }
@@ -128,8 +170,8 @@ fn label(content: impl Into<String>, size: f32, weight: f32, tone: u32) -> El {
 
 fn path_label(path: String) -> El {
     text(path.clone())
-        .font(TextStyle::new(12.0, 400.0).mono())
-        .color(color(MUTED))
+        .font(TextStyle::new(11.5, 400.0).mono())
+        .color(color(PATH_TONE))
         .min_w(0.0)
         .truncate_middle()
         .help_when_truncated(path)
@@ -147,44 +189,63 @@ fn button(
         .label(title)
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .h(32.0)
-        .px(12.0)
+        .h(28.0)
+        .px(10.0)
         .center()
-        .radius(8.0)
+        .radius(6.0)
         .continuous_corners();
     let styled = if active {
-        base.fill(color_alpha(ACCENT, 0.20))
-            .hover(color_alpha(ACCENT, 0.28))
-            .border(1.0, color_alpha(ACCENT, 0.42))
+        base.fill(color_alpha(ACCENT, 0.065))
+            .hover(color_alpha(ACCENT, 0.115))
+            .border(1.0, color_alpha(ACCENT, 0.32))
     } else {
         base.fill(color(RAISED))
             .hover(color(HOVER))
-            .border(1.0, color_alpha(LINE, 0.45))
+            .border(1.0, color(LINE))
     };
     styled
         .child(label(
             title,
-            13.0,
-            if active { 560.0 } else { 450.0 },
-            FOREGROUND,
+            12.0,
+            if active { 560.0 } else { 460.0 },
+            if active { ACCENT_BRIGHT } else { SECONDARY },
         ))
         .on_press_tx(action)
 }
 
-fn divider() -> El {
-    el().w_full().h(1.0).fill(color_alpha(LINE, 0.28))
+fn count_chip(count: impl Into<String>, active: bool, weight: f32) -> El {
+    row()
+        .h(16.0)
+        .px(5.0)
+        .center()
+        .radius(4.0)
+        .fill(if active {
+            color_alpha(ACCENT, 0.09)
+        } else {
+            color_alpha(0xffffff, 0.03)
+        })
+        .child(
+            text(count.into())
+                .font(TextStyle::new(10.5, weight).mono())
+                .color(if active {
+                    color(ACCENT_BRIGHT)
+                } else {
+                    color(MUTED)
+                }),
+        )
 }
 
-pub fn view(state: &State, _: &mut Cx<State>) -> El {
+pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    cx.caption_color(color(SECONDARY));
     let maximum = (state.window_width - WORKSPACE_MIN_WIDTH - DIVIDER_WIDTH)
         .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
     let width = state
         .sidebar_width
-        .unwrap_or((state.window_width * 0.29).clamp(282.0, 388.0))
+        .unwrap_or((state.window_width * 0.23).clamp(256.0, 320.0))
         .clamp(SIDEBAR_MIN_WIDTH, maximum);
     let mut counts = [0; 3];
     let mut waiting = Vec::new();
-    for session in state.sessions.iter().filter(|s| s.process.is_some()) {
+    for session in state.sessions.iter().rev().filter(|s| s.process.is_some()) {
         match session.agent {
             Some((_, Status::Blocked)) => {
                 counts[0] += 1;
@@ -198,8 +259,10 @@ pub fn view(state: &State, _: &mut Cx<State>) -> El {
     let current = state
         .selected_session()
         .filter(|_| state.section == Section::Terminal);
-    let next = current
-        .and_then(|current| waiting.iter().position(|session| session.id == current.id))
+    let next = state
+        .pending_session_reveal
+        .or_else(|| current.map(|session| session.id))
+        .and_then(|id| waiting.iter().position(|session| session.id == id))
         .map_or(0, |index| (index + 1) % waiting.len());
     let blocked = waiting.get(next).copied();
     col()
@@ -208,17 +271,17 @@ pub fn view(state: &State, _: &mut Cx<State>) -> El {
         .h_full()
         .fill(color(INK))
         .on_layout(|state: &mut State, [_, _, width, _]| state.window_width = width)
-        .child(topbar(state))
+        .child(topbar(state, current, counts[1] > 0, cx.chrome_insets()))
         .child(
             row()
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(sidebar(state, width, counts[0], blocked))
+                .child(sidebar(state, width, counts[0], next, blocked))
                 .child(sidebar_divider(width, maximum))
                 .child(workspace(state)),
         )
-        .child(statusbar(state, counts))
+        .child(statusbar(state, counts, blocked))
         .children(match state.closing {
             Some(CloseTarget::Terminal(id)) => state
                 .sessions
@@ -252,6 +315,17 @@ pub fn view(state: &State, _: &mut Cx<State>) -> El {
                 .as_ref()
                 .map(|doc| handover_doc_viewer(state, doc)),
         )
+        .children(
+            state
+                .terminal_launcher
+                .as_ref()
+                .map(|launcher| terminal_launcher_overlay(state, launcher)),
+        )
+        .children(
+            state
+                .quit_dialog
+                .then(|| quit_workbench_confirmation(state)),
+        )
 }
 
 fn terminal_mark(tone: u32) -> El {
@@ -264,13 +338,16 @@ fn terminal_mark(tone: u32) -> El {
     .a11y_hidden()
 }
 
-fn topbar(state: &State) -> El {
-    let launching = state.launching();
+fn topbar(
+    state: &State,
+    current: Option<&Session>,
+    working: bool,
+    insets: rune::ChromeInsets,
+) -> El {
     let project_info = state.project.map(|index| {
         let project = &state.catalog.projects[index];
         let directory = match state.section {
-            Section::Terminal => state
-                .selected_session()
+            Section::Terminal => current
                 .map(|session| session.working_dir())
                 .unwrap_or_else(|| project.working_dir()),
             Section::History => &project.path,
@@ -279,66 +356,251 @@ fn topbar(state: &State) -> El {
         .to_string();
         (project.name(), directory)
     });
-    let left = match project_info {
-        Some((name, directory)) => row()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(10.0)
-            .center_y()
-            .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
-            .child(
-                label(name.clone(), 14.5, 660.0, FOREGROUND)
-                    .min_w(0.0)
-                    .truncate()
-                    .help_when_truncated(name),
-            )
-            .child(
-                el().w(1.0)
-                    .h(12.0)
-                    .fill(color_alpha(LINE, 0.55))
-                    .a11y_hidden(),
-            )
-            .child(path_label(directory).grow(1.0)),
-        None => row()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(10.0)
-            .center_y()
-            .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
-            .child(label("Agent Workbench", 14.5, 660.0, FOREGROUND)),
+    let terminal_count = state.project.map_or(0, |project| {
+        state
+            .sessions
+            .iter()
+            .filter(|session| session.project == project)
+            .count()
+    });
+    let history_count = match &state.history {
+        History::Ready(snapshot) => Some(snapshot.conversations.len()),
+        _ => None,
     };
+    let project_name_max = if current.is_some() && state.window_width < 1040.0 {
+        100.0
+    } else {
+        260.0
+    };
+    let left = match project_info {
+        Some((name, directory)) => {
+            let copy_dir = directory.clone();
+            row()
+                .min_w(0.0)
+                .gap(9.0)
+                .center_y()
+                .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
+                .child(
+                    row().max_w(project_name_max).child(
+                        label(name.clone(), 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)
+                            .truncate()
+                            .help_when_truncated(name),
+                    ),
+                )
+                .child(
+                    el().w(1.0)
+                        .h(13.0)
+                        .fill(color_alpha(0xffffff, 0.11))
+                        .a11y_hidden(),
+                )
+                .child(
+                    row()
+                        .key("topbar-path")
+                        .role("button")
+                        .label("复制当前工作目录")
+                        .help("点击复制当前工作目录")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .shrink()
+                        .h(24.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(5.0)
+                        .hover(color_alpha(0xffffff, 0.04))
+                        .child(path_label(directory))
+                        .on_press_tx(move |_: &mut State, tx| tx.copy(copy_dir.clone())),
+                )
+        }
+        None => row()
+            .min_w(0.0)
+            .gap(9.0)
+            .center_y()
+            .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
+            .child(label(
+                "Agent Workbench",
+                13.5,
+                TITLEBAR_TEXT_WEIGHT,
+                FOREGROUND,
+            )),
+    };
+    let mut left = row()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .pl(14.0 + insets.leading)
+        .pr(12.0)
+        .center_y()
+        .child(left.shrink());
+    let right_padding = 14.0 + insets.trailing;
+    let right_min = 12.0 + right_padding + SECTION_SWITCH_WIDTH;
+    let mut right = row()
+        .pl(12.0)
+        .pr(right_padding)
+        .center_y()
+        .justify_end()
+        .children(
+            state
+                .project
+                .map(|_| section_switch(state.section, terminal_count, history_count)),
+        );
+    if current.is_some() {
+        // Keep the title centered when space allows, and reserve room for the section switch.
+        left = row().w(0.0).grow(1.0).min_w(0.0).child(left);
+        right = row()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(right_min)
+            .justify_end()
+            .child(right);
+    }
     row()
         .key("topbar")
         .w_full()
-        .h(42.0)
-        .px(16.0)
-        .gap(12.0)
+        .h(TITLEBAR_HEIGHT)
         .center_y()
-        .justify_between()
-        .fill(color(SURFACE))
-        .border_sides([0.0, 0.0, 1.0, 0.0], color_alpha(LINE, 0.32))
+        .window_drag()
+        .fill(color(INK))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color(LINE))
         .child(left)
+        .children(current.map(|session| current_terminal_title(state, session)))
+        .child(right)
+        .children(working.then(topbar_working_pulses))
+}
+
+fn current_terminal_title(state: &State, session: &Session) -> El {
+    let account = session.account();
+    let agent = session_agent(session);
+    let title = match (agent, state.quota_label(session)) {
+        (Some(agent), Some(quota)) => row()
+            .gap(6.0)
+            .center_y()
+            .child(label(agent.label(), 12.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND))
+            .child(
+                row()
+                    .key("topbar-agent-quota")
+                    .gap(4.0)
+                    .center_y()
+                    .help(quota.help)
+                    .child(label(
+                        quota.short,
+                        11.5,
+                        TITLEBAR_TEXT_WEIGHT,
+                        if quota.week.is_some() {
+                            ACCENT_BRIGHT
+                        } else {
+                            MUTED
+                        },
+                    ))
+                    .children(
+                        quota
+                            .week
+                            .map(|week| label(week, 11.5, TITLEBAR_TEXT_WEIGHT, ACCOUNT_TONE)),
+                    ),
+            )
+            .child(label(
+                format!("· {}", session.id),
+                12.5,
+                TITLEBAR_TEXT_WEIGHT,
+                FOREGROUND,
+            )),
+        _ => label(
+            session_title(agent, session.id),
+            12.5,
+            TITLEBAR_TEXT_WEIGHT,
+            FOREGROUND,
+        ),
+    };
+    row()
+        .key("current-terminal-title")
+        .gap(8.0)
+        .center_y()
+        .child(session_icon(state, agent, 16.0))
+        .child(title)
+        .children(
+            account.as_ref().map(|acct| {
+                account_tag_pill("topbar-account-tag", acct, 140.0, TITLEBAR_TEXT_WEIGHT)
+            }),
+        )
         .child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .children(
-                    (launching > 0)
-                        .then(|| label(format!("{launching} 个终端正在启动"), 11.5, 400.0, MUTED)),
+            el().w(1.0)
+                .h(12.0)
+                .fill(color_alpha(0xffffff, 0.11))
+                .a11y_hidden(),
+        )
+        .child(session_status_chip(
+            session_status(session),
+            TITLEBAR_TEXT_WEIGHT,
+        ))
+}
+
+fn topbar_working_pulses() -> El {
+    row()
+        .key("topbar-working-pulses")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .h(3.0)
+        .a11y_hidden()
+        .transition(Transition::none())
+        .child(topbar_pulse(true))
+        .child(topbar_pulse(false))
+}
+
+fn topbar_pulse(leftward: bool) -> El {
+    let direction = if leftward { -1.0 } else { 1.0 };
+    let angle = direction * FRAC_PI_2;
+    let (left_edge, right_edge) = if leftward { (80.0, 12.0) } else { (12.0, 80.0) };
+    let (left, right) = if leftward {
+        (Some(0.0), None)
+    } else {
+        (None, Some(0.0))
+    };
+    el().w_frac(0.5)
+        .h_full()
+        .clip_fade(left_edge, 0.0, right_edge, 0.0)
+        .child(
+            // Sliding by the half-width starts at the center. Overshoot lets the tail clear
+            // the outer edge before the next pulse starts.
+            el().w_full()
+                .h_full()
+                .looping(
+                    LoopSpec::slide(
+                        TOPBAR_PULSE_PERIOD_SECS,
+                        [-direction, 0.0],
+                        [0.15 * direction, 0.0],
+                    )
+                    .easing(Easing::LINEAR),
                 )
-                .children(state.project.map(|_| section_switch(state.section)))
-                .children(state.project.map(|_| {
-                    el().w(1.0)
-                        .h(16.0)
-                        .fill(color_alpha(LINE, 0.42))
-                        .a11y_hidden()
-                }))
                 .child(
-                    button("quit-workbench", "退出", false, |_, tx| tx.quit())
-                        .h(28.0)
-                        .px(10.0)
-                        .label("退出工作台")
-                        .help("退出工作台并结束其中的终端"),
+                    el().key(if leftward {
+                        "topbar-pulse-left"
+                    } else {
+                        "topbar-pulse-right"
+                    })
+                    .pin(left, None, right, Some(0.0))
+                    .size(TOPBAR_PULSE_LENGTH, 3.0)
+                    .radius(1.5)
+                    .linear_gradient(
+                        angle,
+                        [
+                            (0.0, Color::TRANSPARENT),
+                            (0.70, color_alpha(WORKING, 0.16)),
+                            (0.92, color_alpha(WORKING, 0.45)),
+                            (1.0, Color::TRANSPARENT),
+                        ],
+                    )
+                    .child(
+                        el().pin(Some(0.0), None, Some(0.0), Some(0.0))
+                            .h(1.0)
+                            .linear_gradient(
+                                angle,
+                                [
+                                    (0.0, Color::TRANSPARENT),
+                                    (0.52, color_alpha(WORKING, 0.40)),
+                                    (0.84, color(WORKING)),
+                                    (0.93, color(0xdceaff)),
+                                    (1.0, Color::TRANSPARENT),
+                                ],
+                            ),
+                    ),
                 ),
         )
 }
@@ -407,45 +669,92 @@ struct SidebarBorderBeamTarget {
 
 struct SidebarBranchMetrics {
     project_index: usize,
+    pinned: bool,
     expanded: bool,
     agents: Vec<(u64, Status)>,
 }
 
-#[derive(Clone, Copy)]
+fn sidebar_group_header_before(
+    branches: &[SidebarBranchMetrics],
+    idx: usize,
+) -> Option<(&'static str, bool, usize)> {
+    let any_pinned = branches.iter().any(|branch| branch.pinned);
+    if !any_pinned {
+        return None;
+    }
+    let branch = &branches[idx];
+    if idx == 0 && branch.pinned {
+        let count = branches.iter().filter(|item| item.pinned).count();
+        return Some(("已置顶", false, count));
+    }
+    if !branch.pinned && branches[..idx].iter().all(|item| item.pinned) {
+        let count = branches.iter().filter(|item| !item.pinned).count();
+        return Some(("其他项目", true, count));
+    }
+    None
+}
+
+#[derive(Clone)]
 struct ProjectAgent {
     id: u64,
-    agent: Agent,
-    status: Status,
+    agent: Option<Agent>,
+    status: Option<Status>,
     from: Option<u64>,
     generation: Option<u32>,
+    account: Option<SessionAccount>,
 }
 
 fn order_project_agents(agents: &[ProjectAgent]) -> Vec<ProjectAgent> {
-    let mut children: HashMap<u64, Vec<ProjectAgent>> = HashMap::new();
-    let mut roots = Vec::new();
+    if agents.len() <= 1 {
+        return agents.to_vec();
+    }
+    let mut by_id = HashMap::with_capacity(agents.len());
+    let mut ids = Vec::with_capacity(agents.len());
     for agent in agents {
-        // A child always has a newer terminal ID. An invisible parent leaves a root.
-        if let Some(parent) = agent.from.filter(|parent| {
-            *parent < agent.id && agents.binary_search_by_key(parent, |node| node.id).is_ok()
-        }) {
-            children.entry(parent).or_default().push(*agent);
-        } else {
-            roots.push(*agent);
+        if by_id.insert(agent.id, agent).is_none() {
+            ids.push(agent.id);
         }
+    }
+    ids.sort_unstable_by(|a, b| b.cmp(a));
+
+    let mut children: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut subtree_max: HashMap<u64, u64> = ids.iter().map(|&id| (id, id)).collect();
+    let mut roots = Vec::new();
+    for &id in &ids {
+        let agent = by_id[&id];
+        // A child always has a newer terminal ID. An invisible parent leaves a root.
+        if let Some(parent) = agent
+            .from
+            .filter(|parent| *parent < id && by_id.contains_key(parent))
+        {
+            children.entry(parent).or_default().push(id);
+            let child_max = subtree_max[&id];
+            let parent_max = subtree_max.entry(parent).or_insert(parent);
+            *parent_max = (*parent_max).max(child_max);
+        } else {
+            roots.push(id);
+        }
+    }
+
+    let desc_by_latest =
+        |a: &u64, b: &u64| subtree_max[b].cmp(&subtree_max[a]).then_with(|| b.cmp(a));
+    roots.sort_unstable_by(desc_by_latest);
+    for branch in children.values_mut() {
+        branch.sort_unstable_by(desc_by_latest);
     }
 
     let mut stack = roots
         .into_iter()
         .rev()
-        .map(|node| (node, false))
+        .map(|id| (id, false))
         .collect::<Vec<_>>();
-    let mut ordered = Vec::with_capacity(agents.len());
-    while let Some((node, visited)) = stack.pop() {
-        if !visited && let Some(branch) = children.remove(&node.id) {
-            stack.push((node, true));
-            stack.extend(branch.into_iter().map(|child| (child, false)));
+    let mut ordered = Vec::with_capacity(ids.len());
+    while let Some((id, visited)) = stack.pop() {
+        if !visited && let Some(branch) = children.remove(&id) {
+            stack.push((id, true));
+            stack.extend(branch.into_iter().rev().map(|child| (child, false)));
         } else {
-            ordered.push(node);
+            ordered.push(by_id[&id].clone());
         }
     }
     ordered
@@ -460,7 +769,13 @@ fn compute_sidebar_layout(
     let mut cursor_y = 0.0;
     let mut pill = None;
     let mut beam = None;
-    for branch in branches {
+    for (idx, branch) in branches.iter().enumerate() {
+        if let Some((_, has_gap, _)) = sidebar_group_header_before(branches, idx) {
+            if has_gap {
+                cursor_y += GROUP_SECTION_GAP;
+            }
+            cursor_y += GROUP_HEADER_HEIGHT;
+        }
         let show_agents = branch.expanded && !branch.agents.is_empty();
         let agents_height = if show_agents {
             let count = branch.agents.len() as f32;
@@ -515,21 +830,21 @@ fn compute_sidebar_layout(
 fn sidebar_glass_pill(target: SidebarPillTarget) -> El {
     let (tint, top_sheen, bottom_sheen, rim_top, rim_bottom, inner_glow) = if target.blocked {
         (
-            color_alpha(CONFIRM, 0.14),
-            color_alpha(0xfff1e6, 0.22),
-            color_alpha(CONFIRM, 0.04),
-            color_alpha(0xffdfc9, 0.62),
-            color_alpha(CONFIRM_LINE, 0.26),
-            color_alpha(0xfff3ea, 0.28),
+            color_alpha(CONFIRM, 0.045),
+            color_alpha(0xffe8d1, 0.032),
+            color_alpha(CONFIRM, 0.012),
+            color_alpha(CONFIRM, 0.36),
+            color_alpha(CONFIRM_LINE, 0.24),
+            color_alpha(0xffecd9, 0.05),
         )
     } else {
         (
-            color_alpha(ACCENT, 0.16),
-            color_alpha(0xeaf9ff, 0.24),
-            color_alpha(ACCENT, 0.04),
-            color_alpha(0xdff8f8, 0.56),
-            color_alpha(ACCENT_LINE, 0.24),
-            color_alpha(0xf0fbff, 0.26),
+            color_alpha(ACCENT, 0.055),
+            color_alpha(0xe6fafa, 0.035),
+            color_alpha(ACCENT, 0.014),
+            color_alpha(ACCENT_BRIGHT, 0.32),
+            color_alpha(ACCENT_LINE, 0.20),
+            color_alpha(0xffffff, 0.045),
         )
     };
     el().key("sidebar-glass-pill")
@@ -539,19 +854,19 @@ fn sidebar_glass_pill(target: SidebarPillTarget) -> El {
         .size(target.w, target.h)
         .radius(target.radius)
         .continuous_corners()
-        .backdrop_blur(12.0)
+        .backdrop_blur(10.0)
         .fill(tint)
         .gradient(top_sheen, bottom_sheen)
         .border_gradient(1.0, rim_top, rim_bottom)
         .box_shadow(Shadow {
             x: 0.0,
             y: 1.0,
-            blur: 7.0,
+            blur: 4.0,
             spread: 0.0,
             color: inner_glow,
             inset: true,
         })
-        .shadow(4.0, 14.0, color_alpha(INK, 0.34))
+        .shadow(3.0, 10.0, color_alpha(0x000000, 0.34))
         .motion(LIQUID_LEAD)
         .lead(LIQUID_LEAD, LIQUID_TRAIL)
         .motion_intent(MotionIntent::OVERSHOOT)
@@ -564,73 +879,121 @@ fn should_show_project_border_beam(selected: bool, expanded: bool, has_agents: b
 fn project_border_beam(target: SidebarBorderBeamTarget, working: bool) -> El {
     let card_w = target.w.max(0.0);
     let card_h = target.h.max(0.0);
-    let diameter = card_w.hypot(card_h) + 24.0;
     let inner_w = (card_w - BORDER_BEAM_WIDTH * 2.0).max(0.0);
     let inner_h = (card_h - BORDER_BEAM_WIDTH * 2.0).max(0.0);
     let inner_radius = (PROJECT_PILL_RADIUS - BORDER_BEAM_WIDTH).max(0.0);
-    let rotor = el()
-        .key(format!("project-border-beam-rotor-{}", target.index))
-        .a11y_hidden()
-        .absolute((card_w - diameter) * 0.5, (card_h - diameter) * 0.5)
-        .size(diameter, diameter)
-        .radial_gradient(
-            [0.86, 0.5],
-            [diameter * 0.42, diameter * 0.14],
-            [
-                (0.0, color_alpha(0xeefcff, 0.98)),
-                (0.28, color_alpha(0x7ee8e6, 0.85)),
-                (0.62, color_alpha(ACCENT, 0.32)),
-                (1.0, Color::TRANSPARENT),
-            ],
-        );
-    let rotor = if working {
-        rotor.looping(LoopSpec::rotation(BORDER_BEAM_PERIOD_SECS))
-    } else {
-        rotor
-    };
-    el().key(format!("project-border-beam-{}", target.index))
+    let mut frame = el()
+        .key(format!("project-border-beam-{}", target.index))
         .a11y_hidden()
         .paint_order(-2)
         .absolute(0.0, target.y)
         .size(card_w, card_h)
         .radius(PROJECT_PILL_RADIUS)
         .continuous_corners()
-        .clip_rounded(PROJECT_PILL_RADIUS)
-        .border(1.0, color_alpha(ACCENT_LINE, 0.34))
-        .child(rotor)
-        .child(
-            el().key(format!("project-border-beam-inner-{}", target.index))
-                .a11y_hidden()
-                .absolute(BORDER_BEAM_WIDTH, BORDER_BEAM_WIDTH)
-                .size(inner_w, inner_h)
-                .radius(inner_radius)
-                .continuous_corners()
-                .fill(color(0x18181d))
-                .gradient(color_alpha(0xf5f5f7, 0.03), Color::TRANSPARENT),
-        )
+        .clip_rounded(PROJECT_PILL_RADIUS);
+    if working {
+        let diameter = card_w.hypot(card_h) + 24.0;
+        let offset_x = (card_w - diameter) * 0.5;
+        let offset_y = (card_h - diameter) * 0.5;
+        // Rune applies `LoopSpec::rotation` to the element's own quad, not child subtrees, so each
+        // opposing beam carries its own radial gradient and synchronized rotation loop.
+        let primary_rotor = el()
+            .key(format!("project-border-beam-rotor-{}", target.index))
+            .a11y_hidden()
+            .absolute(offset_x, offset_y)
+            .size(diameter, diameter)
+            .radial_gradient(
+                [0.74, 0.5],
+                [diameter * 0.36, diameter * 0.11],
+                [
+                    (0.0, color_alpha(0xffffff, 1.0)),
+                    (0.26, color_alpha(0x8ef7ff, 0.98)),
+                    (0.58, color_alpha(0x5aa8ff, 0.76)),
+                    (1.0, Color::TRANSPARENT),
+                ],
+            )
+            .looping(LoopSpec::rotation(BORDER_BEAM_PERIOD_SECS));
+        let secondary_rotor = el()
+            .key(format!("project-border-beam-rotor-opp-{}", target.index))
+            .a11y_hidden()
+            .absolute(offset_x, offset_y)
+            .size(diameter, diameter)
+            .radial_gradient(
+                [0.26, 0.5],
+                [diameter * 0.34, diameter * 0.10],
+                [
+                    (0.0, color_alpha(0xe8fdff, 0.98)),
+                    (0.30, color_alpha(ACCENT_BRIGHT, 0.88)),
+                    (0.62, color_alpha(WORKING, 0.52)),
+                    (1.0, Color::TRANSPARENT),
+                ],
+            )
+            .looping(LoopSpec::rotation(BORDER_BEAM_PERIOD_SECS));
+        frame = frame
+            .fill(color_alpha(WORKING, 0.08))
+            .shadow(0.0, 10.0, color_alpha(WORKING, 0.16))
+            .child(primary_rotor)
+            .child(secondary_rotor);
+    } else {
+        frame = frame.border(1.0, color_alpha(ACCENT, 0.22));
+    }
+    frame.child(
+        el().key(format!("project-border-beam-inner-{}", target.index))
+            .a11y_hidden()
+            .absolute(BORDER_BEAM_WIDTH, BORDER_BEAM_WIDTH)
+            .size(inner_w, inner_h)
+            .radius(inner_radius)
+            .continuous_corners()
+            .fill(color(0x14161b))
+            .gradient(color_alpha(0xffffff, 0.02), Color::TRANSPARENT),
+    )
 }
 
-fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>) -> El {
+fn sidebar_group_header(title: &str, count: usize, has_gap: bool) -> El {
+    let header = row()
+        .w_full()
+        .h(GROUP_HEADER_HEIGHT)
+        .px(6.0)
+        .center_y()
+        .justify_between()
+        .child(label(title, 10.5, 600.0, SUBTLE))
+        .child(
+            text(count.to_string())
+                .font(TextStyle::new(10.5, 500.0).mono())
+                .color(color(SUBTLE)),
+        );
+    if has_gap {
+        col()
+            .w_full()
+            .child(el().h(GROUP_SECTION_GAP).a11y_hidden())
+            .child(header)
+    } else {
+        header
+    }
+}
+
+fn sidebar(
+    state: &State,
+    width: f32,
+    pending: usize,
+    pending_index: usize,
+    blocked: Option<&Session>,
+) -> El {
     let filter = state.project_filter.text.to_lowercase();
     let mut agents = vec![Vec::new(); state.catalog.projects.len()];
-    for session in state
-        .sessions
-        .iter()
-        .filter(|session| session.process.is_some())
-    {
-        if let Some((agent, status)) = session.agent {
-            let delivered = !state.handover_target_pending(session.id);
-            agents[session.project].push(ProjectAgent {
-                id: session.id,
-                agent,
-                status,
-                from: session.handover_from.filter(|_| delivered),
-                generation: session.handover_generation.filter(|_| delivered),
-            });
-        }
+    for session in &state.sessions {
+        let delivered = !state.handover_target_pending(session.id);
+        agents[session.project].push(ProjectAgent {
+            id: session.id,
+            agent: session_agent(session),
+            status: session_status(session),
+            from: session.handover_from.filter(|_| delivered),
+            generation: session.handover_generation.filter(|_| delivered),
+            account: session.account(),
+        });
     }
     for branch in &mut agents {
-        if branch.iter().any(|agent| agent.from.is_some()) {
+        if branch.len() > 1 {
             *branch = order_project_agents(branch);
         }
     }
@@ -656,44 +1019,48 @@ fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>)
                     .contains(&filter)
         })
         .collect::<Vec<_>>();
-    let inset = if width < 350.0 { 16.0 } else { 24.0 };
+    let inset = if width < 320.0 { 11.0 } else { 14.0 };
     let list_width = state
         .sidebar_list_width
         .unwrap_or((width - inset * 2.0).max(0.0));
     let metrics = visible_projects
         .iter()
-        .map(|&(index, _)| SidebarBranchMetrics {
+        .map(|&(index, project)| SidebarBranchMetrics {
             project_index: index,
+            pinned: project.pinned,
             expanded: state.project_expanded(index),
             agents: agents[index]
                 .iter()
-                .map(|agent| (agent.id, agent.status))
+                .map(|agent| (agent.id, agent.status.unwrap_or(Status::Ready)))
                 .collect(),
         })
         .collect::<Vec<_>>();
     let (pill_target, border_beam) =
         compute_sidebar_layout(&metrics, state.project, active_agent, list_width);
-    let projects = visible_projects
-        .into_iter()
-        .map(|(index, project)| {
-            let expanded = state.project_expanded(index);
-            let agent_has_pill = state.project == Some(index)
-                && expanded
-                && active_agent.is_some_and(|active_id| {
-                    agents[index].iter().any(|agent| agent.id == active_id)
-                });
-            project_branch(
-                state,
-                index,
-                project,
-                &agents[index],
-                active_agent,
-                state.project == Some(index) && !agent_has_pill,
-            )
-        })
-        .collect::<Vec<_>>();
+    let mut projects = Vec::with_capacity(visible_projects.len() + 2);
+    for (idx, (index, project)) in visible_projects.into_iter().enumerate() {
+        if let Some((title, has_gap, count)) = sidebar_group_header_before(&metrics, idx) {
+            projects.push(sidebar_group_header(title, count, has_gap));
+        }
+        let expanded = state.project_expanded(index);
+        let agent_has_pill = state.project == Some(index)
+            && expanded
+            && active_agent
+                .is_some_and(|active_id| agents[index].iter().any(|agent| agent.id == active_id));
+        projects.push(project_branch(
+            state,
+            index,
+            project,
+            &agents[index],
+            active_agent,
+            state.project == Some(index) && !agent_has_pill,
+        ));
+    }
     let list = if projects.is_empty() && !filter.is_empty() {
-        col().child(label("没有匹配的项目", 12.5, 450.0, MUTED))
+        col()
+            .py(18.0)
+            .center()
+            .child(label("没有匹配的项目", 12.0, 450.0, SUBTLE))
     } else {
         col()
             .key("projects-list")
@@ -706,27 +1073,10 @@ fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>)
                     state.sidebar_list_width = Some(w);
                 }
             })
-            .child(
-                el().key("sidebar-ambient-glow")
-                    .a11y_hidden()
-                    .paint_order(-3)
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .radial_gradient(
-                        [0.22, 0.16],
-                        [240.0, 220.0],
-                        [
-                            (0.0, color_alpha(ACCENT, 0.11)),
-                            (0.55, color_alpha(SELECTED, 0.06)),
-                            (1.0, Color::TRANSPARENT),
-                        ],
-                    ),
-            )
             .children(border_beam.map(|target| {
                 let working = agents[target.index]
                     .iter()
-                    .any(|agent| agent.status == Status::Working);
+                    .any(|agent| agent.status == Some(Status::Working));
                 project_border_beam(target, working)
             }))
             .children(pill_target.map(sidebar_glass_pill))
@@ -738,7 +1088,7 @@ fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>)
         .min_w(width)
         .h_full()
         .px(inset)
-        .py(14.0)
+        .py(12.0)
         .gap(10.0)
         .fill(color(SIDEBAR))
         .child(
@@ -747,45 +1097,36 @@ fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>)
                 .w_full()
                 .justify_between()
                 .center_y()
-                .gap(8.0)
+                .gap(6.0)
                 .child(
                     row()
                         .gap(6.0)
                         .center_y()
-                        .child(label("项目", 14.5, 660.0, FOREGROUND))
-                        .child(
-                            row()
-                                .h(18.0)
-                                .px(6.0)
-                                .center()
-                                .radius(9.0)
-                                .fill(color(RAISED))
-                                .child(label(
-                                    state.catalog.projects.len().to_string(),
-                                    11.0,
-                                    500.0,
-                                    MUTED,
-                                )),
-                        ),
+                        .child(label("项目", 13.0, 620.0, FOREGROUND))
+                        .child(count_chip(
+                            state.catalog.projects.len().to_string(),
+                            false,
+                            500.0,
+                        )),
                 )
                 .child(
                     row()
-                        .gap(6.0)
+                        .gap(5.0)
                         .center_y()
                         .child(
                             button("new-project", "新建", true, |state, _| {
                                 state.new_project()
                             })
-                            .h(28.0)
-                            .px(10.0)
+                            .h(25.0)
+                            .px(8.0)
                             .label("新建项目")
                             .help("新建项目目录")
                             .disabled(state.catalog_busy),
                         )
                         .child(
                             button("add-project", "添加", false, State::choose_folder)
-                                .h(28.0)
-                                .px(10.0)
+                                .h(25.0)
+                                .px(8.0)
                                 .label("添加项目")
                                 .help("添加已有项目目录")
                                 .disabled(state.catalog_busy),
@@ -795,46 +1136,46 @@ fn sidebar(state: &State, width: f32, pending: usize, blocked: Option<&Session>)
         .child(
             row()
                 .w_full()
-                .h(34.0)
-                .px(10.0)
-                .gap(8.0)
+                .h(30.0)
+                .px(9.0)
+                .gap(7.0)
                 .center_y()
-                .radius(10.0)
+                .radius(7.0)
                 .continuous_corners()
-                .fill(color(SURFACE))
-                .border(1.0, color_alpha(LINE, 0.45))
+                .fill(color(CANVAS))
+                .border(1.0, color(LINE))
                 .child(
-                    el().size(15.0, 15.0)
+                    el().size(14.0, 14.0)
                         .a11y_hidden()
                         .child(
-                            el().size(10.0, 10.0)
+                            el().size(9.0, 9.0)
                                 .absolute(1.0, 1.0)
-                                .radius(5.0)
-                                .border(1.25, color(MUTED)),
+                                .radius(4.5)
+                                .border(1.25, color(SUBTLE)),
                         )
                         .child(
                             canvas(Shape::new().stroke(
-                                [[9.5, 9.5], [13.0, 13.0]],
+                                [[8.5, 8.5], [12.0, 12.0]],
                                 1.25,
-                                color(MUTED),
+                                color(SUBTLE),
                             ))
-                            .size(15.0, 15.0)
+                            .size(14.0, 14.0)
                             .absolute(0.0, 0.0),
                         ),
                 )
                 .child(
-                    text_input(&state.project_filter, TextStyle::new(12.5, 400.0))
+                    text_input(&state.project_filter, TextStyle::new(12.0, 400.0))
                         .key("project-search")
                         .label("搜索项目")
                         .grow(1.0)
                         .min_w(0.0)
-                        .py(4.0)
+                        .py(3.0)
                         .color(color(FOREGROUND))
-                        .placeholder("搜索项目或目录", color(MUTED))
+                        .placeholder("搜索项目或目录…", color(SUBTLE))
                         .on_edit(|state: &mut State| &mut state.project_filter),
                 ),
         )
-        .children(blocked.map(|session| attention(state, pending, session)))
+        .children(blocked.map(|session| attention(state, pending, pending_index, session)))
         .child(
             col()
                 .key("projects")
@@ -869,33 +1210,25 @@ fn project_branch(
         .min_w(0.0)
         .h_full()
         .center_y()
+        .help(directory)
         .child(
-            col()
-                .min_w(0.0)
-                .grow(1.0)
-                .gap(4.0)
-                .child(
-                    row().min_w(0.0).gap(7.0).center_y().child(
-                        label(
-                            project.name(),
-                            15.5,
-                            650.0,
-                            if selected { ACCENT } else { FOREGROUND },
-                        )
-                        .min_w(0.0)
-                        .truncate(),
-                    ),
-                )
-                .child(path_label(directory)),
+            label(
+                project.name(),
+                13.0,
+                if selected { 620.0 } else { 480.0 },
+                if selected { FOREGROUND } else { SECONDARY },
+            )
+            .min_w(0.0)
+            .truncate(),
         )
         .on_press_tx(move |state: &mut State, tx| state.select_project(index, tx));
     let disclosure = if agents.is_empty() {
-        el().w(24.0).a11y_hidden()
+        el().w(20.0).a11y_hidden()
     } else {
         let accessible = if expanded {
-            "收起 Agent"
+            "收起会话"
         } else {
-            "展开 Agent"
+            "展开会话"
         };
         el().key(format!("project-toggle-{index}"))
             .role("button")
@@ -903,19 +1236,19 @@ fn project_branch(
             .expanded(expanded)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .size(24.0, 28.0)
+            .size(20.0, 24.0)
             .center()
-            .radius(6.0)
-            .hover(color(RAISED))
+            .radius(5.0)
+            .hover(color_alpha(0xffffff, 0.06))
             .child(
-                icon(&PROJECT_DISCLOSURE_CHEVRON, 14.0)
+                icon(&PROJECT_DISCLOSURE_CHEVRON, 12.5)
                     .key(format!("project-toggle-icon-{index}"))
                     .color(if selected && expanded {
-                        color_alpha(ACCENT, 0.88)
+                        color(ACCENT_BRIGHT)
                     } else if expanded {
-                        color_alpha(FOREGROUND, 0.68)
-                    } else {
                         color(MUTED)
+                    } else {
+                        color(SUBTLE)
                     })
                     .rotate(if expanded { FRAC_PI_2 } else { 0.0 })
                     .motion(DISCLOSURE_SPRING)
@@ -925,11 +1258,9 @@ fn project_branch(
     };
     let folder_open = expanded && !agents.is_empty();
     let folder_color = if selected {
-        color(ACCENT)
-    } else if folder_open {
-        color_alpha(ACCENT, 0.86)
+        color(ACCENT_BRIGHT)
     } else {
-        color_alpha(ACCENT, 0.72)
+        color(0x7d8594)
     };
     let folder_icon = icon(
         if folder_open {
@@ -937,7 +1268,7 @@ fn project_branch(
         } else {
             &PROJECT_FOLDER_CLOSED
         },
-        18.0,
+        16.0,
     )
     .key(format!("project-folder-icon-{index}"))
     .color(folder_color)
@@ -950,16 +1281,16 @@ fn project_branch(
             row()
                 .w_full()
                 .h(PROJECT_ROW_HEIGHT)
-                .px(8.0)
-                .gap(8.0)
+                .px(6.0)
+                .gap(6.0)
                 .center_y()
                 .hover_group()
                 .radius(PROJECT_PILL_RADIUS)
                 .continuous_corners()
                 .hover(if pill_on_header || show_border_beam {
-                    color_alpha(0xf5f5f7, 0.04)
+                    color_alpha(0xffffff, 0.03)
                 } else {
-                    color_alpha(HOVER, 0.72)
+                    color_alpha(0xffffff, 0.045)
                 })
                 .on_secondary_press(move |state: &mut State, press, tx| {
                     if state.catalog_busy {
@@ -967,6 +1298,8 @@ fn project_branch(
                     }
                     let pinned = state.catalog.projects[index].pinned;
                     let menu = PopupMenu::new()
+                        .item(PopupItem::new("new-terminal", "新建终端…"))
+                        .separator()
                         .item(PopupItem::new(
                             "pin",
                             if pinned { "取消置顶" } else { "置顶" },
@@ -977,6 +1310,7 @@ fn project_branch(
                         menu,
                         press,
                         move |state: &mut State, picked, _| match picked {
+                            Some("new-terminal") => state.open_terminal_launcher(index),
                             Some("pin") => state.set_project_pinned(index, !pinned),
                             Some("close-project") => state.ask_close_project(index),
                             _ => {}
@@ -989,12 +1323,21 @@ fn project_branch(
                 .children((!agents.is_empty()).then(|| {
                     let waiting = agents
                         .iter()
-                        .filter(|agent| agent.status == Status::Blocked)
+                        .filter(|agent| agent.status == Some(Status::Blocked))
                         .count();
                     if !expanded && waiting > 0 {
-                        label(format!("{waiting} 待确认"), 12.0, 600.0, CONFIRM)
+                        row()
+                            .h(18.0)
+                            .px(5.0)
+                            .center()
+                            .radius(4.0)
+                            .fill(color_alpha(CONFIRM, 0.12))
+                            .border(1.0, color_alpha(CONFIRM, 0.28))
+                            .child(label(format!("{waiting} 待确认"), 10.5, 600.0, CONFIRM))
                     } else {
-                        label(agents.len().to_string(), 12.0, 400.0, MUTED)
+                        text(agents.len().to_string())
+                            .font(TextStyle::new(11.0, 450.0).mono())
+                            .color(color(SUBTLE))
                     }
                 }))
                 .child({
@@ -1002,15 +1345,20 @@ fn project_branch(
                     let add_btn = button(
                         format!("new-terminal-{index}"),
                         "＋",
-                        selected,
-                        move |state, tx| {
-                            state.open_project_terminal(index, tx);
+                        false,
+                        move |state, _| {
+                            state.open_terminal_launcher(index);
                         },
                     )
-                    .h(28.0)
-                    .px(8.0)
-                    .help("新建终端")
-                    .label(format!("在 {} 新建终端", project.name()));
+                    .h(PROJECT_ADD_BTN_HEIGHT)
+                    .px(6.0)
+                    .radius(5.0)
+                    .fill(Color::TRANSPARENT)
+                    .hover(color_alpha(0xffffff, 0.08))
+                    .border(0.0, Color::TRANSPARENT)
+                    .help("新建终端（选择 Agent CLI 或 PowerShell）")
+                    .label(format!("在 {} 新建终端", project.name()))
+                    .disabled(state.catalog_busy);
                     let add_btn = if selected {
                         add_btn
                     } else {
@@ -1031,24 +1379,24 @@ fn project_branch(
                         })
                         .focusable(true)
                         .cursor(Cursor::Pointer)
-                        .size(26.0, 28.0)
+                        .size(24.0, 24.0)
                         .center()
-                        .radius(7.0)
+                        .radius(5.0)
                         .continuous_corners()
                         .fill(if pinned {
-                            color_alpha(ACCENT, 0.14)
+                            color_alpha(ACCENT, 0.05)
                         } else {
                             Color::TRANSPARENT
                         })
                         .hover(if pinned {
-                            color_alpha(ACCENT, 0.24)
+                            color_alpha(ACCENT, 0.10)
                         } else {
-                            color_alpha(RAISED, 0.85)
+                            color_alpha(0xffffff, 0.04)
                         })
                         .border(
                             if pinned { 1.0 } else { 0.0 },
                             if pinned {
-                                color_alpha(ACCENT, 0.34)
+                                color_alpha(ACCENT, 0.22)
                             } else {
                                 Color::TRANSPARENT
                             },
@@ -1061,11 +1409,11 @@ fn project_branch(
                                 } else {
                                     &PROJECT_PIN_OUTLINE
                                 },
-                                14.5,
+                                13.0,
                             )
                             .key(format!("project-pin-icon-{index}"))
                             .color(if pinned {
-                                color(ACCENT)
+                                color(ACCENT_BRIGHT)
                             } else {
                                 color_alpha(MUTED, 0.45)
                             })
@@ -1074,24 +1422,25 @@ fn project_branch(
                         .on_press(move |state: &mut State| {
                             state.set_project_pinned(index, !pinned)
                         });
-                    row().gap(4.0).center_y().child(add_btn).child(pin_btn)
+                    row().gap(2.0).center_y().child(add_btn).child(pin_btn)
                 }),
         );
     if expanded && !agents.is_empty() {
-        branch = branch.child(
-            col()
-                .key(format!("project-agents-{index}"))
-                .ml(AGENT_TREE_ML)
-                .pl(AGENT_TREE_PL)
-                .pr(AGENT_TREE_PR)
-                .pb(PROJECT_EXPANDED_PB)
-                .gap(AGENT_ROW_GAP)
-                .child(project_agent_tree_guides(index, agents.len(), selected))
-                .children(project_handover_links(index, agents))
-                .children(agents.iter().map(|agent| {
-                    agent_node(state, *agent, agents, active_agent == Some(agent.id))
-                })),
-        );
+        branch =
+            branch.child(
+                col()
+                    .key(format!("project-agents-{index}"))
+                    .ml(AGENT_TREE_ML)
+                    .pl(AGENT_TREE_PL)
+                    .pr(AGENT_TREE_PR)
+                    .pb(PROJECT_EXPANDED_PB)
+                    .gap(AGENT_ROW_GAP)
+                    .child(project_agent_tree_guides(index, agents.len(), selected))
+                    .children(project_handover_links(index, agents))
+                    .children(agents.iter().map(|agent| {
+                        agent_node(state, agent, agents, active_agent == Some(agent.id))
+                    })),
+            );
     }
     branch
 }
@@ -1130,11 +1479,11 @@ fn project_agent_tree_guides(project_index: usize, count: usize, selected: bool)
     // Paint strokes opaque inside Shape and apply translucency on the canvas element so
     // intermediate branch junctions composite once without double-blending.
     let (tone, alpha) = if selected {
-        (ACCENT_LINE, 0.72)
+        (ACCENT_LINE, 0.65)
     } else {
-        (0x4a4a58, 0.76)
+        (0x3a3f4b, 0.72)
     };
-    let shape = Shape::new().stroke_path(&path, 1.25, LineCap::Round, color(tone));
+    let shape = Shape::new().stroke_path(&path, 1.15, LineCap::Round, color(tone));
     canvas(shape)
         .key(format!("project-agent-guides-{project_index}"))
         .a11y_hidden()
@@ -1143,11 +1492,38 @@ fn project_agent_tree_guides(project_index: usize, count: usize, selected: bool)
         .opacity(alpha)
 }
 
+fn allocate_handover_rail_lanes(links: &[(usize, usize)]) -> Vec<(usize, usize, usize)> {
+    let mut non_adjacent = links
+        .iter()
+        .copied()
+        .filter(|&(target, source)| source > target + 1)
+        .collect::<Vec<_>>();
+    // Shorter spans take inner lanes so longer spans wrap cleanly outside without crossing.
+    non_adjacent.sort_unstable_by_key(|&(target, source)| (source - target, target, source));
+    let mut lanes: Vec<Vec<(usize, usize)>> = Vec::new();
+    let mut assigned = Vec::with_capacity(non_adjacent.len());
+    for (target, source) in non_adjacent {
+        let lane = lanes
+            .iter()
+            .position(|spans| spans.iter().all(|&(t, s)| source <= t || s <= target))
+            .unwrap_or_else(|| {
+                lanes.push(Vec::new());
+                lanes.len() - 1
+            });
+        lanes[lane].push((target, source));
+        assigned.push((target, source, lane));
+    }
+    assigned
+}
+
+fn handover_rail_x(lane: usize) -> f32 {
+    (9.5 - lane as f32 * 3.5).max(2.5)
+}
+
 fn project_handover_links(project: usize, agents: &[ProjectAgent]) -> Option<El> {
     let x = AGENT_ICON_CENTER_X;
     let half = AGENT_ICON_BOX * 0.5 + 1.0;
-    let mut path = Path::new();
-    let mut has_links = false;
+    let mut links = Vec::new();
     for (target, node) in agents.iter().enumerate() {
         let Some(source) = node
             .from
@@ -1155,48 +1531,61 @@ fn project_handover_links(project: usize, agents: &[ProjectAgent]) -> Option<El>
         else {
             continue;
         };
-        if source <= target {
-            continue;
+        if source > target {
+            links.push((target, source));
         }
-        has_links = true;
+    }
+    if links.is_empty() {
+        return None;
+    }
+    let mut path = Path::new();
+    let mut dots = Path::new();
+    for &(target, source) in &links {
         if source == target + 1 {
             let from = agent_mid_y(source) - half;
             let to = agent_mid_y(target) + half;
             let mid = (from + to) * 0.5;
+            dots = dots.move_to([x, from]).line_to([x, from + 0.01]);
             path = path
                 .move_to([x, from])
                 .line_to([x, to])
-                .move_to([x - 3.5, mid + 3.0])
-                .line_to([x, mid - 1.5])
-                .line_to([x + 3.5, mid + 3.0]);
-        } else {
-            let edge = x - half;
-            let rail = edge - 5.0;
-            let from = agent_mid_y(source);
-            let to = agent_mid_y(target);
-            path = path
-                .move_to([edge, from])
-                .line_to([rail + 2.0, from])
-                .quad_to([rail, from], [rail, from - 2.0])
-                .line_to([rail, to + 2.0])
-                .quad_to([rail, to], [rail + 2.0, to])
-                .line_to([edge, to])
-                .move_to([edge - 3.0, to - 3.0])
-                .line_to([edge, to])
-                .line_to([edge - 3.0, to + 3.0]);
+                .move_to([x - 3.5, mid + 2.75])
+                .line_to([x, mid - 1.75])
+                .line_to([x + 3.5, mid + 2.75]);
         }
     }
-    has_links.then(|| {
-        canvas(Shape::new().stroke_path(&path, 1.5, LineCap::Round, color(COMPLETE)))
-            .key(format!("project-handover-links-{project}"))
-            .a11y_hidden()
-            .paint_order(1)
-            .absolute(0.0, 0.0)
-            .size(
-                x + 5.0,
-                agent_mid_y(agents.len() - 1) + AGENT_ROW_HEIGHT * 0.5,
-            )
-    })
+    let edge = x - half;
+    for (target, source, lane) in allocate_handover_rail_lanes(&links) {
+        let rail = handover_rail_x(lane);
+        let from = agent_mid_y(source);
+        let to = agent_mid_y(target);
+        dots = dots.move_to([edge, from]).line_to([edge, from + 0.01]);
+        path = path
+            .move_to([edge, from])
+            .line_to([rail + 2.5, from])
+            .quad_to([rail, from], [rail, from - 2.5])
+            .line_to([rail, to + 2.5])
+            .quad_to([rail, to], [rail + 2.5, to])
+            .line_to([edge, to])
+            .move_to([edge - 3.5, to - 3.0])
+            .line_to([edge, to])
+            .line_to([edge - 3.5, to + 3.0]);
+    }
+    Some(
+        canvas(
+            Shape::new()
+                .stroke_path(&path, 1.5, LineCap::Round, color_alpha(COMPLETE, 0.88))
+                .stroke_path(&dots, 4.0, LineCap::Round, color(COMPLETE)),
+        )
+        .key(format!("project-handover-links-{project}"))
+        .a11y_hidden()
+        .paint_order(1)
+        .absolute(0.0, 0.0)
+        .size(
+            x + 5.0,
+            agent_mid_y(agents.len() - 1) + AGENT_ROW_HEIGHT * 0.5,
+        ),
+    )
 }
 
 fn agent_menu(can_handover: bool) -> PopupMenu {
@@ -1206,143 +1595,230 @@ fn agent_menu(can_handover: bool) -> PopupMenu {
         .item(PopupItem::new("close-agent", "关闭"))
 }
 
-fn agent_node(state: &State, node: ProjectAgent, branch: &[ProjectAgent], selected: bool) -> El {
+fn account_tag_pill(
+    key: impl Into<String>,
+    account: &SessionAccount,
+    max_width: f32,
+    weight: f32,
+) -> El {
+    row()
+        .key(key)
+        .label(format!("账号 {}", account.tag))
+        .help(account.label.clone())
+        .self_start()
+        .shrink()
+        .min_w(0.0)
+        .max_w(max_width)
+        .h(16.0)
+        .px(5.0)
+        .gap(4.0)
+        .center_y()
+        .radius(4.0)
+        .fill(color_alpha(ACCOUNT_TONE, 0.13))
+        .border(1.0, color_alpha(ACCOUNT_TONE, 0.30))
+        .child(
+            el().size(4.5, 4.5)
+                .radius(2.25)
+                .fill(color(ACCOUNT_TONE))
+                .a11y_hidden(),
+        )
+        .child(
+            text(account.tag.clone())
+                .font(TextStyle::new(10.0, weight).mono())
+                .color(color(ACCOUNT_TONE))
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selected: bool) -> El {
     let ProjectAgent {
         id,
         agent,
         status,
         from,
         generation,
-    } = node;
-    let name = format!("{} · {id}", agent.label());
+        ref account,
+    } = *node;
+    let name = session_title(agent, id);
     let successors = branch
         .iter()
         .filter(|node| node.from == Some(id))
-        .map(|node| format!("{} · {}", node.agent.label(), node.id))
+        .map(|node| session_title(node.agent, node.id))
         .collect::<Vec<_>>();
     let mut detail = Vec::new();
+    if let Some(acct) = account {
+        detail.push(acct.label.clone());
+    }
     if let Some(parent) = from {
         let source = branch.iter().find(|node| node.id == parent).map_or_else(
             || parent.to_string(),
-            |node| format!("{} · {parent}", node.agent.label()),
+            |node| session_title(node.agent, parent),
         );
         detail.push(format!("承接自 {source}"));
     }
     if !successors.is_empty() {
-        detail.push(format!("已交棒给 {}", successors.join("、")));
+        detail.push(format!("已交接给 {}", successors.join("、")));
     }
     let badge = generation
         .map(|n| (format!("接棒 #{n}"), true))
-        .or_else(|| (!successors.is_empty()).then(|| ("已交棒".into(), false)));
+        .or_else(|| (!successors.is_empty()).then(|| ("已交接".into(), false)));
     let linked = badge.is_some();
+    let has_meta_row = account.is_some() || badge.is_some();
     let (background, border, hover_fill) = match (selected, status) {
         (true, _) => (
             Color::TRANSPARENT,
             Color::TRANSPARENT,
-            color_alpha(0xeaf9ff, 0.04),
+            color_alpha(0xeaf9ff, 0.03),
         ),
-        (false, Status::Blocked) => (
-            color_alpha(CONFIRM_FILL, 0.85),
-            color_alpha(CONFIRM_LINE, 0.85),
-            color_alpha(0x443f50, 0.9),
+        (false, Some(Status::Blocked)) => (
+            color_alpha(CONFIRM, 0.032),
+            color_alpha(CONFIRM, 0.24),
+            color_alpha(CONFIRM, 0.06),
         ),
         _ => (
             Color::TRANSPARENT,
             Color::TRANSPARENT,
-            color_alpha(HOVER, 0.65),
+            color_alpha(0xffffff, 0.045),
         ),
     };
     row()
         .key(format!("agent-node-{id}"))
-        .role("button")
-        .label(format!("{name} {}", status_label(status)))
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .w_full()
         .h(AGENT_ROW_HEIGHT)
-        .px(AGENT_NODE_PADDING)
-        .gap(9.0)
+        .pr(AGENT_NODE_PADDING)
+        .gap(4.0)
         .center_y()
+        .hover_group()
         .radius(AGENT_PILL_RADIUS)
         .continuous_corners()
         .fill(background)
         .hover(hover_fill)
         .border(if selected { 0.0 } else { 1.0 }, border)
         .child(
-            el().key(format!("agent-icon-box-{id}"))
-                .size(AGENT_ICON_BOX, AGENT_ICON_BOX)
-                .center()
-                .radius(8.0)
-                .fill(color(SURFACE))
-                .border(
-                    1.0,
-                    if selected || linked {
-                        color_alpha(COMPLETE, 0.4)
-                    } else {
-                        color(LINE)
-                    },
-                )
-                .a11y_hidden()
-                .children(
-                    state
-                        .agent_icons
-                        .as_ref()
-                        .map(|icons| icons.view(agent, 18.0)),
-                ),
-        )
-        .child(
-            col()
+            row()
+                .key(format!("select-agent-{id}"))
+                .role("button")
+                .label(format!("{name} {}", session_status_label(status)))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(3.0)
+                .h_full()
+                .pl(AGENT_NODE_PADDING)
+                .gap(8.0)
+                .center_y()
                 .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            label(
-                                name.clone(),
-                                13.0,
-                                570.0,
-                                if selected { ACCENT } else { FOREGROUND },
-                            )
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate()
-                            .help_when_truncated(if linked {
-                                format!("{name} · {}", detail.join(" · "))
-                            } else {
-                                name
-                            }),
-                        )
-                        .child(status_chip(status, status_label(status))),
-                )
-                .children(badge.map(|(text, incoming)| {
-                    let (tone, fill, border) = if incoming {
-                        (
-                            COMPLETE,
-                            color_alpha(COMPLETE, 0.14),
-                            color_alpha(COMPLETE, 0.45),
-                        )
-                    } else {
-                        (MUTED, color_alpha(RAISED, 0.85), color_alpha(LINE, 0.65))
-                    };
-                    row()
-                        .key(format!("handover-badge-{id}"))
-                        .label(text.clone())
-                        .self_start()
-                        .h(18.0)
-                        .px(5.0)
+                    el().key(format!("agent-icon-box-{id}"))
+                        .size(AGENT_ICON_BOX, AGENT_ICON_BOX)
                         .center()
-                        .radius(5.0)
-                        .fill(fill)
-                        .border(1.0, border)
-                        .help(detail.join(" · "))
-                        .child(label(text, 10.5, 550.0, tone))
-                })),
+                        .radius(6.0)
+                        .fill(color(CANVAS))
+                        .border(
+                            1.0,
+                            if linked {
+                                color_alpha(COMPLETE, 0.42)
+                            } else if selected {
+                                color_alpha(ACCENT, 0.36)
+                            } else {
+                                color(LINE)
+                            },
+                        )
+                        .a11y_hidden()
+                        .child(session_icon(state, agent, 15.0))
+                        .children(account.as_ref().map(|acct| {
+                            let badge_style = if acct.badge.is_ascii() {
+                                TextStyle::new(8.0, 700.0).mono()
+                            } else {
+                                TextStyle::new(8.0, 620.0)
+                            };
+                            el().key(format!("agent-account-corner-{id}"))
+                                .absolute(13.0, 13.0)
+                                .size(12.0, 12.0)
+                                .center()
+                                .radius(3.5)
+                                .fill(color(ACCOUNT_BG))
+                                .border(1.0, color_alpha(ACCOUNT_TONE, 0.62))
+                                .child(
+                                    text(acct.badge.clone())
+                                        .font(badge_style)
+                                        .color(color(ACCOUNT_TONE)),
+                                )
+                        })),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    label(
+                                        name.clone(),
+                                        12.5,
+                                        if selected { 600.0 } else { 480.0 },
+                                        if selected { FOREGROUND } else { SECONDARY },
+                                    )
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .help_when_truncated(
+                                        if !detail.is_empty() {
+                                            format!("{name} · {}", detail.join(" · "))
+                                        } else {
+                                            name
+                                        },
+                                    ),
+                                )
+                                .child(session_status_chip(status, 450.0)),
+                        )
+                        .children(has_meta_row.then(|| {
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .center_y()
+                                .children(account.as_ref().map(|acct| {
+                                    account_tag_pill(
+                                        format!("account-badge-{id}"),
+                                        acct,
+                                        112.0,
+                                        550.0,
+                                    )
+                                }))
+                                .children(badge.map(|(text, incoming)| {
+                                    let (tone, fill, border) = if incoming {
+                                        (
+                                            COMPLETE,
+                                            color_alpha(COMPLETE, 0.12),
+                                            color_alpha(COMPLETE, 0.30),
+                                        )
+                                    } else {
+                                        (MUTED, color_alpha(0xffffff, 0.05), color(LINE))
+                                    };
+                                    row()
+                                        .key(format!("handover-badge-{id}"))
+                                        .label(text.clone())
+                                        .self_start()
+                                        .h(16.0)
+                                        .px(5.0)
+                                        .center()
+                                        .radius(4.0)
+                                        .fill(fill)
+                                        .border(1.0, border)
+                                        .help(detail.join(" · "))
+                                        .child(label(text, 10.0, 550.0, tone))
+                                }))
+                        })),
+                )
+                .on_press_tx(move |state: &mut State, tx| state.select_session(id, tx)),
         )
+        .child(close_terminal_button(id, agent))
         .on_secondary_press(move |state: &mut State, press, tx| {
             tx.popup_menu(
                 agent_menu(state.can_handover_session(id)),
@@ -1354,7 +1830,25 @@ fn agent_node(state: &State, node: ProjectAgent, branch: &[ProjectAgent], select
                 },
             );
         })
-        .on_press_tx(move |state: &mut State, tx| state.select_session(id, tx))
+}
+
+fn session_status(session: &Session) -> Option<Status> {
+    session
+        .process
+        .as_ref()
+        .map(|_| session.agent.map_or(Status::Ready, |(_, status)| status))
+}
+
+fn session_status_label(status: Option<Status>) -> &'static str {
+    status.map_or("进程已退出", status_label)
+}
+
+fn session_status_chip(status: Option<Status>, weight: f32) -> El {
+    let title = session_status_label(status);
+    match status {
+        Some(status) => status_chip(status, title, weight),
+        None => label(title, 11.0, weight, MUTED),
+    }
 }
 
 fn status_label(status: Status) -> &'static str {
@@ -1366,21 +1860,18 @@ fn status_label(status: Status) -> &'static str {
     }
 }
 
-fn status_chip(status: Status, title: impl Into<String>) -> El {
+fn status_chip(status: Status, title: impl Into<String>, weight: f32) -> El {
+    let tone = match status {
+        Status::Blocked => CONFIRM,
+        Status::Working => WORKING,
+        Status::Done => MUTED,
+        Status::Ready => SUBTLE,
+    };
     row()
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
         .child(agent_indicator(status))
-        .child(label(
-            title,
-            11.5,
-            400.0,
-            if status == Status::Blocked {
-                CONFIRM
-            } else {
-                MUTED
-            },
-        ))
+        .child(label(title, 11.0, weight, tone))
 }
 
 fn agent_indicator(status: Status) -> El {
@@ -1394,7 +1885,7 @@ fn agent_indicator(status: Status) -> El {
         Status::Ready => el()
             .size(7.0, 7.0)
             .radius(3.5)
-            .border(1.0, color(MUTED))
+            .border(1.2, color(SUBTLE))
             .a11y_hidden(),
         Status::Done => dot(COMPLETE).key("task-done"),
         Status::Blocked => canvas(Shape::new().fill(
@@ -1406,29 +1897,27 @@ fn agent_indicator(status: Status) -> El {
         .a11y_hidden(),
         Status::Working => el()
             .key("task-working")
-            .size(12.0, 12.0)
-            .radius(6.0)
-            .border(1.0, color(LINE))
+            .size(11.0, 11.0)
+            .radius(5.5)
+            .border(1.2, color_alpha(WORKING, 0.28))
             .a11y_hidden()
             .child(
-                icon(&SPINNER_ARC, 12.0)
+                icon(&SPINNER_ARC, 11.0)
                     .key("spinner-arc")
                     .absolute(0.0, 0.0)
-                    .color(color(ACCENT))
+                    .color(color(WORKING))
                     .looping(LoopSpec::rotation(0.85)),
             ),
     }
 }
 
-fn attention(state: &State, pending: usize, session: &Session) -> El {
+fn attention(state: &State, pending: usize, pending_index: usize, session: &Session) -> El {
     let id = session.id;
-    let project = state.catalog.projects[session.project].name();
-    let title = if pending > 1 {
-        format!("下一项待确认（{pending}）")
-    } else {
-        "1 待人工确认".into()
-    };
-    let target = format!("{project} / {} · {id}", session_name(session));
+    let project_index = session.project;
+    let project = state.catalog.projects[project_index].name();
+    let title = format!("{pending} 项待人工确认");
+    let queue_tag = format!("{}/{pending} →", pending_index + 1);
+    let target = format!("{project} / {}", session_title(session_agent(session), id));
     row()
         .key("pending-session")
         .role("button")
@@ -1436,150 +1925,167 @@ fn attention(state: &State, pending: usize, session: &Session) -> El {
         .focusable(true)
         .cursor(Cursor::Pointer)
         .w_full()
-        .h(40.0)
-        .px(12.0)
+        .px(10.0)
+        .py(8.0)
         .gap(8.0)
         .center_y()
-        .radius(12.0)
+        .radius(8.0)
         .continuous_corners()
         .fill(color(CONFIRM_FILL))
-        .hover(color(0x322824))
-        .border(1.0, color_alpha(CONFIRM_LINE, 0.65))
+        .hover(color(0x2d231a))
+        .border(1.0, color(CONFIRM_LINE))
         .child(agent_indicator(Status::Blocked))
-        .child(label(title, 12.5, 550.0, CONFIRM))
-        .child(el().grow(1.0).min_w(0.0))
         .child(
-            label(target.clone(), 11.5, 400.0, CONFIRM)
+            col()
+                .grow(1.0)
                 .min_w(0.0)
-                .shrink()
-                .truncate()
-                .help_when_truncated(target),
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .gap(6.0)
+                        .child(label(title, 12.0, 600.0, CONFIRM))
+                        .child(
+                            text(queue_tag)
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(color_alpha(CONFIRM, 0.85)),
+                        ),
+                )
+                .child(
+                    label(target.clone(), 11.0, 400.0, CONFIRM)
+                        .opacity(0.78)
+                        .min_w(0.0)
+                        .truncate()
+                        .help_when_truncated(target),
+                ),
         )
-        .on_press_tx(move |state: &mut State, tx| state.select_session(id, tx))
+        .on_press_tx(move |state: &mut State, tx| {
+            state.reveal_pending_session(project_index, id, tx)
+        })
 }
 
-fn statusbar(state: &State, counts: [usize; 3]) -> El {
-    let context = if state.section == Section::Terminal
-        && let Some(session) = state.selected_session()
-    {
-        let status = if session.process.is_some() {
-            status_label(session.agent.map_or(Status::Ready, |(_, status)| status))
-        } else {
-            "进程已退出"
-        };
-        format!("{} · {} · {status}", session_name(session), session.id)
-    } else if state.project.is_some() {
-        match state.section {
-            Section::Terminal => "终端".into(),
-            Section::History => "对话记录".into(),
-        }
-    } else {
-        String::new()
-    };
+fn statusbar(state: &State, counts: [usize; 3], blocked: Option<&Session>) -> El {
+    let target = blocked.map(|session| (session.project, session.id));
+    let launching = state.launching();
     row()
         .key("statusbar")
         .w_full()
-        .h(30.0)
-        .px(16.0)
-        .gap(12.0)
+        .h(28.0)
+        .px(14.0)
+        .gap(8.0)
         .center_y()
-        .fill(color(SURFACE))
-        .border_sides([1.0, 0.0, 0.0, 0.0], color_alpha(LINE, 0.32))
+        .fill(color(STATUSBAR_BG))
+        .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
         .children(
             [Status::Blocked, Status::Working, Status::Done]
                 .into_iter()
                 .zip(counts)
                 .map(|(status, count)| {
                     if count == 0 {
-                        label(format!("0 {}", status_label(status)), 11.5, 400.0, MUTED)
+                        label(format!("0 {}", status_label(status)), 11.0, 400.0, SUBTLE).px(4.0)
                     } else {
                         let (bg, rim) = match status {
                             Status::Blocked => {
-                                (color_alpha(CONFIRM, 0.14), color_alpha(CONFIRM_LINE, 0.45))
+                                (color_alpha(CONFIRM, 0.045), color_alpha(CONFIRM, 0.26))
                             }
                             Status::Working => {
-                                (color_alpha(ACCENT, 0.14), color_alpha(ACCENT_LINE, 0.42))
+                                (color_alpha(WORKING, 0.045), color_alpha(WORKING, 0.24))
                             }
                             Status::Done => {
-                                (color_alpha(COMPLETE, 0.13), color_alpha(COMPLETE, 0.35))
+                                (color_alpha(COMPLETE, 0.04), color_alpha(COMPLETE, 0.22))
                             }
-                            Status::Ready => (color_alpha(RAISED, 0.65), color_alpha(LINE, 0.40)),
+                            Status::Ready => (color_alpha(RAISED, 0.65), color(LINE)),
                         };
-                        row()
+                        let pill = row()
                             .h(20.0)
-                            .px(8.0)
+                            .px(7.0)
                             .center_y()
-                            .radius(10.0)
+                            .radius(5.0)
                             .continuous_corners()
                             .fill(bg)
                             .border(1.0, rim)
                             .child(status_chip(
                                 status,
                                 format!("{count} {}", status_label(status)),
-                            ))
+                                450.0,
+                            ));
+                        if status == Status::Blocked
+                            && let Some((project, id)) = target
+                        {
+                            pill.key("statusbar-pending")
+                                .role("button")
+                                .label("定位待人工确认会话")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .hover(color_alpha(CONFIRM, 0.18))
+                                .on_press_tx(move |state: &mut State, tx| {
+                                    state.reveal_pending_session(project, id, tx)
+                                })
+                        } else {
+                            pill
+                        }
                     }
                 }),
         )
         .child(el().grow(1.0).min_w(0.0))
-        .child(
-            label(context, 11.5, 400.0, MUTED)
-                .min_w(0.0)
-                .shrink()
-                .truncate(),
+        .children(
+            (launching > 0)
+                .then(|| label(format!("{launching} 个终端启动中"), 11.5, 450.0, WORKING)),
         )
 }
 
-fn section_switch(section: Section) -> El {
-    const TERMINAL_TAB_W: f32 = 64.0;
-    const HISTORY_TAB_W: f32 = 78.0;
-    const SEGMENT_GAP: f32 = 3.0;
-    const SEGMENT_PAD: f32 = 3.0;
+fn section_switch(section: Section, terminal_count: usize, history_count: Option<usize>) -> El {
     const SEGMENT_H: f32 = 24.0;
     let (pill_x, pill_w) = match section {
-        Section::Terminal => (SEGMENT_PAD, TERMINAL_TAB_W),
-        Section::History => (SEGMENT_PAD + TERMINAL_TAB_W + SEGMENT_GAP, HISTORY_TAB_W),
+        Section::Terminal => (SECTION_SWITCH_PAD, TERMINAL_TAB_WIDTH),
+        Section::History => (
+            SECTION_SWITCH_PAD + TERMINAL_TAB_WIDTH + SECTION_SWITCH_GAP,
+            HISTORY_TAB_WIDTH,
+        ),
     };
     row()
         .key("section-switch")
-        .padding(SEGMENT_PAD)
-        .gap(SEGMENT_GAP)
-        .radius(9.0)
+        .padding(SECTION_SWITCH_PAD)
+        .gap(SECTION_SWITCH_GAP)
+        .radius(8.0)
         .continuous_corners()
-        .fill(color_alpha(INK, 0.55))
-        .border_gradient(1.0, color_alpha(LINE, 0.56), color_alpha(LINE, 0.28))
+        .fill(color(CANVAS))
+        .border(1.0, color(LINE))
         .box_shadow(Shadow {
             x: 0.0,
             y: 1.0,
-            blur: 4.0,
+            blur: 3.0,
             spread: 0.0,
-            color: color_alpha(0x000000, 0.28),
+            color: color_alpha(0x000000, 0.42),
             inset: true,
         })
         .child(
             el().key("section-glass-pill")
                 .a11y_hidden()
                 .paint_order(-1)
-                .absolute(pill_x, SEGMENT_PAD)
+                .absolute(pill_x, SECTION_SWITCH_PAD)
                 .size(pill_w, SEGMENT_H)
-                .radius(6.5)
+                .radius(6.0)
                 .continuous_corners()
-                .backdrop_blur(10.0)
-                .fill(color_alpha(ACCENT, 0.24))
-                .gradient(color_alpha(0xeefcff, 0.24), color_alpha(ACCENT, 0.05))
+                .backdrop_blur(8.0)
+                .fill(color_alpha(ACCENT, 0.065))
+                .gradient(color_alpha(0xeefcff, 0.038), color_alpha(ACCENT, 0.015))
                 .border_gradient(
                     1.0,
-                    color_alpha(0xe2fafa, 0.60),
-                    color_alpha(ACCENT_LINE, 0.30),
+                    color_alpha(ACCENT_BRIGHT, 0.34),
+                    color_alpha(ACCENT_LINE, 0.20),
                 )
                 .box_shadow(Shadow {
                     x: 0.0,
                     y: 1.0,
-                    blur: 6.0,
+                    blur: 4.0,
                     spread: 0.0,
-                    color: color_alpha(0xf0fbff, 0.26),
+                    color: color_alpha(0xffffff, 0.05),
                     inset: true,
                 })
-                .shadow(2.0, 10.0, color_alpha(INK, 0.34))
+                .shadow(2.0, 8.0, color_alpha(0x000000, 0.38))
                 .motion(LIQUID_LEAD)
                 .lead(LIQUID_LEAD, LIQUID_TRAIL)
                 .motion_intent(MotionIntent::OVERSHOOT),
@@ -1587,7 +2093,8 @@ fn section_switch(section: Section) -> El {
         .child(mode_button(
             "terminal-page",
             "终端",
-            TERMINAL_TAB_W,
+            Some(terminal_count),
+            TERMINAL_TAB_WIDTH,
             SEGMENT_H,
             Section::Terminal,
             section,
@@ -1595,7 +2102,8 @@ fn section_switch(section: Section) -> El {
         .child(mode_button(
             "history-page",
             "对话记录",
-            HISTORY_TAB_W,
+            history_count,
+            HISTORY_TAB_WIDTH,
             SEGMENT_H,
             Section::History,
             section,
@@ -1605,6 +2113,7 @@ fn section_switch(section: Section) -> El {
 fn mode_button(
     key: &str,
     title: &str,
+    count: Option<usize>,
     width: f32,
     height: f32,
     target: Section,
@@ -1619,21 +2128,23 @@ fn mode_button(
         .cursor(Cursor::Pointer)
         .w(width)
         .h(height)
+        .gap(5.0)
         .center()
-        .radius(6.5)
+        .radius(6.0)
         .continuous_corners()
         .fill(Color::TRANSPARENT)
         .hover(if selected {
-            color_alpha(0xeaf9ff, 0.04)
+            color_alpha(0xeaf9ff, 0.03)
         } else {
-            color_alpha(HOVER, 0.55)
+            color_alpha(0xffffff, 0.04)
         })
         .child(label(
             title,
-            12.5,
-            if selected { 600.0 } else { 450.0 },
-            if selected { 0xf2fcff } else { MUTED },
+            12.0,
+            TITLEBAR_TEXT_WEIGHT,
+            if selected { FOREGROUND } else { MUTED },
         ))
+        .children(count.map(|n| count_chip(n.to_string(), selected, TITLEBAR_TEXT_WEIGHT)))
         .on_press_tx(move |state: &mut State, tx| state.set_section(target, tx))
 }
 
@@ -1645,9 +2156,9 @@ fn workspace(state: &State) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .px(if compact { 10.0 } else { 12.0 })
-        .py(if compact { 8.0 } else { 10.0 })
-        .gap(10.0);
+        .px(if compact { 8.0 } else { 10.0 })
+        .py(if compact { 6.0 } else { 8.0 })
+        .gap(8.0);
     if let Some(CloseTarget::Project(index)) = state.closing {
         body = body.child(project_close_confirmation(state, index));
     }
@@ -1684,7 +2195,7 @@ fn workspace(state: &State) -> El {
                 }),
         );
         body = body.child(match state.section {
-            Section::Terminal => terminals(state, project),
+            Section::Terminal => terminals(state),
             Section::History => history(state),
         });
     } else {
@@ -1714,20 +2225,23 @@ fn project_close_confirmation(state: &State, index: usize) -> El {
     row()
         .w_full()
         .center_y()
-        .padding(12.0)
-        .gap(12.0)
-        .radius(12.0)
+        .padding(10.0)
+        .gap(10.0)
+        .radius(10.0)
         .continuous_corners()
-        .fill(color(0x24191c))
-        .border(1.0, color_alpha(0x7c3e4c, 0.65))
+        .fill(color_alpha(DANGER, 0.09))
+        .border(1.0, color_alpha(DANGER, 0.32))
         .child(
-            label(prompt, 12.5, 550.0, DANGER)
+            label(prompt, 12.0, 540.0, DANGER)
+                .grow(1.0)
                 .min_w(0.0)
-                .shrink()
                 .wrap(),
         )
         .child(
             button("end-confirm", "关闭项目", false, State::confirm_close)
+                .fill(color(CLOSE_FILL))
+                .hover(color(CLOSE_HOVER))
+                .border(1.0, color_alpha(DANGER, 0.42))
                 .disabled(state.catalog_busy),
         )
         .child(button("end-cancel", "取消", false, |state, _| {
@@ -1736,7 +2250,10 @@ fn project_close_confirmation(state: &State, index: usize) -> El {
 }
 
 fn terminal_close_confirmation(session: &Session) -> El {
-    let title = format!("关闭 {} · {}？", session_name(session), session.id);
+    let title = format!(
+        "关闭 {}？",
+        session_title(session_agent(session), session.id)
+    );
     destructive_confirmation(
         "terminal-close",
         title,
@@ -1748,6 +2265,804 @@ fn terminal_close_confirmation(session: &Session) -> El {
         },
         State::confirm_close,
     )
+}
+
+fn dashed_circle(
+    size: f32,
+    radius: f32,
+    segments: usize,
+    duty: f32,
+    width: f32,
+    tone: Color,
+) -> El {
+    let center = size * 0.5;
+    let step = TAU / segments as f32;
+    let dash = step * duty;
+    let r_ctrl = radius / (dash * 0.5).cos();
+    let mut path = Path::new();
+    for i in 0..segments {
+        let a0 = i as f32 * step;
+        let a1 = a0 + dash;
+        let am = a0 + dash * 0.5;
+        let p0 = [center + radius * a0.cos(), center + radius * a0.sin()];
+        let p1 = [center + radius * a1.cos(), center + radius * a1.sin()];
+        let ctrl = [center + r_ctrl * am.cos(), center + r_ctrl * am.sin()];
+        path = path.move_to(p0).quad_to(ctrl, p1);
+    }
+    canvas(Shape::new().stroke_path(&path, width, LineCap::Round, tone))
+        .a11y_hidden()
+        .absolute(0.0, 0.0)
+        .size(size, size)
+}
+
+fn launcher_accent_color(target: LauncherHover) -> u32 {
+    match target {
+        LauncherHover::Agent(Agent::Antigravity) => 0x5b9bff,
+        LauncherHover::Agent(Agent::Codex) => 0xe6eef8,
+        LauncherHover::Agent(Agent::Claude) => 0xd97757,
+        LauncherHover::Agent(Agent::OpenCode) => 0xcbd5e1,
+        LauncherHover::Agent(Agent::Kimi) => 0x3694ff,
+        LauncherHover::Shell => ACCENT_BRIGHT,
+    }
+}
+
+const LAUNCHER_WHEEL_SIZE: f32 = 284.0;
+const PROJECT_ADD_BTN_HEIGHT: f32 = 24.0;
+
+fn terminal_launcher_overlay(state: &State, launcher: &TerminalLauncher) -> El {
+    let project_name = state
+        .catalog
+        .projects
+        .get(launcher.project)
+        .map(Project::name)
+        .unwrap_or_else(|| "当前项目".into());
+    let anchor_key = format!("new-terminal-{}", launcher.project);
+    let label = match launcher.selected_agent {
+        Some(agent) => format!("选择 {} 启动账号", agent.label()),
+        None => format!("在 {project_name} 新建终端"),
+    };
+    let anchor_gap = match launcher.selected_agent {
+        None => -(LAUNCHER_WHEEL_SIZE * 0.5 + PROJECT_ADD_BTN_HEIGHT * 0.5),
+        Some(_) => -(120.0 + PROJECT_ADD_BTN_HEIGHT * 0.5),
+    };
+    let body = match launcher.selected_agent {
+        Some(agent) => terminal_launcher_account_card(state, launcher, agent, &project_name),
+        None => terminal_launcher_wheel(state, launcher, &project_name),
+    };
+    col()
+        .key("terminal-launcher-overlay")
+        .role("dialog")
+        .label(label)
+        .anchored(anchor_key, Side::Bottom, Align::Center, anchor_gap)
+        .anchored_round()
+        .raise()
+        .modal_tx(true, State::close_terminal_launcher)
+        .on_hover_change(State::set_launcher_pointer_inside)
+        .hover_delays(Duration::ZERO, LAUNCHER_LEAVE_DELAY)
+        .motion_intent(MotionIntent::OVERSHOOT)
+        .transition(
+            Transition::scale(0.52)
+                .allow_small_scale()
+                .combined(Transition::opacity())
+                .springs(LAUNCHER_WHEEL_SPRINGS),
+        )
+        .center()
+        .child(body)
+}
+
+fn terminal_launcher_wheel(state: &State, launcher: &TerminalLauncher, project_name: &str) -> El {
+    const WHEEL_SIZE: f32 = LAUNCHER_WHEEL_SIZE;
+    const WHEEL_CENTER: f32 = WHEEL_SIZE * 0.5;
+    const ORBIT_RADIUS: f32 = 96.0;
+    const HUB_SIZE: f32 = 108.0;
+    const NODE_SIZE: f32 = 50.0;
+
+    let total = launcher.agents.len() + 1;
+    let slot_geometry = |index: usize| {
+        let angle = -FRAC_PI_2 + (index as f32) * TAU / (total as f32);
+        let dx = ORBIT_RADIUS * angle.cos();
+        let dy = ORBIT_RADIUS * angle.sin();
+        let left = WHEEL_CENTER + dx - NODE_SIZE * 0.5;
+        let top = WHEEL_CENTER + dy - NODE_SIZE * 0.5;
+        let norm = [0.5 + dx / WHEEL_SIZE, 0.5 + dy / WHEEL_SIZE];
+        (left, top, dx, dy, norm)
+    };
+
+    let hovered_glow = launcher.hovered.map(|target| {
+        let slot_index = match target {
+            LauncherHover::Agent(agent) => launcher
+                .agents
+                .iter()
+                .position(|&candidate| candidate == agent),
+            LauncherHover::Shell => Some(launcher.agents.len()),
+        };
+        let norm = slot_index.map_or([0.5, 0.5], |idx| slot_geometry(idx).4);
+        (launcher_accent_color(target), norm)
+    });
+
+    let agent_nodes = launcher.agents.iter().enumerate().map(|(index, &agent)| {
+        let (left, top, dx, dy, _) = slot_geometry(index);
+        let target = LauncherHover::Agent(agent);
+        let is_hovered = launcher.hovered == Some(target);
+        let brand = launcher_accent_color(target);
+        let account_count = launcher.accounts_for(agent).len();
+        let multi = account_count > 1;
+        let help = if multi {
+            format!(
+                "{}（{} 个本地账号，点击选择）",
+                agent.label(),
+                account_count
+            )
+        } else {
+            format!("启动 {}", agent.label())
+        };
+        let petal_transition = Transition::offset(-dx * 0.72, -dy * 0.72)
+            .combined(Transition::scale(0.5).allow_small_scale())
+            .combined(Transition::opacity())
+            .springs(LAUNCHER_PETAL_SPRINGS);
+        let mut node = el()
+            .key(format!("launcher-agent-{}", agent.history_key()))
+            .role("button")
+            .label(agent.label())
+            .help(help)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .absolute(left, top)
+            .size(NODE_SIZE, NODE_SIZE)
+            .center()
+            .radius(NODE_SIZE * 0.5)
+            .motion(LAUNCHER_COLOR_SPRING)
+            .scale(if is_hovered { 1.07 } else { 1.0 })
+            .scale_motion(Spring::new(0.22, 0.72))
+            .fill(if is_hovered {
+                color(HOVER)
+            } else {
+                color(RAISED)
+            })
+            .hover(color(HOVER))
+            .border(
+                if is_hovered { 1.5 } else { 1.0 },
+                if is_hovered {
+                    color_alpha(brand, 0.88)
+                } else if multi {
+                    color_alpha(ACCOUNT_TONE, 0.40)
+                } else {
+                    color(LINE_STRONG)
+                },
+            )
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: if is_hovered { 16.0 } else { 8.0 },
+                spread: if is_hovered { 1.0 } else { 0.0 },
+                color: if is_hovered {
+                    color_alpha(brand, 0.36)
+                } else {
+                    Color::TRANSPARENT
+                },
+                inset: false,
+            })
+            .shadow(4.0, 14.0, color_alpha(0x000000, 0.45))
+            .motion_intent(MotionIntent::OVERSHOOT)
+            .transition(petal_transition)
+            .enter_delay(index as f32 * 0.022)
+            .child(session_icon(state, Some(agent), 24.0))
+            .on_hover_change(move |state: &mut State, inside, _| {
+                state.set_launcher_hover(target, inside);
+            })
+            .on_press_tx(move |state: &mut State, tx| state.select_launcher_agent(agent, tx));
+        if multi {
+            node = node.child(
+                el().key(format!("launcher-agent-multi-{}", agent.history_key()))
+                    .a11y_hidden()
+                    .absolute(NODE_SIZE - 17.0, NODE_SIZE - 17.0)
+                    .size(18.0, 18.0)
+                    .center()
+                    .radius(9.0)
+                    .fill(color(ACCOUNT_BG))
+                    .border(1.0, color_alpha(ACCOUNT_TONE, 0.75))
+                    .child(
+                        text(account_count.to_string())
+                            .font(TextStyle::new(9.5, 700.0).mono())
+                            .color(color(ACCOUNT_TONE)),
+                    ),
+            );
+        }
+        node
+    });
+
+    let shell_index = launcher.agents.len();
+    let (shell_left, shell_top, shell_dx, shell_dy, _) = slot_geometry(shell_index);
+    let shell_hovered = launcher.hovered == Some(LauncherHover::Shell);
+    let shell_brand = launcher_accent_color(LauncherHover::Shell);
+    let shell_transition = Transition::offset(-shell_dx * 0.72, -shell_dy * 0.72)
+        .combined(Transition::scale(0.5).allow_small_scale())
+        .combined(Transition::opacity())
+        .springs(LAUNCHER_PETAL_SPRINGS);
+    let shell_node = el()
+        .key("launcher-shell")
+        .role("button")
+        .label("PowerShell 终端")
+        .help("启动普通 PowerShell 终端")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .absolute(shell_left, shell_top)
+        .size(NODE_SIZE, NODE_SIZE)
+        .center()
+        .radius(NODE_SIZE * 0.5)
+        .motion(LAUNCHER_COLOR_SPRING)
+        .scale(if shell_hovered { 1.07 } else { 1.0 })
+        .scale_motion(Spring::new(0.22, 0.72))
+        .fill(if shell_hovered {
+            color(HOVER)
+        } else {
+            color_alpha(CANVAS, 0.94)
+        })
+        .hover(color(HOVER))
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: if shell_hovered { 16.0 } else { 8.0 },
+            spread: if shell_hovered { 1.0 } else { 0.0 },
+            color: if shell_hovered {
+                color_alpha(shell_brand, 0.34)
+            } else {
+                Color::TRANSPARENT
+            },
+            inset: false,
+        })
+        .shadow(4.0, 14.0, color_alpha(0x000000, 0.45))
+        .motion_intent(MotionIntent::OVERSHOOT)
+        .transition(shell_transition)
+        .enter_delay(shell_index as f32 * 0.022)
+        .child(dashed_circle(
+            NODE_SIZE,
+            NODE_SIZE * 0.5 - 1.5,
+            14,
+            0.52,
+            1.2,
+            if shell_hovered {
+                color_alpha(shell_brand, 0.72)
+            } else {
+                color_alpha(0xffffff, 0.24)
+            },
+        ))
+        .child(terminal_mark(if shell_hovered {
+            FOREGROUND
+        } else {
+            SECONDARY
+        }))
+        .on_hover_change(|state: &mut State, inside, _| {
+            state.set_launcher_hover(LauncherHover::Shell, inside);
+        })
+        .on_press_tx(State::launch_launcher_shell);
+
+    let hub_offset = (WHEEL_SIZE - HUB_SIZE) * 0.5;
+    let hub_rim = hovered_glow.map_or_else(
+        || color_alpha(0xffffff, 0.12),
+        |(tone, _)| color_alpha(tone, 0.36),
+    );
+    let hub = col()
+        .key("launcher-hub")
+        .absolute(hub_offset, hub_offset)
+        .size(HUB_SIZE, HUB_SIZE)
+        .px(10.0)
+        .gap(7.0)
+        .center()
+        .radius(HUB_SIZE * 0.5)
+        .motion(LAUNCHER_COLOR_SPRING)
+        .fill(color_alpha(CANVAS, 0.96))
+        .border(1.0, hub_rim)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 8.0,
+            spread: 0.0,
+            color: color_alpha(0x000000, 0.55),
+            inset: true,
+        })
+        .transition(
+            Transition::scale(0.62)
+                .allow_small_scale()
+                .combined(Transition::opacity())
+                .springs(LAUNCHER_WHEEL_SPRINGS),
+        )
+        .child(
+            label(project_name, 12.5, 620.0, FOREGROUND)
+                .max_w(HUB_SIZE - 22.0)
+                .truncate()
+                .help_when_truncated(project_name.to_owned()),
+        )
+        .child(
+            el().key("launcher-close")
+                .role("button")
+                .label("关闭新建终端菜单")
+                .help("关闭（Esc）")
+                .focusable(true)
+                .autofocus()
+                .cursor(Cursor::Pointer)
+                .size(26.0, 26.0)
+                .center()
+                .radius(13.0)
+                .fill(color(RAISED))
+                .hover(color(HOVER))
+                .border(1.0, color(LINE_STRONG))
+                .child(
+                    icon(&LAUNCHER_CLOSE_ICON, 12.0)
+                        .color(color(SECONDARY))
+                        .a11y_hidden(),
+                )
+                .on_press_tx(State::close_terminal_launcher),
+        );
+
+    let (summary, summary_tone, summary_border) = match launcher.hovered {
+        Some(LauncherHover::Agent(agent)) => {
+            let tone = launcher_accent_color(LauncherHover::Agent(agent));
+            let count = launcher.accounts_for(agent).len();
+            let text = if count > 1 {
+                format!("{} · {} 个本地账号", agent.label(), count)
+            } else {
+                format!("{} · 点击启动", agent.label())
+            };
+            (text, FOREGROUND, color_alpha(tone, 0.45))
+        }
+        Some(LauncherHover::Shell) => (
+            "PowerShell 终端 · 点击启动".to_owned(),
+            FOREGROUND,
+            color_alpha(shell_brand, 0.45),
+        ),
+        None if launcher.agents.is_empty() => (
+            "未检测到已安装的 Agent CLI · 点击 >_ 启动 PowerShell".to_owned(),
+            MUTED,
+            color(LINE),
+        ),
+        None => (
+            format!("已检测到 {} 个 Agent CLI · 移出关闭", launcher.agents.len()),
+            MUTED,
+            color(LINE),
+        ),
+    };
+
+    let (
+        border_width,
+        border_top,
+        border_bottom,
+        halo_inner,
+        halo_outer,
+        halo_inset,
+        orbit_color,
+        scatter_center,
+        scatter_stops,
+    ) = match hovered_glow {
+        Some((tone, norm)) => (
+            1.75,
+            color_alpha(tone, 0.88),
+            color_alpha(tone, 0.42),
+            color_alpha(tone, 0.44),
+            color_alpha(tone, 0.24),
+            color_alpha(tone, 0.28),
+            color_alpha(tone, 0.36),
+            norm,
+            [
+                (0.0, color_alpha(tone, 0.26)),
+                (0.48, color_alpha(tone, 0.10)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        ),
+        None => (
+            1.0,
+            color_alpha(0xffffff, 0.18),
+            color_alpha(LINE_STRONG, 0.55),
+            Color::TRANSPARENT,
+            Color::TRANSPARENT,
+            Color::TRANSPARENT,
+            color_alpha(0xffffff, 0.14),
+            [0.5, 0.5],
+            [
+                (0.0, Color::TRANSPARENT),
+                (0.48, Color::TRANSPARENT),
+                (1.0, Color::TRANSPARENT),
+            ],
+        ),
+    };
+
+    col()
+        .key("terminal-launcher-dialog")
+        .center()
+        .gap(10.0)
+        .child(
+            el().key("terminal-launcher-wheel")
+                .size(WHEEL_SIZE, WHEEL_SIZE)
+                .radius(WHEEL_SIZE * 0.5)
+                .motion(LAUNCHER_COLOR_SPRING)
+                .backdrop_blur(14.0)
+                .fill(color_alpha(MODAL_BG, 0.95))
+                .radial_gradient(scatter_center, WHEEL_SIZE * 0.68, scatter_stops)
+                .border_gradient(border_width, border_top, border_bottom)
+                .box_shadow(Shadow {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 18.0,
+                    spread: 1.5,
+                    color: halo_inner,
+                    inset: false,
+                })
+                .box_shadow(Shadow {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 44.0,
+                    spread: 5.0,
+                    color: halo_outer,
+                    inset: false,
+                })
+                .box_shadow(Shadow {
+                    x: 0.0,
+                    y: 0.0,
+                    blur: 24.0,
+                    spread: 0.0,
+                    color: halo_inset,
+                    inset: true,
+                })
+                .box_shadow(Shadow {
+                    x: 0.0,
+                    y: 14.0,
+                    blur: 36.0,
+                    spread: 0.0,
+                    color: color_alpha(0x000000, 0.68),
+                    inset: false,
+                })
+                .child(dashed_circle(
+                    WHEEL_SIZE,
+                    ORBIT_RADIUS,
+                    36,
+                    0.48,
+                    1.15,
+                    orbit_color,
+                ))
+                .child(hub)
+                .children(agent_nodes)
+                .child(shell_node),
+        )
+        .child(
+            row()
+                .key("launcher-summary")
+                .h(24.0)
+                .px(11.0)
+                .center()
+                .radius(12.0)
+                .motion(LAUNCHER_COLOR_SPRING)
+                .fill(color_alpha(MODAL_BG, 0.94))
+                .border(1.0, summary_border)
+                .shadow(4.0, 14.0, color_alpha(0x000000, 0.42))
+                .child(label(summary, 11.0, 480.0, summary_tone)),
+        )
+}
+
+fn terminal_launcher_account_card(
+    state: &State,
+    launcher: &TerminalLauncher,
+    agent: Agent,
+    project_name: &str,
+) -> El {
+    let accounts = launcher.accounts_for(agent);
+    let brand = launcher_accent_color(LauncherHover::Agent(agent));
+    col()
+        .key("terminal-launcher-accounts")
+        .w(340.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(14.0)
+        .continuous_corners()
+        .motion(LAUNCHER_COLOR_SPRING)
+        .backdrop_blur(14.0)
+        .fill(color_alpha(MODAL_BG, 0.96))
+        .radial_gradient(
+            [0.2, 0.0],
+            220.0,
+            [
+                (0.0, color_alpha(brand, 0.14)),
+                (0.6, color_alpha(brand, 0.04)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        )
+        .border_gradient(1.5, color_alpha(brand, 0.62), color_alpha(brand, 0.24))
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 22.0,
+            spread: 1.0,
+            color: color_alpha(brand, 0.22),
+            inset: false,
+        })
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 16.0,
+            blur: 40.0,
+            spread: 0.0,
+            color: color_alpha(0x000000, 0.68),
+            inset: false,
+        })
+        .transition(
+            Transition::scale(0.92)
+                .combined(Transition::opacity())
+                .springs(LAUNCHER_WHEEL_SPRINGS),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().key("launcher-back")
+                        .role("button")
+                        .label("返回选择 Agent")
+                        .help("返回")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(26.0, 26.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(color(RAISED))
+                        .hover(color(HOVER))
+                        .border(1.0, color(LINE))
+                        .child(
+                            icon(&LAUNCHER_BACK_ICON, 13.0)
+                                .color(color(SECONDARY))
+                                .a11y_hidden(),
+                        )
+                        .on_press(State::back_to_launcher_agents),
+                )
+                .child(
+                    el().size(24.0, 24.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(color(CANVAS))
+                        .border(1.0, color(LINE))
+                        .a11y_hidden()
+                        .child(session_icon(state, Some(agent), 15.0)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(label(
+                            format!("{} · 选择账号", agent.label()),
+                            13.0,
+                            640.0,
+                            FOREGROUND,
+                        ))
+                        .child(
+                            label(project_name, 11.0, 450.0, MUTED)
+                                .truncate()
+                                .help_when_truncated(project_name.to_owned()),
+                        ),
+                )
+                .child(
+                    el().key("launcher-close")
+                        .role("button")
+                        .label("关闭新建终端菜单")
+                        .help("关闭（Esc）")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(26.0, 26.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(color(RAISED))
+                        .hover(color(HOVER))
+                        .border(1.0, color(LINE))
+                        .child(
+                            icon(&LAUNCHER_CLOSE_ICON, 12.0)
+                                .color(color(SECONDARY))
+                                .a11y_hidden(),
+                        )
+                        .on_press_tx(State::close_terminal_launcher),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .max_h(360.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .children(accounts.iter().enumerate().map(|(idx, account)| {
+                            terminal_launcher_account_row(agent, account, idx == 0)
+                        })),
+                ),
+        )
+}
+
+fn terminal_launcher_account_row(agent: Agent, account: &AgentAccount, autofocus: bool) -> El {
+    let config_dir = account.config_dir.clone();
+    let full_path_help = account
+        .config_dir
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| format!("使用默认配置目录 ({})", account.path_hint));
+    let path_hint = account.path_hint.clone();
+    let is_named = account.badge.is_some();
+    let badge_text = account.badge.clone().unwrap_or_else(|| "默".into());
+    let badge_style = if is_named && badge_text.is_ascii() {
+        TextStyle::new(11.0, 680.0).mono()
+    } else {
+        TextStyle::new(11.0, 600.0)
+    };
+    let mut item = row()
+        .key(format!("launcher-account-{}", account.id))
+        .role("button")
+        .label(format!("使用 {} 启动 {}", account.label, agent.label()))
+        .help(full_path_help)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(46.0)
+        .px(10.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .continuous_corners()
+        .fill(color(RAISED))
+        .hover(color(HOVER))
+        .border(1.0, color(LINE))
+        .child(
+            el().size(26.0, 26.0)
+                .center()
+                .radius(7.0)
+                .fill(if is_named {
+                    color(ACCOUNT_BG)
+                } else {
+                    color(CANVAS)
+                })
+                .border(
+                    1.0,
+                    if is_named {
+                        color_alpha(ACCOUNT_TONE, 0.50)
+                    } else {
+                        color(LINE_STRONG)
+                    },
+                )
+                .a11y_hidden()
+                .child(text(badge_text).font(badge_style).color(if is_named {
+                    color(ACCOUNT_TONE)
+                } else {
+                    color(SECONDARY)
+                })),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(label(account.label.clone(), 12.5, 560.0, FOREGROUND).truncate())
+                .child(
+                    text(path_hint)
+                        .font(TextStyle::new(10.5, 400.0).mono())
+                        .color(color(MUTED))
+                        .min_w(0.0)
+                        .truncate_middle(),
+                ),
+        )
+        .child(if let Some(tag) = &account.tag {
+            row()
+                .shrink()
+                .min_w(0.0)
+                .max_w(116.0)
+                .h(18.0)
+                .px(6.0)
+                .gap(4.0)
+                .center_y()
+                .radius(4.0)
+                .fill(color_alpha(ACCOUNT_TONE, 0.13))
+                .border(1.0, color_alpha(ACCOUNT_TONE, 0.30))
+                .child(
+                    el().size(4.5, 4.5)
+                        .radius(2.25)
+                        .fill(color(ACCOUNT_TONE))
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(tag.clone())
+                        .font(TextStyle::new(10.0, 550.0).mono())
+                        .color(color(ACCOUNT_TONE))
+                        .min_w(0.0)
+                        .truncate(),
+                )
+        } else {
+            row()
+                .h(18.0)
+                .px(6.0)
+                .center()
+                .radius(4.0)
+                .fill(color_alpha(0xffffff, 0.04))
+                .border(1.0, color(LINE))
+                .child(
+                    text("default")
+                        .font(TextStyle::new(10.0, 500.0).mono())
+                        .color(color(SUBTLE)),
+                )
+        })
+        .on_press_tx(move |state: &mut State, tx| {
+            state.launch_launcher_account(agent, config_dir.clone(), tx);
+        });
+    if autofocus {
+        item = item.autofocus();
+    }
+    item
+}
+
+fn quit_workbench_confirmation(state: &State) -> El {
+    let active = state.active_session_count();
+    let detail = if active > 0 {
+        format!(
+            "当前仍有 {active} 个运行中的终端。最小化到托盘可保持后台运行，完全退出将结束工作台及所有终端。"
+        )
+    } else {
+        "最小化到托盘可随时从系统托盘图标唤回，完全退出将关闭工作台。".to_owned()
+    };
+    let dismiss = |state: &mut State, tx: &mut Tx| {
+        state.quit_dialog = false;
+        tx.instant();
+    };
+    col()
+        .key("quit-workbench-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(color_alpha(0x050608, 0.72))
+        .child(
+            col()
+                .key("quit-workbench-dialog")
+                .role("alertdialog")
+                .label("退出 Agent Workbench？")
+                .modal_tx(false, dismiss)
+                .w(420.0)
+                .padding(20.0)
+                .gap(14.0)
+                .radius(14.0)
+                .continuous_corners()
+                .backdrop_blur(12.0)
+                .fill(color_alpha(MODAL_BG, 0.96))
+                .border_gradient(
+                    1.0,
+                    color_alpha(0xffffff, 0.16),
+                    color_alpha(LINE_STRONG, 0.50),
+                )
+                .shadow(14.0, 36.0, color_alpha(0x000000, 0.65))
+                .child(label("退出 Agent Workbench？", 16.0, 640.0, FOREGROUND).wrap())
+                .child(label(detail, 13.0, 400.0, MUTED).wrap_anywhere())
+                .child(
+                    row()
+                        .w_full()
+                        .justify_end()
+                        .gap(8.0)
+                        .child(
+                            button(
+                                "quit-minimize-tray",
+                                "最小化到托盘",
+                                true,
+                                |state, tx| {
+                                    state.minimize_to_tray(tx);
+                                },
+                            )
+                            .autofocus(),
+                        )
+                        .child(
+                            button("quit-confirm-exit", "完全退出", false, |state, tx| {
+                                state.quit_dialog = false;
+                                tx.quit();
+                            })
+                            .fill(color(CLOSE_FILL))
+                            .hover(color(CLOSE_HOVER))
+                            .border(1.0, color_alpha(DANGER, 0.42)),
+                        ),
+                ),
+        )
 }
 
 fn destructive_confirmation(
@@ -1764,7 +3079,7 @@ fn destructive_confirmation(
         .w_full()
         .h_full()
         .center()
-        .fill(color_alpha(INK, 0.64))
+        .fill(color_alpha(0x050608, 0.72))
         .child(
             col()
                 .key(format!("{key}-dialog"))
@@ -1772,16 +3087,20 @@ fn destructive_confirmation(
                 .label(title.clone())
                 .modal_tx(false, dismiss)
                 .w(400.0)
-                .padding(24.0)
-                .gap(16.0)
-                .radius(20.0)
+                .padding(20.0)
+                .gap(14.0)
+                .radius(14.0)
                 .continuous_corners()
-                .backdrop_blur(14.0)
-                .fill(color_alpha(SURFACE, 0.86))
-                .border_gradient(1.0, color_alpha(0xf5f5f7, 0.22), color_alpha(LINE, 0.35))
-                .shadow(12.0, 32.0, color_alpha(0x000000, 0.50))
-                .child(label(title, 18.0, 660.0, FOREGROUND).wrap())
-                .child(label(detail, 14.0, 400.0, MUTED).wrap_anywhere())
+                .backdrop_blur(12.0)
+                .fill(color_alpha(MODAL_BG, 0.96))
+                .border_gradient(
+                    1.0,
+                    color_alpha(0xffffff, 0.16),
+                    color_alpha(LINE_STRONG, 0.50),
+                )
+                .shadow(14.0, 36.0, color_alpha(0x000000, 0.65))
+                .child(label(title, 16.0, 640.0, FOREGROUND).wrap())
+                .child(label(detail, 13.0, 400.0, MUTED).wrap_anywhere())
                 .child(
                     row()
                         .w_full()
@@ -1792,7 +3111,7 @@ fn destructive_confirmation(
                             button(format!("{key}-confirm"), action, false, confirm)
                                 .fill(color(CLOSE_FILL))
                                 .hover(color(CLOSE_HOVER))
-                                .border(1.0, color_alpha(DANGER, 0.35)),
+                                .border(1.0, color_alpha(DANGER, 0.42)),
                         ),
                 ),
         )
@@ -1811,7 +3130,7 @@ fn handover_overlay(
         .w_full()
         .h_full()
         .center()
-        .fill(color_alpha(INK, 0.64))
+        .fill(color_alpha(0x050608, 0.72))
         .child(
             contents
                 .key(format!("{key}-dialog"))
@@ -1819,13 +3138,18 @@ fn handover_overlay(
                 .label(title)
                 .modal_tx(false, dismiss)
                 .w(width)
-                .padding(22.0)
+                .padding(20.0)
                 .gap(14.0)
-                .radius(16.0)
+                .radius(14.0)
                 .continuous_corners()
-                .fill(color(SURFACE))
-                .border(1.0, color_alpha(COMPLETE, 0.34))
-                .shadow(12.0, 32.0, color_alpha(0, 0.5)),
+                .backdrop_blur(12.0)
+                .fill(color_alpha(MODAL_BG, 0.96))
+                .border_gradient(
+                    1.0,
+                    color_alpha(0xffffff, 0.16),
+                    color_alpha(LINE_STRONG, 0.50),
+                )
+                .shadow(14.0, 36.0, color_alpha(0x000000, 0.65)),
         )
 }
 
@@ -1836,34 +3160,32 @@ fn handover_dialog(state: &State, dialog: &HandoverDialog) -> El {
         dialog.source_session_id
     );
     let content = col()
-        .child(col().gap(5.0)
-            .child(label("交接至新会话", 17.0, 650.0, FOREGROUND))
-            .child(label(source.clone(), 12.5, 400.0, MUTED).truncate().help_when_truncated(source)))
-        .child(col().w_full().padding(12.0).radius(10.0)
-            .fill(color_alpha(COMPLETE, 0.06)).border(1.0, color_alpha(COMPLETE, 0.24))
+        .child(col().gap(4.0)
+            .child(label("交接至新会话", 16.0, 640.0, FOREGROUND))
+            .child(label(source.clone(), 12.0, 400.0, MUTED).truncate().help_when_truncated(source)))
+        .child(col().w_full().padding(11.0).radius(8.0)
+            .fill(color_alpha(ACCENT, 0.025)).border(1.0, color_alpha(ACCENT, 0.18))
             .child(label(
                 "自动向当前会话提炼「目标 / 已验证决策 / 精确路径」并叠加客观 Git 变更生成交接文档，完成后自动打开新会话并仅投递 1 行读取引导（终端不刷屏，顶部可随时打开交接文档）。",
-                12.5, 400.0, MUTED,
+                12.0, 400.0, MUTED,
             ).wrap()))
-        .child(col().gap(8.0)
-            .child(label("目标 Agent（默认沿用当前，也可跨 Agent 接棒）", 12.5, 400.0, MUTED).wrap())
-            .child(row().w_full().gap(3.0).children(Agent::ALL.map(|agent| {
+        .child(col().gap(7.0)
+            .child(label("目标 Agent（默认沿用当前，也可跨 Agent 接棒）", 12.0, 400.0, MUTED).wrap())
+            .child(row().w_full().gap(4.0).children(Agent::ALL.map(|agent| {
                 handover_target_button(state, agent, dialog.target_agent == agent)
             }))))
-        .child(col().gap(8.0)
-            .child(label("下一阶段目标（选填）", 12.5, 400.0, MUTED))
-            .child(row().w_full().h(36.0).px(10.0).center_y()
-                .radius(8.0).fill(color(RAISED)).border(1.0, color(LINE))
+        .child(col().gap(7.0)
+            .child(label("下一阶段目标（选填）", 12.0, 400.0, MUTED))
+            .child(row().w_full().h(34.0).px(10.0).center_y()
+                .radius(7.0).fill(color(CANVAS)).border(1.0, color(LINE_STRONG))
                 .child(text_input(&dialog.next_goal, TextStyle::new(12.5, 400.0))
                     .key("handover-next-goal").label("下一阶段目标").grow(1.0).min_w(0.0)
                     .py(4.0).color(color(FOREGROUND))
-                    .placeholder("例如：进入编码阶段，或补齐跨平台回归测试", color(MUTED))
+                    .placeholder("例如：进入编码阶段，或补齐跨平台回归测试", color(SUBTLE))
                     .on_edit(|state: &mut State| &mut state.handover_dialog.as_mut().expect("handover dialog is open").next_goal))))
         .child(row().w_full().justify_end().gap(8.0)
             .child(button("handover-dialog-cancel", "取消", false, dismiss_handover_dialog))
-            .child(button("handover-confirm", "交接至新会话", true, State::confirm_handover)
-                .fill(color_alpha(COMPLETE, 0.20)).hover(color_alpha(COMPLETE, 0.28))
-                .border(1.0, color_alpha(COMPLETE, 0.65))));
+            .child(button("handover-confirm", "交接至新会话", true, State::confirm_handover)));
     handover_overlay(
         "handover",
         "交接至新会话",
@@ -1875,16 +3197,16 @@ fn handover_dialog(state: &State, dialog: &HandoverDialog) -> El {
 
 fn handover_target_button(state: &State, agent: Agent, selected: bool) -> El {
     let (fill, border) = if selected {
-        (color_alpha(COMPLETE, 0.16), color_alpha(COMPLETE, 0.65))
+        (color_alpha(ACCENT, 0.065), color_alpha(ACCENT, 0.42))
     } else {
-        (color(RAISED), color(LINE))
+        (color(CANVAS), color(LINE))
     };
     let width = match agent {
-        Agent::Antigravity => 100.0,
-        Agent::Codex => 73.0,
-        Agent::Claude => 112.0,
-        Agent::OpenCode => 90.0,
-        Agent::Kimi => 88.0,
+        Agent::Antigravity => 98.0,
+        Agent::Codex => 74.0,
+        Agent::Claude => 108.0,
+        Agent::OpenCode => 88.0,
+        Agent::Kimi => 86.0,
     };
     row()
         .key(format!("handover-target-{}", agent.history_key()))
@@ -1892,28 +3214,37 @@ fn handover_target_button(state: &State, agent: Agent, selected: bool) -> El {
         .label(agent.label())
         .focusable(true)
         .focus_selected(selected)
-        .size(width, 32.0)
-        .px(3.0)
-        .gap(3.0)
+        .size(width, 34.0)
+        .px(4.0)
+        .gap(4.0)
         .center()
         .radius(7.0)
         .cursor(Cursor::Pointer)
         .fill(fill)
         .border(1.0, border)
-        .hover(color(HOVER))
+        .hover(if selected {
+            color_alpha(ACCENT, 0.20)
+        } else {
+            color(HOVER)
+        })
         .child(
-            el().size(16.0, 16.0).children(
+            el().size(15.0, 15.0).children(
                 state
                     .agent_icons
                     .as_ref()
-                    .map(|icons| icons.view(agent, 16.0)),
+                    .map(|icons| icons.view(agent, 15.0)),
             ),
         )
         .child(
-            label(agent.label(), 12.0, 450.0, FOREGROUND)
-                .min_w(0.0)
-                .truncate()
-                .help_when_truncated(agent.label()),
+            label(
+                agent.label(),
+                11.5,
+                if selected { 600.0 } else { 450.0 },
+                if selected { ACCENT_BRIGHT } else { SECONDARY },
+            )
+            .min_w(0.0)
+            .truncate()
+            .help_when_truncated(agent.label()),
         )
         .on_press_tx(move |state: &mut State, tx| {
             state.set_handover_target(agent);
@@ -1933,7 +3264,7 @@ fn handover_doc_viewer(state: &State, doc: &HandoverDocViewer) -> El {
     };
     let content = col()
         .h(440.0)
-        .child(label(doc.title.clone(), 17.0, 650.0, FOREGROUND))
+        .child(label(doc.title.clone(), 16.0, 640.0, FOREGROUND))
         .children(
             (!doc.path.as_os_str().is_empty()).then(|| path_label(doc.path.display().to_string())),
         )
@@ -1943,11 +3274,15 @@ fn handover_doc_viewer(state: &State, doc: &HandoverDocViewer) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
+                .padding(12.0)
+                .radius(8.0)
+                .fill(color(CANVAS))
+                .border(1.0, color(LINE))
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
                 .child(
-                    label(doc.content.clone(), 13.0, 400.0, FOREGROUND)
+                    label(doc.content.clone(), 12.5, 400.0, SECONDARY)
                         .w_full()
                         .wrap_anywhere()
                         .selectable(true),
@@ -1968,7 +3303,7 @@ fn handover_doc_viewer(state: &State, doc: &HandoverDocViewer) -> El {
                         }
                     },
                 ))
-                .child(button("handover-close-document", "关闭", false, close)),
+                .child(button("handover-close-document", "关闭", true, close)),
         );
     handover_overlay(
         "handover-document",
@@ -2057,49 +3392,30 @@ fn empty_panel(title: &str, subtitle: &str) -> El {
         .children((!subtitle.is_empty()).then(|| label(subtitle, 14.0, 400.0, MUTED).wrap()))
 }
 
-fn terminals(state: &State, project: usize) -> El {
+fn terminals(state: &State) -> El {
     let body = col().key("terminals").grow(1.0).w_full().min_h(0.0);
     let Some(selected) = state.selected_session() else {
         return body.child(empty_panel("暂无运行中的终端", ""));
     };
-    let project_sessions = state
-        .sessions
-        .iter()
-        .filter(|session| session.project == project);
-    let multiple = project_sessions.clone().nth(1).is_some();
-    let tabs = project_sessions.map(|session| terminal_tab(state, session, selected.id, multiple));
     let id = selected.id;
-    let exited = selected.process.is_none();
     let external = state.selected_session_external_target();
-    body.radius(12.0)
+    let command_count = selected.display.command_count();
+    let has_outline_data = command_count > 0 || selected.display.is_viewing_context();
+    let show_outline = has_outline_data && state.outline_visible();
+    body.radius(10.0)
         .continuous_corners()
-        .clip_rounded(12.0)
-        .fill(color(SURFACE))
-        .border(1.0, color_alpha(LINE, 0.42))
+        .clip_rounded(10.0)
+        .fill(color(CANVAS))
+        .border(1.0, color(LINE))
+        .children(external.map(|target| external_project_banner(state, target)))
         .child(
             row()
-                .w_full()
-                .h(40.0)
-                .px(10.0)
-                .gap(8.0)
+                .key("terminal-actions")
+                .self_end()
+                .pr(8.0)
+                .pt(4.0)
+                .gap(6.0)
                 .center_y()
-                .fill(color(RAISED))
-                .border_sides([0.0, 0.0, 1.0, 0.0], color_alpha(LINE, 0.28))
-                .child(
-                    row()
-                        .key("terminal-tabs")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .scroll_x()
-                        .child(row().gap(6.0).center_y().children(tabs)),
-                )
-                .children(exited.then(|| {
-                    label("进程已退出", 11.5, 450.0, MUTED)
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(6.0)
-                        .fill(color_alpha(SURFACE, 0.72))
-                }))
                 .children(selected.handover_doc.as_ref().map(|_| {
                     button(
                         "handover-open-document",
@@ -2107,19 +3423,76 @@ fn terminals(state: &State, project: usize) -> El {
                         false,
                         move |state, _| state.open_handover_doc(id),
                     )
-                    .h(28.0)
-                    .px(10.0)
+                    .h(26.0)
+                    .px(9.0)
+                }))
+                .children(
+                    (selected.display.is_viewing_context() && !show_outline).then(|| {
+                        button("toolbar-return-live", "返回实时", true, move |s, tx| {
+                            s.scroll(id, 0);
+                            tx.focus(crate::terminal_view::terminal_key(id), false);
+                            tx.instant();
+                        })
+                        .h(26.0)
+                        .px(9.0)
+                        .help("退出回看模式并返回实时终端输出")
+                    }),
+                )
+                .children(has_outline_data.then(|| {
+                    row()
+                        .key("toggle-command-outline")
+                        .role("button")
+                        .label("切换对话目录")
+                        .help("展开或收起右侧对话目录")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(26.0)
+                        .px(8.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(6.0)
+                        .continuous_corners()
+                        .fill(if show_outline {
+                            color_alpha(ACCENT, 0.065)
+                        } else {
+                            color(RAISED)
+                        })
+                        .hover(if show_outline {
+                            color_alpha(ACCENT, 0.115)
+                        } else {
+                            color(HOVER)
+                        })
+                        .border(
+                            1.0,
+                            if show_outline {
+                                color_alpha(ACCENT, 0.36)
+                            } else {
+                                color(LINE)
+                            },
+                        )
+                        .child(label(
+                            "目录",
+                            11.5,
+                            if show_outline { 560.0 } else { 460.0 },
+                            if show_outline {
+                                ACCENT_BRIGHT
+                            } else {
+                                SECONDARY
+                            },
+                        ))
+                        .child(count_chip(command_count.to_string(), show_outline, 500.0))
+                        .on_press(|s: &mut State| s.toggle_outline())
                 }))
                 .child(terminal_copy_button(selected)),
         )
-        .children(external.map(|target| external_project_banner(state, target)))
-        .child(terminal_view(
+        .child(terminal_view_with_outline(
             &selected.display,
-            id,
+            (id, show_outline),
             move |state: &mut State, bytes| state.input(id, bytes),
             move |state: &mut State, cols, rows| state.resize(id, cols, rows),
             move |state: &mut State, lines| state.scroll(id, lines),
             move |state: &mut State| state.terminal_display_mut(id),
+            move |state: &mut State, link, tx| state.open_terminal_link(id, link, tx),
         ))
 }
 
@@ -2148,8 +3521,8 @@ fn external_project_banner(state: &State, target: ExternalProjectTarget) -> El {
         .py(6.0)
         .gap(10.0)
         .center_y()
-        .fill(color_alpha(ACCENT, 0.12))
-        .border_sides([0.0, 0.0, 1.0, 0.0], color_alpha(ACCENT, 0.24))
+        .fill(color_alpha(ACCENT, 0.08))
+        .border_sides([0.0, 0.0, 1.0, 0.0], color_alpha(ACCENT, 0.20))
         .child(
             row()
                 .grow(1.0)
@@ -2157,13 +3530,13 @@ fn external_project_banner(state: &State, target: ExternalProjectTarget) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    el().size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(color(ACCENT))
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(color(ACCENT_BRIGHT))
                         .a11y_hidden(),
                 )
                 .child(
-                    label(summary.clone(), 12.5, 520.0, FOREGROUND)
+                    label(summary.clone(), 12.0, 520.0, FOREGROUND)
                         .min_w(0.0)
                         .max_w(if compact { 260.0 } else { 360.0 })
                         .truncate()
@@ -2175,133 +3548,132 @@ fn external_project_banner(state: &State, target: ExternalProjectTarget) -> El {
             button(
                 "switch-external-project",
                 action_label,
-                false,
+                true,
                 move |s, tx| s.switch_session_to_external_project(session_id, tx),
             )
-            .h(28.0)
-            .px(10.0)
+            .h(25.0)
+            .px(9.0)
             .help(action_help)
-            .fill(color(COPY_FILL))
-            .hover(color(COPY_HOVER))
-            .border(1.0, color_alpha(ACCENT, 0.36))
             .disabled(state.catalog_busy),
         )
 }
 
-fn session_name(session: &Session) -> &'static str {
-    session
-        .agent
-        .map_or("PowerShell", |(agent, _)| agent.label())
+fn session_agent(session: &Session) -> Option<Agent> {
+    session.agent.map(|(agent, _)| agent)
 }
 
-fn terminal_tab(state: &State, session: &Session, selected: u64, multiple: bool) -> El {
-    let id = session.id;
-    let active = id == selected;
-    let title = session_name(session);
-    let tab = row()
-        .h(28.0)
-        .gap(4.0)
-        .pr(4.0)
-        .center_y()
-        .hover_group()
-        .radius(7.0)
-        .continuous_corners();
-    let tab = if active {
-        tab.fill(color_alpha(ACCENT, 0.16))
-            .hover(color_alpha(ACCENT, 0.22))
-            .border(1.0, color_alpha(ACCENT, 0.36))
-    } else {
-        tab.fill(Color::TRANSPARENT).hover(color_alpha(HOVER, 0.72))
-    };
-    let symbol = session
-        .agent
-        .and_then(|(agent, _)| {
+fn session_title(agent: Option<Agent>, id: u64) -> String {
+    let name = agent.map_or("PowerShell", Agent::label);
+    format!("{name} · {id}")
+}
+
+fn session_icon(state: &State, agent: Option<Agent>, size: f32) -> El {
+    agent
+        .and_then(|agent| {
             state
                 .agent_icons
                 .as_ref()
-                .map(|icons| icons.view(agent, 20.0))
+                .map(|icons| icons.view(agent, size))
         })
-        .unwrap_or_else(|| terminal_mark(ACCENT));
-    let close_btn = el()
-        .key(format!("close-terminal-{id}"))
+        .unwrap_or_else(|| terminal_mark(MUTED))
+        .a11y_hidden()
+}
+
+fn close_terminal_button(id: u64, agent: Option<Agent>) -> El {
+    el().key(format!("close-terminal-{id}"))
         .role("button")
-        .label(format!("关闭 {title} {id}"))
+        .label(format!("关闭 {}", session_title(agent, id)))
         .help("关闭会话")
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .size(22.0, 22.0)
+        .size(20.0, 20.0)
         .center()
-        .radius(6.0)
+        .radius(4.0)
         .continuous_corners()
         .hover(color(CLOSE_HOVER))
+        .group_opacity(0.0, 1.0)
         .child(
             canvas(
                 Shape::new()
-                    .stroke([[3.0, 3.0], [9.0, 9.0]], 1.3, color(FOREGROUND))
-                    .stroke([[9.0, 3.0], [3.0, 9.0]], 1.3, color(FOREGROUND)),
+                    .stroke([[3.0, 3.0], [8.0, 8.0]], 1.25, color(MUTED))
+                    .stroke([[8.0, 3.0], [3.0, 8.0]], 1.25, color(MUTED)),
             )
-            .size(12.0, 12.0)
+            .size(11.0, 11.0)
             .a11y_hidden(),
         )
         .on_press_tx(move |state: &mut State, tx| {
             state.ask_close(id);
             tx.instant();
-        });
-    tab.child(
-        row()
-            .key(format!("terminal-tab-{id}"))
-            .role("button")
-            .label(format!("{title} {id}"))
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .h_full()
-            .pl(10.0)
-            .gap(6.0)
-            .center_y()
-            .child(symbol)
-            .child(label(
-                if multiple {
-                    format!("{title} · {id}")
-                } else {
-                    title.into()
-                },
-                12.5,
-                if active { 600.0 } else { 400.0 },
-                if active { FOREGROUND } else { MUTED },
-            ))
-            .children(session.process.as_ref().map(|_| {
-                agent_indicator(session.agent.map_or(Status::Ready, |(_, status)| status))
-            }))
-            .on_press_tx(move |s: &mut State, tx| s.select_session(id, tx)),
-    )
-    .child(if active {
-        close_btn
-    } else {
-        close_btn.group_opacity(0.0, 1.0)
-    })
+        })
 }
 
 fn terminal_copy_button(session: &Session) -> El {
-    let copy_label = if session.display.has_selection() {
+    let id = session.id;
+    let has_selection = session.display.has_selection();
+    let copy_label = if has_selection {
         "复制选中文字"
     } else {
         "复制屏幕"
     };
-    button("copy-terminal", copy_label, false, |s, tx| {
-        if let Some(session) = s.selected_session() {
-            tx.copy(
-                session
-                    .display
-                    .selected_text()
-                    .unwrap_or_else(|| session.display.text()),
-            );
+    button("copy-terminal", copy_label, has_selection, move |s, tx| {
+        if let Some(display) = s.terminal_display_mut(id) {
+            tx.copy(display.selected_text().unwrap_or_else(|| display.text()));
         }
     })
-    .h(28.0)
-    .px(10.0)
-    .fill(color(COPY_FILL))
-    .hover(color(COPY_HOVER))
-    .border(1.0, color_alpha(ACCENT, 0.36))
+    .h(26.0)
+    .px(9.0)
+}
+
+fn history_filter_pill(key: &str, title: &str, active: bool, target: Option<String>) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("筛选 {title}"))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .h(24.0)
+        .px(8.0)
+        .center()
+        .radius(6.0)
+        .continuous_corners()
+        .fill(if active {
+            color_alpha(ACCENT, 0.06)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if active {
+            color_alpha(ACCENT, 0.10)
+        } else {
+            color_alpha(0xffffff, 0.03)
+        })
+        .border(
+            1.0,
+            if active {
+                color_alpha(ACCENT, 0.34)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(label(
+            title,
+            11.5,
+            if active { 560.0 } else { 450.0 },
+            if active { ACCENT_BRIGHT } else { MUTED },
+        ))
+        .on_press(move |state: &mut State| {
+            state.history_agent_filter = target.clone();
+            state.history_page = 0;
+            let first = match &state.history {
+                History::Ready(snapshot) => snapshot.conversations.iter().position(|conv| {
+                    state
+                        .history_agent_filter
+                        .as_deref()
+                        .is_none_or(|agent| conv.agent == agent)
+                }),
+                _ => None,
+            };
+            state.select_history_conversation(first);
+        })
 }
 
 fn history(state: &State) -> El {
@@ -2312,10 +3684,23 @@ fn history(state: &State) -> El {
         "正在核验目标 Codex 账号…".to_owned()
     } else {
         let base = match &state.history {
-            History::Ready(snapshot) if snapshot.limited => {
-                format!("近期记录 · {} 个会话", snapshot.conversations.len())
+            History::Ready(snapshot) => {
+                let matched = snapshot
+                    .conversations
+                    .iter()
+                    .filter(|conv| {
+                        state
+                            .history_agent_filter
+                            .as_deref()
+                            .is_none_or(|agent| conv.agent == agent)
+                    })
+                    .count();
+                if snapshot.limited {
+                    format!("近期记录 · {matched} 个会话")
+                } else {
+                    format!("{matched} 个会话")
+                }
             }
-            History::Ready(snapshot) => format!("{} 个会话", snapshot.conversations.len()),
             _ => String::new(),
         };
         if matches!(recording, Some(RecordingStatus::Pending)) {
@@ -2342,25 +3727,57 @@ fn history(state: &State) -> El {
         }
         None => "",
     };
+    let filter_pills: Vec<El> = match &state.history {
+        History::Ready(snapshot) if !snapshot.conversations.is_empty() => {
+            let mut present = Vec::new();
+            for conv in &snapshot.conversations {
+                if !present
+                    .iter()
+                    .any(|existing: &String| existing == &conv.agent)
+                {
+                    present.push(conv.agent.clone());
+                }
+            }
+            if present.len() > 1 || state.history_agent_filter.is_some() {
+                let mut pills = Vec::with_capacity(present.len() + 1);
+                pills.push(history_filter_pill(
+                    "history-filter-all",
+                    "全部",
+                    state.history_agent_filter.is_none(),
+                    None,
+                ));
+                for agent_id in present {
+                    let title = history_agent(&agent_id).0.to_owned();
+                    let active = state.history_agent_filter.as_deref() == Some(agent_id.as_str());
+                    let key = format!("history-filter-{agent_id}");
+                    pills.push(history_filter_pill(&key, &title, active, Some(agent_id)));
+                }
+                pills
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
     col()
         .key("history")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .radius(12.0)
+        .radius(10.0)
         .continuous_corners()
-        .clip_rounded(12.0)
-        .fill(color(SURFACE))
-        .border(1.0, color_alpha(LINE, 0.42))
+        .clip_rounded(10.0)
+        .fill(color(CANVAS))
+        .border(1.0, color(LINE))
         .child(
             row()
                 .w_full()
-                .h(40.0)
-                .px(14.0)
-                .gap(10.0)
+                .h(38.0)
+                .px(12.0)
+                .gap(8.0)
                 .center_y()
-                .fill(color(RAISED))
-                .border_sides([0.0, 0.0, 1.0, 0.0], color_alpha(LINE, 0.28))
+                .fill(color(SIDEBAR))
+                .border_sides([0.0, 0.0, 1.0, 0.0], color(LINE))
                 .child(
                     label(
                         if count.is_empty() {
@@ -2368,34 +3785,59 @@ fn history(state: &State) -> El {
                         } else {
                             count
                         },
-                        12.5,
-                        500.0,
-                        MUTED,
+                        12.0,
+                        580.0,
+                        SECONDARY,
                     )
-                    .grow(1.0),
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
                 )
+                .child(if filter_pills.is_empty() {
+                    el().grow(1.0).min_w(0.0)
+                } else {
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            el().w(1.0)
+                                .h(12.0)
+                                .fill(color_alpha(0xffffff, 0.11))
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .scroll_x()
+                                .child(row().gap(4.0).center_y().children(filter_pills)),
+                        )
+                })
                 .child(
                     button("refresh-history", "刷新", false, |s, _| {
                         s.refresh_history()
                     })
-                    .h(28.0)
-                    .px(10.0),
+                    .h(26.0)
+                    .px(9.0),
                 ),
         )
         .children(recording_error.map(|error| {
             row()
                 .key("history-recording-error")
                 .w_full()
-                .px(20.0)
-                .py(10.0)
-                .gap(10.0)
+                .px(16.0)
+                .py(8.0)
+                .gap(8.0)
                 .center_y()
-                .fill(color_alpha(DANGER, 0.12))
+                .fill(color_alpha(DANGER, 0.10))
+                .border_sides([0.0, 0.0, 1.0, 0.0], color_alpha(DANGER, 0.24))
                 .child(
                     label(
                         format!("项目对话采集未就绪：{error}（修复后点击「刷新」重试）"),
                         12.0,
-                        400.0,
+                        450.0,
                         DANGER,
                     )
                     .w_full()
@@ -2447,22 +3889,32 @@ fn pager(
 
 fn history_body(state: &State, snapshot: &HistorySnapshot) -> El {
     let conversations = &snapshot.conversations;
+    let filtered = conversations.iter().enumerate().filter(|(_, conv)| {
+        state
+            .history_agent_filter
+            .as_deref()
+            .is_none_or(|agent| conv.agent == agent)
+    });
+    let count = if state.history_agent_filter.is_some() {
+        filtered.clone().count()
+    } else {
+        conversations.len()
+    };
     let offset = state.history_page * HISTORY_PAGE;
-    let rows = conversations
-        .iter()
-        .enumerate()
+    let rows = filtered
         .skip(offset)
         .take(HISTORY_PAGE)
         .map(|(index, conversation)| conversation_row(state, index, conversation));
     let list = col()
-        .w_frac(0.36)
-        .min_w(146.0)
-        .max_w(312.0)
+        .w_frac(0.34)
+        .min_w(168.0)
+        .max_w(300.0)
         .h_full()
         .min_h(0.0)
         .gap(8.0)
-        .padding(12.0)
+        .padding(8.0)
         .fill(color(SIDEBAR))
+        .border_sides([0.0, 1.0, 0.0, 0.0], color(LINE))
         .child(
             col()
                 .key("conversation-list")
@@ -2477,12 +3929,24 @@ fn history_body(state: &State, snapshot: &HistorySnapshot) -> El {
         .child(pager(
             "conversations",
             state.history_page,
-            conversations.len().div_ceil(HISTORY_PAGE),
+            count.div_ceil(HISTORY_PAGE),
             |s, page| {
                 s.history_page = page;
-                s.conversation = Some(page * HISTORY_PAGE);
-                s.message_page = 0;
-                s.message_detail = None;
+                let selected = match &s.history {
+                    History::Ready(snapshot) => snapshot
+                        .conversations
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, conv)| {
+                            s.history_agent_filter
+                                .as_deref()
+                                .is_none_or(|agent| conv.agent == agent)
+                        })
+                        .nth(page * HISTORY_PAGE)
+                        .map(|(index, _)| index),
+                    _ => None,
+                };
+                s.select_history_conversation(selected);
             },
         ));
     row().w_full().grow(1.0).min_h(0.0).child(list).child(
@@ -2491,7 +3955,11 @@ fn history_body(state: &State, snapshot: &HistorySnapshot) -> El {
             .and_then(|index| Some((index, conversations.get(index)?)))
         {
             Some((index, conversation)) => {
-                if let Some((message_index, page)) = state.message_detail
+                if let Some(error) = state.history_message_error.as_deref() {
+                    empty_panel("无法读取对话正文", error)
+                } else if !conversation.messages_loaded() {
+                    empty_panel("正在读取对话正文", "")
+                } else if let Some((message_index, page)) = state.message_detail
                     && let Some(message) = conversation.messages.get(message_index)
                 {
                     message_detail(index, message_index, message, page)
@@ -2513,27 +3981,28 @@ fn conversation_row(state: &State, index: usize, conversation: &Conversation) ->
     let item = row()
         .key(format!("conversation-row-{index}"))
         .w_full()
-        .h(60.0)
-        .px(12.0)
+        .h(54.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
         .hover_group()
-        .radius(12.0)
+        .radius(8.0)
         .continuous_corners();
     let item = if selected {
-        item.fill(color_alpha(ACCENT, 0.16))
-            .hover(color_alpha(ACCENT, 0.22))
-            .border(1.0, color_alpha(ACCENT, 0.36))
+        item.fill(color_alpha(ACCENT, 0.05))
+            .hover(color_alpha(ACCENT, 0.085))
+            .border(1.0, color_alpha(ACCENT, 0.28))
     } else {
         item.fill(Color::TRANSPARENT)
-            .hover(color_alpha(HOVER, 0.65))
+            .hover(color_alpha(0xffffff, 0.025))
     };
     let menu_btn = button(menu_key.clone(), "⋯", false, move |s, tx| {
         if s.project == project {
             conversation_menu(s, index, menu_key.clone().into(), tx);
         }
     })
-    .px(8.0)
+    .h(24.0)
+    .px(7.0)
     .label("会话操作")
     .fill(Color::TRANSPARENT)
     .border(0.0, Color::TRANSPARENT);
@@ -2555,35 +4024,46 @@ fn conversation_row(state: &State, index: usize, conversation: &Conversation) ->
             .gap(8.0)
             .center_y()
             .children(agent.and_then(|agent| {
-                state
-                    .agent_icons
-                    .as_ref()
-                    .map(|icons| icons.view(agent, 18.0))
+                state.agent_icons.as_ref().map(|icons| {
+                    el().size(22.0, 22.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(color(CANVAS))
+                        .border(1.0, color(LINE))
+                        .a11y_hidden()
+                        .child(icons.view(agent, 14.0))
+                })
             }))
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(4.0)
+                    .gap(3.0)
                     .child(
-                        label(title.clone(), 14.0, 600.0, FOREGROUND)
-                            .truncate()
-                            .help_when_truncated(title),
+                        label(
+                            title.clone(),
+                            12.5,
+                            if selected { 600.0 } else { 480.0 },
+                            if selected { FOREGROUND } else { SECONDARY },
+                        )
+                        .truncate()
+                        .help_when_truncated(title),
                     )
                     .child(
                         label(
-                            format!("{name} · {} 条消息", conversation.messages.len()),
-                            12.0,
+                            conversation.message_count().map_or_else(
+                                || name.to_owned(),
+                                |count| format!("{name} · {count} 条消息"),
+                            ),
+                            11.0,
                             400.0,
-                            MUTED,
+                            SUBTLE,
                         )
                         .truncate(),
                     ),
             )
             .on_press(move |s: &mut State| {
-                s.conversation = Some(index);
-                s.message_page = 0;
-                s.message_detail = None;
+                s.select_history_conversation(Some(index));
             }),
     )
     .child(if selected {
@@ -2626,9 +4106,7 @@ fn conversation_menu(state: &mut State, index: usize, anchor: PopupAnchor, tx: &
         .separator()
         .item(PopupItem::new("delete-conversation", "删除对话记录…").enabled(deletion.is_some()));
     if state.conversation != Some(index) {
-        state.conversation = Some(index);
-        state.message_page = 0;
-        state.message_detail = None;
+        state.select_history_conversation(Some(index));
     }
     tx.popup_menu(menu, anchor, move |state: &mut State, picked, tx| {
         if picked == Some("delete-conversation") {
@@ -2661,6 +4139,25 @@ fn conversation_menu(state: &mut State, index: usize, anchor: PopupAnchor, tx: &
             state.fork_history(request, profile);
         }
     });
+}
+
+fn meta_tag(content: impl Into<String>, tone: u32) -> El {
+    let text_str = content.into();
+    row()
+        .h(20.0)
+        .px(6.0)
+        .center_y()
+        .radius(4.0)
+        .fill(color_alpha(0xffffff, 0.04))
+        .border(1.0, color(LINE))
+        .child(
+            text(text_str.clone())
+                .font(TextStyle::new(11.0, 400.0).mono())
+                .color(color(tone))
+                .min_w(0.0)
+                .truncate_middle()
+                .help_when_truncated(text_str),
+        )
 }
 
 fn conversation_detail(
@@ -2701,16 +4198,24 @@ fn conversation_detail(
             col()
                 .key(format!("message-{}", message.seq))
                 .w_full()
-                .px(16.0)
+                .px(14.0)
                 .py(12.0)
-                .gap(8.0)
-                .radius(12.0)
+                .gap(7.0)
+                .radius(9.0)
                 .continuous_corners()
                 .fill(if is_user {
-                    color_alpha(ACCENT, 0.10)
+                    color_alpha(ACCENT, 0.025)
                 } else {
-                    color_alpha(RAISED, 0.52)
+                    color(SIDEBAR)
                 })
+                .border(
+                    1.0,
+                    if is_user {
+                        color_alpha(ACCENT, 0.20)
+                    } else {
+                        color(LINE)
+                    },
+                )
                 .child(
                     row()
                         .gap(8.0)
@@ -2718,9 +4223,9 @@ fn conversation_detail(
                         .justify_between()
                         .child(label(
                             role,
-                            12.0,
-                            640.0,
-                            if is_user { ACCENT } else { MUTED },
+                            11.5,
+                            600.0,
+                            if is_user { ACCENT_BRIGHT } else { MUTED },
                         ))
                         .children((preview.len() < message.text.len()).then(|| {
                             button(
@@ -2729,10 +4234,12 @@ fn conversation_detail(
                                 false,
                                 move |s, _| s.message_detail = Some((message_index, 0)),
                             )
+                            .h(22.0)
+                            .px(7.0)
                         })),
                 )
                 .child(
-                    label(preview, 14.0, 400.0, FOREGROUND)
+                    label(preview, 13.0, 400.0, SECONDARY)
                         .w_full()
                         .wrap_anywhere()
                         .selectable(true),
@@ -2744,62 +4251,90 @@ fn conversation_detail(
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .padding(16.0)
-        .gap(7.0)
-        .fill(color(SURFACE))
+        .fill(color(CANVAS))
         .child(
-            row()
+            col()
                 .w_full()
-                .gap(8.0)
-                .center_y()
+                .px(18.0)
+                .py(14.0)
+                .gap(7.0)
+                .fill(color_alpha(SIDEBAR, 0.55))
+                .border_sides([0.0, 0.0, 1.0, 0.0], color(LINE))
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .child(label(name, 11.5, 400.0, MUTED))
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
                         .child(
-                            label(title.clone(), 20.0, 660.0, FOREGROUND)
+                            label(title.clone(), 16.0, 640.0, FOREGROUND)
+                                .grow(1.0)
+                                .min_w(0.0)
                                 .truncate()
                                 .help_when_truncated(title),
+                        )
+                        .children(can_resume.then(|| {
+                            button(
+                                "resume-history",
+                                "续接历史会话",
+                                true,
+                                move |s, tx| {
+                                    if let Some(request) =
+                                        s.prepare_history_resume(index, &agent, &session_id)
+                                    {
+                                        s.resume_history(request, tx);
+                                    }
+                                },
+                            )
+                        })),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(meta_tag(name, SECONDARY))
+                        .children(cwd.map(|cwd| {
+                            meta_tag(cwd.display().to_string(), MUTED)
+                                .min_w(0.0)
+                                .shrink()
+                        }))
+                        .child(
+                            meta_tag(format!("ID {}", conversation.session_id), SUBTLE)
+                                .min_w(0.0)
+                                .shrink(),
                         ),
                 )
-                .children(can_resume.then(|| {
-                    button(
-                        "resume-history",
-                        "续接历史会话",
-                        true,
-                        move |s, tx| {
-                            if let Some(request) =
-                                s.prepare_history_resume(index, &agent, &session_id)
-                            {
-                                s.resume_history(request, tx);
-                            }
-                        },
-                    )
-                })),
+                .children(
+                    cwd_omitted
+                        .then(|| label("近期记录缺少续接所需的工作目录", 11.5, 400.0, CONFIRM)),
+                ),
         )
-        .children(cwd.map(|cwd| path_label(cwd.display().to_string())))
-        .children(cwd_omitted.then(|| label("近期记录缺少续接所需的工作目录", 12.0, 400.0, MUTED)))
-        .child(path_label(format!("会话 {}", conversation.session_id)))
-        .child(divider())
         .child(
             col()
                 .key(format!("messages-{page}"))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .px(18.0)
+                .py(14.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(col().w_full().gap(8.0).children(messages)),
+                .child(
+                    col().w_full().gap(10.0).children(messages).children(
+                        conversation
+                            .messages
+                            .is_empty()
+                            .then(|| label("该会话暂无可显示的消息", 13.0, 400.0, MUTED)),
+                    ),
+                ),
         )
-        .child(pager(
+        .child(row().px(18.0).pb(10.0).child(pager(
             "message-pages",
             page,
             conversation.messages.len().div_ceil(MESSAGE_PAGE),
             |s, page| s.message_page = page,
-        ))
+        )))
 }
 
 fn message_text_page(text: &str, page: usize, limit: usize) -> &str {
@@ -2817,8 +4352,8 @@ fn message_detail(index: usize, message_index: usize, message: &Message, page: u
         .min_w(0.0)
         .min_h(0.0)
         .padding(16.0)
-        .gap(8.0)
-        .fill(color(SURFACE))
+        .gap(10.0)
+        .fill(color(CANVAS))
         .child(
             row()
                 .gap(8.0)
@@ -2834,7 +4369,7 @@ fn message_detail(index: usize, message_index: usize, message: &Message, page: u
                 .child(button(
                     "message-detail-copy",
                     "复制全文",
-                    false,
+                    true,
                     move |s, tx| {
                         if s.conversation == Some(index)
                             && let History::Ready(snapshot) = &s.history
@@ -2855,15 +4390,19 @@ fn message_detail(index: usize, message_index: usize, message: &Message, page: u
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .padding(14.0)
+                .radius(9.0)
+                .fill(color(SIDEBAR))
+                .border(1.0, color(LINE))
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
                 .child(
                     label(
                         message_text_page(&message.text, page, MESSAGE_DETAIL_BYTES),
-                        14.0,
+                        13.0,
                         400.0,
-                        FOREGROUND,
+                        SECONDARY,
                     )
                     .w_full()
                     .wrap_anywhere()
@@ -2899,15 +4438,36 @@ mod tests {
     fn project_agent(id: u64, agent: Agent, status: Status) -> ProjectAgent {
         ProjectAgent {
             id,
-            agent,
-            status,
+            agent: Some(agent),
+            status: Some(status),
             from: None,
             generation: None,
+            account: None,
         }
     }
 
     #[test]
-    fn handover_order_keeps_related_sessions_above_their_source() {
+    fn handover_order_sorts_newest_first_and_groups_handover_chains() {
+        let ids = |agents: &[ProjectAgent]| {
+            order_project_agents(agents)
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>()
+        };
+
+        // Standalone sessions strictly follow reverse creation order (newest at top).
+        let plain = (1..=4)
+            .map(|id| project_agent(id, Agent::Codex, Status::Ready))
+            .collect::<Vec<_>>();
+        assert_eq!(ids(&plain), [4, 3, 2, 1]);
+
+        // Delayed handover pulls old and new sessions together at the newest session's position.
+        let mut delayed = plain.clone();
+        delayed[2].from = Some(1);
+        assert_eq!(ids(&delayed[..3]), [3, 1, 2]);
+        assert_eq!(ids(&delayed), [4, 3, 1, 2]);
+
+        // Multi-hop chains and fan-out branches stay grouped and ordered by latest creation time.
         let mut agents = (1..=7)
             .map(|id| project_agent(id, Agent::Codex, Status::Ready))
             .collect::<Vec<_>>();
@@ -2915,14 +4475,38 @@ mod tests {
         agents[4].from = Some(3);
         agents[5].from = Some(1);
         agents[6].from = Some(99);
-        let ids = |agents: &[ProjectAgent]| {
-            order_project_agents(agents)
+        assert_eq!(ids(&agents[..5]), [5, 3, 1, 4, 2]);
+        assert_eq!(ids(&agents), [7, 6, 5, 3, 1, 4, 2]);
+
+        // An earlier child extended more recently bubbles its sub-branch above sibling branches.
+        let mut branch_extended = (1..=6)
+            .map(|id| project_agent(id, Agent::Codex, Status::Ready))
+            .collect::<Vec<_>>();
+        branch_extended[2].from = Some(1);
+        branch_extended[3].from = Some(1);
+        branch_extended[5].from = Some(3);
+        assert_eq!(ids(&branch_extended), [6, 3, 4, 1, 5, 2]);
+    }
+
+    #[test]
+    fn handover_non_adjacent_rail_lanes_avoid_overlap_and_stay_outside_cards() {
+        let lanes = allocate_handover_rail_lanes(&[(0, 1), (0, 3), (1, 4), (4, 6)]);
+        assert_eq!(lanes.len(), 3);
+        let lane_of = |t, s| {
+            lanes
                 .iter()
-                .map(|node| node.id)
-                .collect::<Vec<_>>()
+                .find(|&&(target, source, _)| target == t && source == s)
+                .unwrap()
+                .2
         };
-        assert_eq!(ids(&agents[..5]), [5, 3, 1, 2, 4]);
-        assert_eq!(ids(&agents), [6, 5, 3, 1, 2, 4, 7]);
+        // Overlapping spans (0..3) and (1..4) must not share a lane.
+        assert_ne!(lane_of(0, 3), lane_of(1, 4));
+        // Disjoint span (4..6) can reuse lane 0.
+        assert_eq!(lane_of(4, 6), 0);
+        for &(_, _, lane) in &lanes {
+            let rail = handover_rail_x(lane);
+            assert!(rail > 0.0 && rail < AGENT_TREE_PL, "rail={rail}");
+        }
     }
 
     #[cfg(windows)]
@@ -3056,6 +4640,16 @@ mod tests {
             state.sessions[1].process = None;
             tx.instant();
         });
+        assert!(runtime.presented("project-handover-links-0").is_some());
+        assert!(
+            runtime
+                .presented(&format!("select-agent-{target}"))
+                .is_some()
+        );
+        runtime.update(|state, tx| {
+            state.sessions.retain(|session| session.id != target);
+            tx.instant();
+        });
         for _ in 0..5 {
             runtime.frame(1.0 / 60.0);
         }
@@ -3065,6 +4659,57 @@ mod tests {
                 .presented(&format!("handover-badge-{source}"))
                 .is_none()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sidebar_orders_sessions_newest_first_and_pulls_delayed_handover_adjacent() {
+        let mut state = State::open();
+        let cwd = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let s1 = state.add_session_for_test(0, cwd.clone(), None);
+        let s2 = state.add_session_for_test(0, cwd.clone(), None);
+        let s3 = state.add_session_for_test(0, cwd, None);
+        state.set_handover_agent_for_test(s1, Agent::Codex, Status::Done);
+        state.set_handover_agent_for_test(s2, Agent::Antigravity, Status::Working);
+        state.set_handover_agent_for_test(s3, Agent::Claude, Status::Ready);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let y_of = |rt: &rune::Runtime<State>, id: u64| {
+            rt.presented(&format!("agent-node-{id}")).unwrap().0[1]
+        };
+        // Without handover, sessions render strictly newest-first: s3 -> s2 -> s1.
+        assert!(y_of(&runtime, s3) < y_of(&runtime, s2));
+        assert!(y_of(&runtime, s2) < y_of(&runtime, s1));
+        assert!(runtime.presented("project-handover-links-0").is_none());
+
+        // After s1 hands over to s3, s3 and s1 are pulled adjacent at the top above s2.
+        runtime.update(|state, tx| {
+            state.sessions[2].handover_from = Some(s1);
+            state.sessions[2].handover_generation = Some(2);
+            tx.instant();
+        });
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(y_of(&runtime, s3) < y_of(&runtime, s1));
+        assert!(y_of(&runtime, s1) < y_of(&runtime, s2));
+        assert!(
+            (y_of(&runtime, s1) - y_of(&runtime, s3) - AGENT_ROW_HEIGHT - AGENT_ROW_GAP).abs()
+                < 0.5
+        );
+        assert!(runtime.presented("project-handover-links-0").is_some());
+        assert!(runtime.presented(&format!("handover-badge-{s1}")).is_some());
+        assert!(runtime.presented(&format!("handover-badge-{s3}")).is_some());
     }
 
     #[test]
@@ -3090,6 +4735,7 @@ mod tests {
                 agent: "codex".into(),
                 session_id: "fixture".into(),
                 cwd: None,
+                body: None,
                 messages: vec![Message {
                     role: "assistant".into(),
                     text: content.clone(),
@@ -3126,11 +4772,13 @@ mod tests {
         let branches = vec![
             SidebarBranchMetrics {
                 project_index: 0,
+                pinned: false,
                 expanded: false,
                 agents: vec![(1, Status::Ready)],
             },
             SidebarBranchMetrics {
                 project_index: 1,
+                pinned: false,
                 expanded: true,
                 agents: vec![],
             },
@@ -3154,11 +4802,13 @@ mod tests {
         let branches = vec![
             SidebarBranchMetrics {
                 project_index: 0,
+                pinned: false,
                 expanded: true,
                 agents: vec![(10, Status::Working), (11, Status::Blocked)],
             },
             SidebarBranchMetrics {
                 project_index: 1,
+                pinned: false,
                 expanded: true,
                 agents: vec![(12, Status::Done)],
             },
@@ -3199,9 +4849,42 @@ mod tests {
     }
 
     #[test]
+    fn pinned_and_unpinned_groups_offset_pill_and_beam_accurately() {
+        let branches = vec![
+            SidebarBranchMetrics {
+                project_index: 0,
+                pinned: true,
+                expanded: false,
+                agents: vec![],
+            },
+            SidebarBranchMetrics {
+                project_index: 1,
+                pinned: false,
+                expanded: true,
+                agents: vec![(21, Status::Working)],
+            },
+        ];
+        let (pill0, _) = compute_sidebar_layout(&branches, Some(0), None, 260.0);
+        let pill0 = pill0.unwrap();
+        assert_eq!(pill0.y, GROUP_HEADER_HEIGHT + PROJECT_PILL_INSET_Y);
+
+        let (pill1, beam1) = compute_sidebar_layout(&branches, Some(1), Some(21), 260.0);
+        let pill1 = pill1.unwrap();
+        let beam1 = beam1.unwrap();
+        let expected_y = GROUP_HEADER_HEIGHT
+            + PROJECT_ROW_HEIGHT
+            + PROJECT_BRANCH_PB
+            + GROUP_SECTION_GAP
+            + GROUP_HEADER_HEIGHT;
+        assert_eq!(beam1.y, expected_y);
+        assert_eq!(pill1.y, expected_y + PROJECT_ROW_HEIGHT);
+    }
+
+    #[test]
     fn pill_is_none_when_selected_project_is_filtered_out() {
         let branches = vec![SidebarBranchMetrics {
             project_index: 2,
+            pinned: false,
             expanded: true,
             agents: vec![(20, Status::Ready)],
         }];
@@ -3224,7 +4907,7 @@ mod tests {
         state.catalog.projects = vec![
             Project {
                 path: std::path::PathBuf::from(r"F:\8KW-Projects"),
-                pinned: true,
+                pinned: false,
                 working_dir: None,
             },
             Project {
@@ -3243,13 +4926,21 @@ mod tests {
             let metrics = vec![
                 SidebarBranchMetrics {
                     project_index: 0,
+                    pinned: false,
                     expanded: s.project_expanded(0),
-                    agents: agents0.iter().map(|node| (node.id, node.status)).collect(),
+                    agents: agents0
+                        .iter()
+                        .map(|node| (node.id, node.status.unwrap()))
+                        .collect(),
                 },
                 SidebarBranchMetrics {
                     project_index: 1,
+                    pinned: false,
                     expanded: s.project_expanded(1),
-                    agents: agents1.iter().map(|node| (node.id, node.status)).collect(),
+                    agents: agents1
+                        .iter()
+                        .map(|node| (node.id, node.status.unwrap()))
+                        .collect(),
                 },
             ];
             let (pill, beam) = compute_sidebar_layout(&metrics, s.project, Some(1), 300.0);
@@ -3328,6 +5019,7 @@ mod tests {
                 agent: "agy".into(),
                 session_id: "f8d5f99a-44bf-41f8-9d71-e4a502be319b".into(),
                 cwd: Some(project_path),
+                body: None,
                 messages: vec![
                     Message {
                         role: "user".into(),
@@ -3448,6 +5140,61 @@ mod tests {
     }
 
     #[test]
+    fn topbar_pulses_follow_live_work_in_a_background_project() {
+        let mut state = State::open();
+        let cwd = std::env::current_dir().unwrap();
+        state.catalog.projects = [cwd.clone(), cwd.join("src")]
+            .into_iter()
+            .map(|path| Project {
+                path,
+                pinned: false,
+                working_dir: None,
+            })
+            .collect();
+        state.project = Some(0);
+        state.section = Section::History;
+        state.add_session_for_test(0, cwd.clone(), None);
+        state.sessions[0].agent = Some((Agent::Codex, Status::Working));
+        let background = state.add_session_for_test(1, cwd, None);
+        state.set_handover_agent_for_test(background, Agent::Codex, Status::Ready);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("topbar-working-pulses").is_none());
+
+        runtime.update(|state, _| state.sessions[1].agent = Some((Agent::Codex, Status::Working)));
+        runtime.frame(0.0);
+        let center = 450.0;
+        let heads = |runtime: &rune::Runtime<State>| {
+            let ([left, _, _, _], _) = runtime.presented("topbar-pulse-left").unwrap();
+            let ([right, _, width, _], _) = runtime.presented("topbar-pulse-right").unwrap();
+            (left, right + width)
+        };
+        let (start_left, start_right) = heads(&runtime);
+        assert!((start_left - center).abs() < 1.0);
+        assert!((start_right - center).abs() < 1.0);
+        for _ in 0..20 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let (left, right) = heads(&runtime);
+        assert!(left < center - 20.0 && right > center + 20.0);
+        assert!((left + right - 2.0 * center).abs() < 1.0);
+
+        runtime.update(|state, tx| {
+            state.sessions[1].agent = Some((Agent::Codex, Status::Done));
+            tx.animated();
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("topbar-working-pulses").is_none());
+        assert!(!runtime.elements().iter().any(|element| {
+            element.key.as_deref().is_some_and(|key| {
+                key.starts_with("topbar-pulse") || key == "topbar-working-pulses"
+            }) && element.opacity > 0.0
+        }));
+    }
+
+    #[test]
     fn compact_chrome_merges_topbar_and_maximizes_terminal_space() {
         let mut state = State::open();
         let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
@@ -3467,17 +5214,20 @@ mod tests {
             runtime.frame(1.0 / 60.0);
         }
 
-        // Topbar hosts section-switch and quit button in a single compact 42px row.
-        let ([_, top_y, _, top_h], _) = runtime.presented("topbar").expect("topbar");
+        // The project navigation fits inside the titlebar.
+        let ([top_x, top_y, top_w, top_h], _) = runtime.presented("topbar").expect("topbar");
         let ([_, sw_y, _, sw_h], _) = runtime.presented("section-switch").expect("section-switch");
-        let ([_, q_y, _, q_h], _) = runtime.presented("quit-workbench").expect("quit-workbench");
-        assert!((top_h - 42.0).abs() < 0.5);
+        let ([title_x, _, title_w, _], _) = runtime.presented("current-terminal-title").unwrap();
+        assert!((title_x + title_w * 0.5 - (top_x + top_w * 0.5)).abs() < 0.5);
+        assert!((top_h - TITLEBAR_HEIGHT).abs() < 0.5);
         assert!(sw_y >= top_y && sw_y + sw_h <= top_y + top_h);
-        assert!(q_y >= top_y && q_y + q_h <= top_y + top_h);
+        assert!(runtime.find("quit-workbench").is_none());
 
         // Redundant project-header and terminal-heading bars are removed.
         assert!(runtime.find("project-header").is_none());
         assert!(runtime.find("terminal-heading").is_none());
+        assert!(runtime.find("terminal-tabs").is_none());
+        assert!(runtime.find("tabbar-new-terminal").is_none());
 
         // Sidebar header keeps New/Add buttons on a single row even at SIDEBAR_MIN_WIDTH.
         let ([_, sh_y, sh_w, sh_h], _) =
@@ -3492,7 +5242,15 @@ mod tests {
         assert!(add_x + add_w <= sh_w + 20.0);
 
         // Terminals card starts immediately below topbar + compact workspace padding.
-        let ([_, term_y, _, term_h], _) = runtime.presented("terminals").expect("terminals");
+        let ([term_x, term_y, term_w, term_h], _) =
+            runtime.presented("terminals").expect("terminals");
+        let ([copy_x, copy_y, copy_w, _], _) = runtime.presented("copy-terminal").unwrap();
+        assert!(copy_y >= term_y && copy_y <= term_y + 8.0);
+        let copy_right_inset = term_x + term_w - (copy_x + copy_w);
+        assert!(
+            (7.5..=9.5).contains(&copy_right_inset),
+            "{copy_right_inset}"
+        );
         assert!(term_y <= 56.0, "expected terminals y <= 56, got {term_y}");
         assert!(term_h >= 680.0, "expected terminals h >= 680, got {term_h}");
 
@@ -3505,6 +5263,47 @@ mod tests {
         }
         assert!(runtime.state.section == Section::History);
         assert!(runtime.presented("history").is_some());
+        assert!(runtime.find("current-terminal-title").is_none());
+    }
+
+    #[test]
+    fn pending_shortcuts_reveal_a_sidebar_session_without_switching() {
+        let mut state = State::open();
+        let current_path = std::env::current_dir().unwrap();
+        let pending_path = current_path.join("Pending");
+        state.catalog.projects = [current_path.clone(), pending_path.clone()]
+            .into_iter()
+            .map(|path| Project {
+                path,
+                pinned: false,
+                working_dir: None,
+            })
+            .collect();
+        state.project = Some(0);
+        let current_id = state.add_session_for_test(0, current_path, None);
+        let pending_id = state.add_session_for_test(1, pending_path, None);
+        state.set_handover_agent_for_test(pending_id, Agent::Codex, Status::Blocked);
+        state.toggle_project(1);
+        state.project_filter.text = state.catalog.projects[0].name();
+        let mut runtime =
+            rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        let click = |runtime: &mut rune::Runtime<State>, key: &str| {
+            let ([x, y, w, h], _) = runtime.presented(key).expect(key);
+            runtime.pointer_down(x + w * 0.5, y + h * 0.5);
+            runtime.pointer_up(x + w * 0.5, y + h * 0.5);
+            runtime.frame(1.0 / 60.0);
+        };
+        let pending_row = format!("select-agent-{pending_id}");
+        runtime.frame(1.0 / 60.0);
+
+        assert!(runtime.presented(&pending_row).is_none());
+        click(&mut runtime, "statusbar-pending");
+        assert_eq!(runtime.state.selected_session().unwrap().id, current_id);
+        assert!(runtime.presented(&pending_row).is_some());
+        click(&mut runtime, "pending-session");
+        assert_eq!(runtime.state.selected_session().unwrap().id, current_id);
+        click(&mut runtime, &pending_row);
+        assert_eq!(runtime.state.selected_session().unwrap().id, pending_id);
     }
 
     #[test]
@@ -3590,5 +5389,754 @@ mod tests {
         assert!(runtime.state.catalog.projects[0].pinned);
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn history_agent_filter_filters_conversations_and_resets_selection() {
+        let mut state = State::open();
+        let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        state.catalog.projects = vec![Project {
+            path: project_path.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        state.section = Section::History;
+        state.history = History::Ready(HistorySnapshot {
+            conversations: vec![
+                Conversation {
+                    agent: "codex".into(),
+                    session_id: "c1".into(),
+                    cwd: Some(project_path.clone()),
+                    body: None,
+                    messages: vec![Message {
+                        role: "user".into(),
+                        text: "Codex 首轮任务".into(),
+                        seq: 1,
+                    }],
+                },
+                Conversation {
+                    agent: "agy".into(),
+                    session_id: "a1".into(),
+                    cwd: Some(project_path),
+                    body: None,
+                    messages: vec![Message {
+                        role: "user".into(),
+                        text: "Antigravity 视觉改版".into(),
+                        seq: 2,
+                    }],
+                },
+            ],
+            limited: false,
+        });
+        state.conversation = Some(0);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.presented("conversation-row-0").is_some());
+        assert!(runtime.presented("conversation-row-1").is_some());
+
+        let ([fx, fy, fw, fh], _) = runtime
+            .presented("history-filter-agy")
+            .expect("agy filter pill");
+        runtime.pointer_down(fx + fw * 0.5, fy + fh * 0.5);
+        runtime.pointer_up(fx + fw * 0.5, fy + fh * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(runtime.state.history_agent_filter.as_deref(), Some("agy"));
+        assert_eq!(runtime.state.conversation, Some(1));
+        assert!(runtime.find("conversation-row-0").is_none());
+        assert!(runtime.presented("conversation-row-1").is_some());
+
+        let ([ax, ay, aw, ah], _) = runtime
+            .presented("history-filter-all")
+            .expect("all filter pill");
+        runtime.pointer_down(ax + aw * 0.5, ay + ah * 0.5);
+        runtime.pointer_up(ax + aw * 0.5, ay + ah * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.history_agent_filter.is_none());
+        assert!(runtime.presented("conversation-row-0").is_some());
+        assert!(runtime.presented("conversation-row-1").is_some());
+    }
+
+    #[test]
+    fn outline_toggle_and_compact_default_control_command_list_visibility() {
+        let mut state = State::open();
+        let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        state.catalog.projects = vec![Project {
+            path: project_path.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        state.section = Section::Terminal;
+        let sid = state.add_session_for_test(0, project_path.clone(), Some(project_path));
+        state.set_handover_agent_for_test(sid, Agent::Codex, Status::Ready);
+        let display = state.terminal_display_mut(sid).unwrap();
+        display.process("\x1b[2m›\x1b[22m 核对视觉改版\r\n".as_bytes());
+        display.index_turns(true);
+        assert_eq!(display.command_count(), 1);
+
+        // Wide window shows outline by default and toggle collapses it.
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(
+            runtime
+                .presented(&format!("terminal-commands-{sid}"))
+                .is_some()
+        );
+        let ([tx, ty, tw, th], _) = runtime
+            .presented("toggle-command-outline")
+            .expect("outline toggle button");
+        runtime.pointer_down(tx + tw * 0.5, ty + th * 0.5);
+        runtime.pointer_up(tx + tw * 0.5, ty + th * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.find(&format!("terminal-commands-{sid}")).is_none());
+
+        // Reset to auto and verify a true 900x560 compact viewport defaults to collapsed.
+        let mut narrow_state = runtime.state;
+        narrow_state.outline_open = None;
+        let mut narrow_rt = rune::Runtime::new(
+            narrow_state,
+            view,
+            (900.0, 560.0),
+            rune::Env::new(true, 1.0),
+        );
+        for _ in 0..5 {
+            narrow_rt.frame(1.0 / 60.0);
+        }
+        assert!(!narrow_rt.state.outline_visible());
+        assert!(
+            narrow_rt
+                .find(&format!("terminal-commands-{sid}"))
+                .is_none()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn render_obsidian_craft_screenshots() {
+        use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+
+        let gpu = Gpu::headless();
+        let out_dir = std::path::PathBuf::from(".tmp/design-verify");
+        let render_shot = |name: &str, state: State, size: (f32, f32)| {
+            let mut runtime = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            let out = Offscreen::new(&gpu.device, size.0 as u32, size.1 as u32);
+            for _ in 0..35 {
+                runtime.frame(1.0 / 60.0);
+            }
+            renderer.upload_images(&gpu.device, &gpu.queue, &mut runtime.images);
+            renderer.prepare(
+                &gpu.device,
+                &gpu.queue,
+                &mut runtime.text.atlas,
+                &runtime.instances,
+                (out.width, out.height),
+            );
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &out.view, runtime.clear_color());
+            out.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            let rgba = out.read(&gpu.device);
+            write_png(&out_dir.join(name), out.width, out.height, &rgba).unwrap();
+        };
+
+        let build_rich_state = |section: Section| {
+            let mut state = State::open();
+            let (loaded, images) = std::sync::mpsc::channel();
+            state.agent_icons = Some(crate::agent_icons::AgentIcons::load(std::sync::Arc::new(
+                move || {
+                    let _ = loaded.send(());
+                },
+            )));
+            for _ in 0..=Agent::ALL.len() {
+                images
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            let p0 = std::path::PathBuf::from(r"F:\AgentWorkbench");
+            let p1 = std::path::PathBuf::from(r"F:\wx-writer-studio");
+            let p2 = std::path::PathBuf::from(r"D:\Projects\PromptRelay");
+            state.catalog.projects = vec![
+                Project {
+                    path: p0.clone(),
+                    pinned: true,
+                    working_dir: None,
+                },
+                Project {
+                    path: p1.clone(),
+                    pinned: true,
+                    working_dir: None,
+                },
+                Project {
+                    path: p2,
+                    pinned: false,
+                    working_dir: None,
+                },
+            ];
+            state.project = Some(0);
+            state.section = section;
+            let s1 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+            let s2 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+            let s3 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+            let s4 = state.add_session_for_test(1, p1.clone(), Some(p1.clone()));
+            state.set_handover_agent_for_test(s1, Agent::Codex, Status::Working);
+            state.set_handover_agent_for_test(s2, Agent::Antigravity, Status::Done);
+            state.set_handover_agent_for_test(s3, Agent::Claude, Status::Blocked);
+            state.set_handover_agent_for_test(s4, Agent::Kimi, Status::Blocked);
+            state.sessions[2].handover_from = Some(s2);
+            state.sessions[2].handover_generation = Some(2);
+            state.sessions[2].handover_doc = Some(p0.join(".agents-go/handovers/demo.md"));
+            if let Some(display) = state.terminal_display_mut(s1) {
+                display.process(
+                    concat!(
+                        "\x1b[36mPS F:\\AgentWorkbench>\x1b[0m codex\r\n",
+                        "\x1b[2mOpenAI Codex · workspace F:\\AgentWorkbench\x1b[0m\r\n\r\n",
+                        "\x1b[2m›\x1b[22m 核对 Obsidian Craft V2 视觉改版规范与导轨对齐\r\n",
+                        "已更新 DESIGN.md、src/ui.rs 与 src/terminal_view.rs。\r\n",
+                        "\x1b[32m✓ 126 tests passed; 0 failed\x1b[0m\r\n\r\n",
+                        "\x1b[2m›\x1b[22m 验证紧凑顶栏高度与暗面微折射玻璃胶囊\r\n",
+                        "\x1b[34m• 执行态旋转环与焦点冷青彻底分离\x1b[0m\r\n",
+                    )
+                    .as_bytes(),
+                );
+                display.index_turns(true);
+            }
+            state.history = History::Ready(HistorySnapshot {
+                conversations: vec![
+                    Conversation {
+                        agent: "codex".into(),
+                        session_id: "0195c8e2-9f4a".into(),
+                        cwd: Some(p0.clone()),
+                        body: None,
+                        messages: vec![
+                            Message {
+                                role: "user".into(),
+                                text: "落实 Obsidian Craft V2 视觉改版并保持 42px 紧凑顶栏。".into(),
+                                seq: 1,
+                            },
+                            Message {
+                                role: "assistant".into(),
+                                text: "已完成四阶冷黑底面、四态解耦色板、置顶项目分组、统一 14px 弹窗与对话目录开关改造，全套测试通过。".into(),
+                                seq: 2,
+                            },
+                        ],
+                    },
+                    Conversation {
+                        agent: "agy".into(),
+                        session_id: "f8d5f99a-44bf".into(),
+                        cwd: Some(p0),
+                        body: None,
+                        messages: vec![Message {
+                            role: "user".into(),
+                            text: "排查 Antigravity 原生历史合并排序".into(),
+                            seq: 3,
+                        }],
+                    },
+                ],
+                limited: false,
+            });
+            state.conversation = Some(0);
+            state
+        };
+
+        let mut term_state = build_rich_state(Section::Terminal);
+        let mut tx = Tx::default();
+        term_state.select_session(1, &mut tx);
+        render_shot("rune-terminal-1240.png", term_state, (1240.0, 780.0));
+
+        // Additional visual verification shot covering reverse creation order, grouped chain,
+        // and multi-branch handover rail links without overlapping intermediate cards.
+        let mut handover_chain_state = build_rich_state(Section::Terminal);
+        let p0 = handover_chain_state.catalog.projects[0].path.clone();
+        let s5 = handover_chain_state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+        let s6 = handover_chain_state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+        handover_chain_state.set_handover_agent_for_test(s5, Agent::Codex, Status::Done);
+        handover_chain_state.set_handover_agent_for_test(s6, Agent::OpenCode, Status::Ready);
+        let s5_idx = handover_chain_state
+            .sessions
+            .iter()
+            .position(|s| s.id == s5)
+            .unwrap();
+        handover_chain_state.sessions[s5_idx].handover_from = Some(3);
+        handover_chain_state.sessions[s5_idx].handover_generation = Some(3);
+        let s6_idx = handover_chain_state
+            .sessions
+            .iter()
+            .position(|s| s.id == s6)
+            .unwrap();
+        handover_chain_state.sessions[s6_idx].handover_from = Some(2);
+        handover_chain_state.sessions[s6_idx].handover_generation = Some(2);
+        handover_chain_state.select_session(s5, &mut tx);
+        render_shot(
+            "rune-handover-links-1240.png",
+            handover_chain_state,
+            (1240.0, 780.0),
+        );
+        let mut phase2_state = build_rich_state(Section::Terminal);
+        phase2_state.select_session(1, &mut tx);
+        {
+            let mut runtime = rune::Runtime::new(
+                phase2_state,
+                view,
+                (1240.0, 780.0),
+                rune::Env::new(true, 1.0),
+            );
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            let out = Offscreen::new(&gpu.device, 1240, 780);
+            for _ in 0..71 {
+                runtime.frame(1.0 / 60.0);
+            }
+            renderer.upload_images(&gpu.device, &gpu.queue, &mut runtime.images);
+            renderer.prepare(
+                &gpu.device,
+                &gpu.queue,
+                &mut runtime.text.atlas,
+                &runtime.instances,
+                (out.width, out.height),
+            );
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &out.view, runtime.clear_color());
+            out.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            let rgba = out.read(&gpu.device);
+            write_png(
+                &out_dir.join("rune-beam-phase2.png"),
+                out.width,
+                out.height,
+                &rgba,
+            )
+            .unwrap();
+        }
+        render_shot(
+            "rune-history-1240.png",
+            build_rich_state(Section::History),
+            (1240.0, 780.0),
+        );
+        let mut dialog_state = build_rich_state(Section::Terminal);
+        dialog_state.open_handover_dialog(2);
+        render_shot("rune-handover-1240.png", dialog_state, (1240.0, 780.0));
+        let mut quit_state = build_rich_state(Section::Terminal);
+        quit_state.quit_dialog = true;
+        render_shot("rune-quit-dialog-1240.png", quit_state, (1240.0, 780.0));
+
+        let codex_accounts_fixture = vec![(
+            Agent::Codex,
+            vec![
+                AgentAccount {
+                    id: "default".into(),
+                    label: "默认账号".into(),
+                    path_hint: "~/.codex".into(),
+                    tag: None,
+                    badge: None,
+                    config_dir: None,
+                },
+                AgentAccount {
+                    id: "account-a".into(),
+                    label: "账号 A".into(),
+                    path_hint: "~/.codex-account-a".into(),
+                    tag: Some("account-a".into()),
+                    badge: Some("A".into()),
+                    config_dir: Some(std::path::PathBuf::from(
+                        r"C:\Users\Administrator\.codex-account-a",
+                    )),
+                },
+                AgentAccount {
+                    id: "account-b".into(),
+                    label: "账号 B".into(),
+                    path_hint: "~/.codex-account-b".into(),
+                    tag: Some("account-b".into()),
+                    badge: Some("B".into()),
+                    config_dir: Some(std::path::PathBuf::from(
+                        r"C:\Users\Administrator\.codex-account-b",
+                    )),
+                },
+            ],
+        )];
+        let mut wheel_state = build_rich_state(Section::Terminal);
+        wheel_state.set_codex_home_for_test(
+            1,
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Administrator\.codex-account-b",
+            )),
+        );
+        wheel_state.select_session(1, &mut tx);
+        wheel_state.open_terminal_launcher_for_test(
+            0,
+            vec![Agent::Antigravity, Agent::Codex, Agent::Claude, Agent::Kimi],
+            codex_accounts_fixture.clone(),
+        );
+        render_shot("rune-launcher-wheel-1240.png", wheel_state, (1240.0, 780.0));
+
+        let mut glow_claude_state = build_rich_state(Section::Terminal);
+        glow_claude_state.set_codex_home_for_test(
+            1,
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Administrator\.codex-account-b",
+            )),
+        );
+        glow_claude_state.select_session(1, &mut tx);
+        glow_claude_state.open_terminal_launcher_for_test(
+            0,
+            vec![Agent::Antigravity, Agent::Codex, Agent::Claude, Agent::Kimi],
+            codex_accounts_fixture.clone(),
+        );
+        glow_claude_state.set_launcher_hover(LauncherHover::Agent(Agent::Claude), true);
+        render_shot(
+            "rune-launcher-glow-claude-1240.png",
+            glow_claude_state,
+            (1240.0, 780.0),
+        );
+
+        let mut glow_agy_state = build_rich_state(Section::Terminal);
+        glow_agy_state.set_codex_home_for_test(
+            1,
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Administrator\.codex-account-b",
+            )),
+        );
+        glow_agy_state.select_session(1, &mut tx);
+        glow_agy_state.open_terminal_launcher_for_test(
+            0,
+            vec![Agent::Antigravity, Agent::Codex, Agent::Claude, Agent::Kimi],
+            codex_accounts_fixture.clone(),
+        );
+        glow_agy_state.set_launcher_hover(LauncherHover::Agent(Agent::Antigravity), true);
+        render_shot(
+            "rune-launcher-glow-agy-1240.png",
+            glow_agy_state,
+            (1240.0, 780.0),
+        );
+
+        let mut account_state = build_rich_state(Section::Terminal);
+        account_state.set_codex_home_for_test(
+            1,
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Administrator\.codex-account-b",
+            )),
+        );
+        account_state.select_session(1, &mut tx);
+        account_state.open_terminal_launcher_for_test(
+            0,
+            vec![Agent::Antigravity, Agent::Codex, Agent::Claude, Agent::Kimi],
+            codex_accounts_fixture,
+        );
+        account_state.select_launcher_agent(Agent::Codex, &mut tx);
+        render_shot(
+            "rune-launcher-accounts-1240.png",
+            account_state,
+            (1240.0, 780.0),
+        );
+    }
+
+    #[test]
+    fn terminal_launcher_wheel_accounts_and_badges_work_end_to_end() {
+        let mut state = State::open();
+        let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        state.catalog.projects = vec![Project {
+            path: project_path.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let sid = state.add_session_for_test(0, project_path.clone(), Some(project_path));
+        state.set_handover_agent_for_test(sid, Agent::Codex, Status::Ready);
+        state.set_codex_home_for_test(
+            sid,
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Administrator\.codex-account-b",
+            )),
+        );
+        let mut tx = Tx::default();
+        state.select_session(sid, &mut tx);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        // Sidebar corner badge, sidebar pill, and topbar pill render for multi-account session.
+        assert!(
+            runtime
+                .presented(&format!("agent-account-corner-{sid}"))
+                .is_some()
+        );
+        assert!(runtime.presented(&format!("account-badge-{sid}")).is_some());
+        assert!(runtime.presented("topbar-account-tag").is_some());
+
+        // Open launcher wheel with deterministic detected agents & Codex multi-accounts.
+        runtime.update(|state, _| {
+            state.open_terminal_launcher_for_test(
+                0,
+                vec![Agent::Antigravity, Agent::Codex, Agent::Claude],
+                vec![(
+                    Agent::Codex,
+                    vec![
+                        AgentAccount {
+                            id: "default".into(),
+                            label: "默认账号".into(),
+                            path_hint: "~/.codex".into(),
+                            tag: None,
+                            badge: None,
+                            config_dir: None,
+                        },
+                        AgentAccount {
+                            id: "account-a".into(),
+                            label: "账号 A".into(),
+                            path_hint: "~/.codex-account-a".into(),
+                            tag: Some("account-a".into()),
+                            badge: Some("A".into()),
+                            config_dir: Some(std::path::PathBuf::from(
+                                r"C:\Users\Administrator\.codex-account-a",
+                            )),
+                        },
+                        AgentAccount {
+                            id: "account-b".into(),
+                            label: "账号 B".into(),
+                            path_hint: "~/.codex-account-b".into(),
+                            tag: Some("account-b".into()),
+                            badge: Some("B".into()),
+                            config_dir: Some(std::path::PathBuf::from(
+                                r"C:\Users\Administrator\.codex-account-b",
+                            )),
+                        },
+                    ],
+                )],
+            );
+        });
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.presented("terminal-launcher-wheel").is_some());
+        assert!(runtime.presented("launcher-agent-agy").is_some());
+        assert!(runtime.presented("launcher-agent-codex").is_some());
+        assert!(runtime.presented("launcher-agent-multi-codex").is_some());
+        assert!(runtime.presented("launcher-agent-claude").is_some());
+        assert!(runtime.find("launcher-agent-opencode").is_none());
+        assert!(runtime.presented("launcher-shell").is_some());
+
+        // Clicking Codex opens the multi-account picker card.
+        let ([cx, cy, cw, ch], _) = runtime
+            .presented("launcher-agent-codex")
+            .expect("codex wheel button");
+        runtime.pointer_down(cx + cw * 0.5, cy + ch * 0.5);
+        runtime.pointer_up(cx + cw * 0.5, cy + ch * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.presented("terminal-launcher-accounts").is_some());
+        assert!(runtime.presented("launcher-account-default").is_some());
+        assert!(runtime.presented("launcher-account-account-a").is_some());
+        assert!(runtime.presented("launcher-account-account-b").is_some());
+
+        // Clicking back returns to the radial wheel.
+        let ([bx, by, bw, bh], _) = runtime.presented("launcher-back").expect("back button");
+        runtime.pointer_down(bx + bw * 0.5, by + bh * 0.5);
+        runtime.pointer_up(bx + bw * 0.5, by + bh * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.presented("terminal-launcher-wheel").is_some());
+
+        // Pressing Esc dismisses the launcher cleanly.
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.terminal_launcher.is_none());
+        assert!(runtime.find("terminal-launcher-dialog").is_none());
+
+        // Clicking project '+' opens the launcher anchored below '+', with bloom motion.
+        let ([px, py, pw, ph], _) = runtime
+            .presented("new-terminal-0")
+            .expect("project plus button");
+        runtime.pointer_down(px + pw * 0.5, py + ph * 0.5);
+        runtime.pointer_up(px + pw * 0.5, py + ph * 0.5);
+        for _ in 0..25 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.terminal_launcher.is_some());
+        let ([wx, wy, ww, wh], _) = runtime
+            .presented("terminal-launcher-wheel")
+            .expect("anchored launcher wheel");
+        // Wheel expands centered on the clicked project '+' button (clamped safely to viewport).
+        let plus_cx = px + pw * 0.5;
+        let plus_cy = py + ph * 0.5;
+        let wheel_cx = wx + ww * 0.5;
+        let wheel_cy = wy + wh * 0.5;
+        assert!((wheel_cx - plus_cx).abs() <= 2.0);
+        let expected_wheel_top = (plus_cy - wh * 0.5).max(8.0);
+        assert!((wy - expected_wheel_top).abs() <= 2.0);
+        assert!(plus_cy >= wy && plus_cy <= wy + wh);
+        let _ = wheel_cy;
+
+        // Re-seed deterministic agents to verify hover glow + pointer-leave auto-close.
+        runtime.update(|state, _| {
+            state.open_terminal_launcher_for_test(
+                0,
+                vec![Agent::Antigravity, Agent::Claude],
+                vec![],
+            );
+        });
+        for _ in 0..25 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([clx, cly, clw, clh], _) = runtime
+            .presented("launcher-agent-claude")
+            .expect("claude petal");
+        runtime.pointer_move(clx + clw * 0.5, cly + clh * 0.5);
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            runtime
+                .state
+                .terminal_launcher
+                .as_ref()
+                .and_then(|l| l.hovered),
+            Some(LauncherHover::Agent(Agent::Claude))
+        );
+        assert!(
+            runtime
+                .state
+                .terminal_launcher
+                .as_ref()
+                .is_some_and(|l| l.pointer_entered)
+        );
+
+        // Moving pointer outside the wheel closes it automatically after the leave grace delay.
+        runtime.pointer_move(wx + ww + 80.0, wy + wh + 80.0);
+        for _ in 0..16 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.terminal_launcher.is_none());
+
+        // Zero-agent wheel still presents the PowerShell node cleanly and closes on outside click.
+        runtime.update(|state, _| {
+            state.open_terminal_launcher_for_test(0, vec![], vec![]);
+        });
+        for _ in 0..25 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.presented("launcher-shell").is_some());
+        runtime.pointer_down(900.0, 600.0);
+        runtime.pointer_up(900.0, 600.0);
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.terminal_launcher.is_none());
+    }
+
+    #[test]
+    fn narrow_sidebar_keeps_long_account_pill_and_handover_badge_within_bounds() {
+        let mut state = State::open();
+        let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        state.catalog.projects = vec![Project {
+            path: project_path.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        state.sidebar_width = Some(SIDEBAR_MIN_WIDTH);
+        let s1 = state.add_session_for_test(0, project_path.clone(), Some(project_path.clone()));
+        let s2 = state.add_session_for_test(0, project_path.clone(), Some(project_path));
+        state.set_handover_agent_for_test(s1, Agent::Codex, Status::Done);
+        state.set_handover_agent_for_test(s2, Agent::Codex, Status::Ready);
+        state.sessions[1].handover_from = Some(s1);
+        state.sessions[1].handover_generation = Some(2);
+        state.set_codex_home_for_test(
+            s2,
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Administrator\.codex-account-very-long-workspace-profile",
+            )),
+        );
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([nx, _, nw, _], _) = runtime
+            .presented(&format!("agent-node-{s2}"))
+            .expect("agent row");
+        let ([ax, _, aw, _], _) = runtime
+            .presented(&format!("account-badge-{s2}"))
+            .expect("account badge");
+        let ([hx, _, hw, _], _) = runtime
+            .presented(&format!("handover-badge-{s2}"))
+            .expect("handover badge");
+        assert!(ax + aw <= nx + nw + 0.5);
+        assert!(hx + hw <= nx + nw + 0.5);
+    }
+
+    #[test]
+    fn window_close_request_opens_quit_confirmation_with_two_actions() {
+        let mut state = State::open();
+        let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        state.catalog.projects = vec![Project {
+            path: project_path.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        state.add_session_for_test(0, project_path.clone(), Some(project_path));
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+
+        runtime.update(State::request_quit);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.quit_dialog);
+        assert!(runtime.presented("quit-workbench-dialog").is_some());
+        assert!(runtime.presented("quit-minimize-tray").is_some());
+        assert!(runtime.presented("quit-confirm-exit").is_some());
+
+        // Pressing Esc dismisses the modal cleanly.
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(!runtime.state.quit_dialog);
+        assert!(runtime.find("quit-workbench-dialog").is_none());
+
+        runtime.update(State::request_quit);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.quit_dialog);
+        let ([tx, ty, tw, th], _) = runtime
+            .presented("quit-minimize-tray")
+            .expect("minimize to tray button");
+        runtime.pointer_down(tx + tw * 0.5, ty + th * 0.5);
+        runtime.pointer_up(tx + tw * 0.5, ty + th * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(!runtime.state.quit_dialog);
     }
 }

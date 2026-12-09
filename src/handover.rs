@@ -12,7 +12,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::TextEdit;
-use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::agent_status::Agent;
@@ -56,7 +55,7 @@ pub enum HandoverStage {
     SendingSourcePrompt { send_enter_at: Instant },
     WaitingSourceStart,
     WaitingSourceFinish,
-    ExtractingSummary,
+    ExtractingSummary { screen_fallback_at: Instant },
     BuildingHandoverDoc,
     LaunchingTarget,
     WaitingTargetReady { ready_since: Option<Instant> },
@@ -92,7 +91,7 @@ impl HandoverJob {
                 "正在向原会话发送交接请求"
             }
             HandoverStage::WaitingSourceFinish => "原会话正在生成交接摘要",
-            HandoverStage::ExtractingSummary => "正在读取交接摘要",
+            HandoverStage::ExtractingSummary { .. } => "正在读取交接摘要",
             HandoverStage::BuildingHandoverDoc => "正在生成交接文档",
             HandoverStage::LaunchingTarget => "正在启动新会话",
             HandoverStage::WaitingTargetReady { .. } => "正在等待新会话就绪",
@@ -238,14 +237,15 @@ fn ledger_root(project_root: &Path, cwd: &Path) -> PathBuf {
 fn native_reply(project_root: &Path, cwd: &Path, nonce: &str) -> Option<String> {
     let root = antigravity_history::default_root()?;
     let find_in = |directory| {
-        antigravity_history::load_conversations(directory, Some(&root))
+        antigravity_history::list_conversations(directory, Some(&root), |_| true)
             .into_iter()
             .filter_map(|conversation| {
-                let request = conversation
-                    .messages
+                let messages =
+                    antigravity_history::read_transcript(&conversation.transcript).ok()?;
+                let request = messages
                     .iter()
                     .rposition(|message| message.role == "user" && message.text.contains(nonce))?;
-                let reply = conversation.messages[request + 1..]
+                let reply = messages[request + 1..]
                     .iter()
                     .take_while(|message| message.role != "user")
                     .filter(|message| message.role == "assistant")
@@ -483,20 +483,6 @@ fn git_output(cwd: &Path, args: &[&str], deadline: Instant) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn local_timestamp() -> String {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLocalTime(time: *mut SYSTEMTIME);
-    }
-    let mut time = SYSTEMTIME::default();
-    // SAFETY: GetLocalTime writes a SYSTEMTIME to a valid, initialized buffer.
-    unsafe { GetLocalTime(&mut time) };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
-    )
-}
-
 pub fn write_handover_doc(
     job_id: u64,
     project_root: &Path,
@@ -516,7 +502,7 @@ pub fn write_handover_doc(
         source_agent.label(),
         target.label(),
         cwd.display(),
-        local_timestamp(),
+        crate::platform::local_timestamp(),
     );
     let next_goal = next_goal.trim();
     if !next_goal.is_empty() {

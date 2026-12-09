@@ -4,11 +4,14 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use rune::{
     Color, Cursor, Drag, El, GridRow, GrowthSpec, Key, KeyEvent, Mods, Phase, PopupItem, PopupMenu,
-    ScrollSpec, Span, TextStyle, WheelEvent, col, el, grid, row, text,
+    ScrollSpec, Span, TextStyle, Tx, WheelEvent, col, el, grid, row, text,
 };
+
+use crate::terminal_links::{self, LinkTarget, TerminalLink};
 
 pub fn terminal_key(id: u64) -> String {
     format!("terminal-{id}")
@@ -22,8 +25,8 @@ const SCROLLBAR_THUMB_MAX: f32 = 72.0;
 const SCROLL_BADGE_WIDTH: f32 = 52.0;
 const SCROLL_BADGE_HEIGHT: f32 = 24.0;
 const SCROLL_BADGE_GAP: f32 = 6.0;
-const COMMAND_LIST_WIDTH: f32 = 168.0;
-const COMMAND_ROW_HEIGHT: f32 = 24.0;
+const COMMAND_LIST_WIDTH: f32 = 188.0;
+const COMMAND_ROW_HEIGHT: f32 = 26.0;
 const COMMAND_LIMIT: usize = 2_000;
 const COMMAND_CONTEXT_LIMIT: usize = 8 * 1024 * 1024;
 const COMMAND_FRAME_LIMIT: usize = 128;
@@ -31,23 +34,35 @@ const FONT: TextStyle = TextStyle::new(14.0, 400.0)
     .mono()
     .lh(ROW_HEIGHT)
     .features("'liga' 0, 'clig' 0, 'calt' 0");
-// Native Windows Terminal (Campbell) default dark background & foreground, in linear sRGB.
+// Obsidian Craft V2 deep canvas & soft high-contrast foreground, in linear sRGB.
 const BACKGROUND: Color = Color {
-    r: 0.003677,
-    g: 0.003677,
-    b: 0.003677,
+    r: 0.002125,
+    g: 0.002428,
+    b: 0.003035,
     a: 1.0,
 };
 const FOREGROUND: Color = Color {
-    r: 0.603827,
-    g: 0.603827,
-    b: 0.603827,
+    r: 0.686685,
+    g: 0.730461,
+    b: 0.814847,
     a: 1.0,
 };
 const SURFACE_MUTED: Color = Color {
-    r: 0.013702,
-    g: 0.013702,
-    b: 0.019382,
+    r: 0.005605,
+    g: 0.006512,
+    b: 0.008568,
+    a: 1.0,
+};
+const SURFACE_RAISED: Color = Color {
+    r: 0.008568,
+    g: 0.009721,
+    b: 0.013702,
+    a: 1.0,
+};
+const HAIRLINE: Color = Color {
+    r: 0.016807,
+    g: 0.019382,
+    b: 0.026241,
     a: 1.0,
 };
 const ACCENT: Color = Color {
@@ -57,9 +72,9 @@ const ACCENT: Color = Color {
     a: 1.0,
 };
 const MUTED: Color = Color {
-    r: 0.266356,
-    g: 0.266356,
-    b: 0.287441,
+    r: 0.258183,
+    g: 0.287441,
+    b: 0.346704,
     a: 1.0,
 };
 const SELECTION: Color = Color {
@@ -69,27 +84,43 @@ const SELECTION: Color = Color {
     a: 0.22,
 };
 
-#[derive(Clone, Copy)]
+const SELECTION_AUTOSCROLL_MIN_LPS: f32 = 8.0;
+const SELECTION_AUTOSCROLL_MAX_LPS: f32 = 90.0;
+const SELECTION_AUTOSCROLL_ACCEL: f32 = 0.55;
+const SELECTION_AUTOSCROLL_INTERVAL_MS: u64 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Selection {
-    // Endpoints are cell boundaries in (row, column) order.
-    anchor: (u16, u16),
-    end: (u16, u16),
+    // Endpoints are cell boundaries in (absolute_line, column) order.
+    anchor: (usize, u16),
+    end: (usize, u16),
 }
 
 impl Selection {
-    fn bounds(self) -> ((u16, u16), (u16, u16)) {
+    fn bounds(self) -> ((usize, u16), (usize, u16)) {
         (self.anchor.min(self.end), self.anchor.max(self.end))
     }
 
-    fn columns_in(self, row: u16, cols: u16) -> Option<Range<u16>> {
+    fn columns_in(self, line: usize, cols: u16) -> Option<Range<u16>> {
         let ((first, start), (last, end)) = self.bounds();
-        if !(first..=last).contains(&row) {
+        if !(first..=last).contains(&line) {
             return None;
         }
-        let start = if row == first { start } else { 0 };
-        let end = if row == last { end } else { cols };
+        let start = if line == first { start } else { 0 };
+        let end = if line == last { end } else { cols };
         (start < end).then_some(start..end)
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SelectionDrag {
+    x: f32,
+    y: f32,
+    height: f32,
+    cell_width: f32,
+    last_tick: Option<f64>,
+    last_direction: i32,
+    accumulator: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -101,14 +132,13 @@ struct ScrollThumb {
 
 impl ScrollThumb {
     fn new(track_height: f32, visible_rows: usize, history: usize, offset: usize) -> Self {
+        let track_height = track_height.max(0.0);
         let total = (visible_rows + history).max(1) as f32;
         let ratio = (visible_rows as f32 / total).clamp(0.0, 1.0);
         let max_height = (track_height * 0.45)
             .clamp(SCROLLBAR_THUMB_MIN, SCROLLBAR_THUMB_MAX)
-            .min(track_height.max(0.0));
-        let height = (track_height * ratio)
-            .clamp(SCROLLBAR_THUMB_MIN, max_height)
-            .min(track_height.max(0.0));
+            .min(track_height);
+        let height = (track_height * ratio).clamp(SCROLLBAR_THUMB_MIN.min(max_height), max_height);
         let travel = (track_height - height).max(0.0);
         let progress = if history == 0 {
             1.0
@@ -196,11 +226,26 @@ pub struct TerminalDisplay {
     parser: vt100::Parser<ShellMetadata>,
     rows: Vec<CachedRow>,
     copy_text: Rc<str>,
+    links: Vec<TerminalLink>,
+    link_viewport: Option<LinkViewport>,
+    pressed_link: Option<LinkTarget>,
+    last_clicked_link: Option<LinkTarget>,
     selection: Option<Selection>,
+    selection_drag: Option<SelectionDrag>,
+    last_live_top: usize,
     dirty: bool,
     turns: TurnIndex,
     context: Option<CommandContext>,
     alt_scroll: AltScroll,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LinkViewport {
+    oldest: usize,
+    top: usize,
+    scrollback: usize,
+    alternate: bool,
+    command_context: bool,
 }
 
 #[derive(Default)]
@@ -523,6 +568,7 @@ fn codex_message_preview(screen: &vt100::Screen, row: u16) -> Option<String> {
 }
 
 struct CachedRow {
+    line: usize,
     cells: Vec<Option<vt100::Cell>>,
     wrapped: bool,
     row: Rc<GridRow>,
@@ -535,7 +581,13 @@ impl TerminalDisplay {
             parser: vt100::Parser::new_with_callbacks(rows, cols, 2_000, ShellMetadata::default()),
             rows: Vec::new(),
             copy_text: Rc::from(""),
+            links: Vec::new(),
+            link_viewport: None,
+            pressed_link: None,
+            last_clicked_link: None,
             selection: None,
+            selection_drag: None,
+            last_live_top: 0,
             dirty: true,
             turns: TurnIndex::default(),
             context: None,
@@ -553,6 +605,9 @@ impl TerminalDisplay {
             self.parser.process(bytes);
             if was_alt != self.parser.screen().alternate_screen() {
                 self.alt_scroll.reset();
+                if self.context.is_none() {
+                    self.clear_selection();
+                }
             } else if let Some(before) = before
                 && self.parser.screen().contents() != before
             {
@@ -602,6 +657,7 @@ impl TerminalDisplay {
         self.parser.process(contents.as_bytes());
         self.parser.process(b"\x1b[?25l");
         self.context = None;
+        self.link_viewport = None;
         self.alt_scroll.reset();
         self.clear_selection();
         self.dirty = true;
@@ -698,6 +754,7 @@ impl TerminalDisplay {
             (Rc::new(frame), 0)
         });
         self.context = Some(CommandContext::new(frame, row, summary_only, size));
+        self.link_viewport = None;
         self.clear_selection();
         self.dirty = true;
         self.refresh();
@@ -716,10 +773,68 @@ impl TerminalDisplay {
         }
     }
 
+    pub fn command_count(&self) -> usize {
+        self.turns.commands.len()
+    }
+
+    pub fn is_viewing_context(&self) -> bool {
+        self.context.is_some()
+    }
+
     fn view_screen(&self) -> &vt100::Screen {
         self.context
             .as_ref()
             .map_or_else(|| self.parser.screen(), |context| context.parser.screen())
+    }
+
+    /// Returns `(oldest, view_top, live_top)` in logical line coordinates for the active screen.
+    fn line_bounds(&self) -> (usize, usize, usize) {
+        let screen = self.view_screen();
+        let oldest = if self.context.is_some() || screen.alternate_screen() {
+            0
+        } else {
+            self.parser.callbacks().discarded_rows
+        };
+        let live_top = oldest + screen.scrollback_len();
+        let view_top = live_top - screen.scrollback();
+        (oldest, view_top, live_top)
+    }
+
+    fn clamp_selection(&mut self, oldest: usize, live_top: usize, rows: u16, cols: u16) {
+        let total_end = live_top + usize::from(rows);
+        if self.context.is_none() && !self.parser.screen().alternate_screen() {
+            if live_top < self.last_live_top {
+                self.clear_selection();
+            }
+            self.last_live_top = live_top;
+        }
+        let Some(selection) = self.selection else {
+            return;
+        };
+        let ((first, _), (last, _)) = selection.bounds();
+        if total_end == 0 || last < oldest || first >= total_end {
+            self.clear_selection();
+            return;
+        }
+        let max_line = total_end - 1;
+        let clamp_point = |(line, col): (usize, u16)| {
+            if line < oldest {
+                (oldest, 0)
+            } else if line > max_line {
+                (max_line, cols)
+            } else {
+                (line, col.min(cols))
+            }
+        };
+        let clamped = Selection {
+            anchor: clamp_point(selection.anchor),
+            end: clamp_point(selection.end),
+        };
+        if clamped.anchor == clamped.end && self.selection_drag.is_none() {
+            self.clear_selection();
+        } else {
+            self.selection = Some(clamped);
+        }
     }
 
     /// Publish the current visible rows. Hidden terminals can keep parsing output without a grid rebuild.
@@ -727,17 +842,31 @@ impl TerminalDisplay {
         if !std::mem::take(&mut self.dirty) {
             return false;
         }
+        let (oldest, view_top, live_top) = self.line_bounds();
+        let (rows, cols) = {
+            let (rows, cols) = self.view_screen().size();
+            (rows.get(), cols.get())
+        };
+        self.clamp_selection(oldest, live_top, rows, cols);
         let screen = self
             .context
             .as_ref()
             .map_or_else(|| self.parser.screen(), |context| context.parser.screen());
-        let (rows, cols) = screen.size();
-        let (rows, cols) = (rows.get(), cols.get());
+        let viewport = LinkViewport {
+            oldest,
+            top: view_top,
+            scrollback: screen.scrollback(),
+            alternate: screen.alternate_screen(),
+            command_context: self.context.is_some(),
+        };
+        // A wrapped line can continue into mutable live rows below a scrolled viewport.
+        let wraps_below = viewport.scrollback > 0 && screen.row_wrapped(rows - 1);
         let mut changed = self.rows.len() != usize::from(rows);
         let mut selection_changed = false;
         self.rows.truncate(usize::from(rows));
         for row in 0..rows {
             let index = usize::from(row);
+            let line = view_top + index;
             let wrapped = screen.row_wrapped(row);
             if self.rows.get(index).is_some_and(|prior| {
                 prior.wrapped == wrapped
@@ -748,6 +877,7 @@ impl TerminalDisplay {
                         .enumerate()
                         .all(|(column, cell)| cell.as_ref() == screen.cell(row, column as u16))
             }) {
+                self.rows[index].line = line;
                 continue;
             }
 
@@ -755,8 +885,9 @@ impl TerminalDisplay {
                 .map(|col| screen.cell(row, col).cloned())
                 .collect();
             if let Some(selection) = self.selection
-                && let Some(columns) = selection.columns_in(row, cols)
+                && let Some(columns) = selection.columns_in(line, cols)
                 && let Some(prior) = self.rows.get(index)
+                && prior.line == line
             {
                 // Keep the highlight when unrelated output, cursor movement, or a repaint arrives.
                 selection_changed |= prior.wrapped != wrapped
@@ -772,6 +903,7 @@ impl TerminalDisplay {
             }
             let rendered = Rc::new(render_row(&cells, wrapped));
             let current = CachedRow {
+                line,
                 cells,
                 wrapped,
                 row: rendered,
@@ -788,6 +920,17 @@ impl TerminalDisplay {
         }
         if changed {
             self.copy_text = self.text().into();
+        }
+        if changed || self.link_viewport != Some(viewport) || wraps_below {
+            let screen = if let Some(context) = &mut self.context {
+                context.parser.screen_mut()
+            } else {
+                self.parser.screen_mut()
+            };
+            let links = terminal_links::visible_links(screen);
+            changed |= self.links != links;
+            self.links = links;
+            self.link_viewport = Some(viewport);
         }
         changed
     }
@@ -822,7 +965,7 @@ impl TerminalDisplay {
         self.scroll_to(target);
     }
 
-    fn scroll_to(&mut self, offset: usize) {
+    fn scroll_to(&mut self, offset: usize) -> bool {
         let (screen, offset) = if let Some(context) = &mut self.context {
             (context.parser.screen_mut(), offset.max(1))
         } else {
@@ -831,10 +974,17 @@ impl TerminalDisplay {
         let current = screen.scrollback();
         screen.set_scrollback(offset);
         if screen.scrollback() != current {
-            self.clear_selection();
             self.dirty = true;
             self.refresh();
+            if let Some(drag) = self.selection_drag {
+                let end = self.selection_point(drag.x, drag.y, drag.cell_width);
+                if let Some(selection) = &mut self.selection {
+                    selection.end = end;
+                }
+            }
+            return true;
         }
+        false
     }
 
     fn drag_scrollbar_track(&mut self, drag: &mut Drag) {
@@ -933,24 +1083,120 @@ impl TerminalDisplay {
         self.selection.is_some_and(|s| s.anchor != s.end)
     }
 
-    pub fn selected_text(&self) -> Option<String> {
-        let ((first, start), (last, end)) = self.selection.filter(|s| s.anchor != s.end)?.bounds();
-        Some(self.view_screen().contents_between(first, start, last, end))
+    pub fn selected_text(&mut self) -> Option<String> {
+        let ((first, start_col), (last, end_col)) =
+            self.selection.filter(|s| s.anchor != s.end)?.bounds();
+        let (oldest, _, live_top) = self.line_bounds();
+        let screen = if let Some(context) = &mut self.context {
+            context.parser.screen_mut()
+        } else {
+            self.parser.screen_mut()
+        };
+        let (rows, cols) = screen.size();
+        let (rows, cols) = (rows.get(), cols.get());
+        let total_end = live_top + usize::from(rows);
+        if total_end == 0 || last < oldest || first >= total_end {
+            return None;
+        }
+        let max_line = total_end - 1;
+        let (first, start_col) = if first < oldest {
+            (oldest, 0)
+        } else {
+            (first, start_col.min(cols))
+        };
+        let (last, end_col) = if last > max_line {
+            (max_line, cols)
+        } else {
+            (last, end_col.min(cols))
+        };
+        if (first, start_col) >= (last, end_col) {
+            return None;
+        }
+
+        let saved_offset = screen.scrollback();
+        let mut out = String::new();
+        let mut line = first;
+        while line <= last {
+            let offset = live_top.saturating_sub(line);
+            screen.set_scrollback(offset);
+            let actual_view_top = live_top - screen.scrollback();
+            let chunk_start_row = (line - actual_view_top) as u16;
+            let chunk_end_line = last.min(actual_view_top + usize::from(rows) - 1);
+            let chunk_end_row = (chunk_end_line - actual_view_top) as u16;
+            let chunk_start_col = if line == first { start_col } else { 0 };
+            let chunk_end_col = if chunk_end_line == last {
+                end_col
+            } else {
+                cols
+            };
+            out.push_str(&screen.contents_between(
+                chunk_start_row,
+                chunk_start_col,
+                chunk_end_row,
+                chunk_end_col,
+            ));
+            if chunk_end_line < last && !screen.row_wrapped(chunk_end_row) {
+                out.push('\n');
+            }
+            line = chunk_end_line + 1;
+        }
+        if screen.scrollback() != saved_offset {
+            screen.set_scrollback(saved_offset);
+        }
+        Some(out)
     }
 
     pub fn clear_selection(&mut self) {
         self.selection = None;
+        self.selection_drag = None;
     }
 
-    fn selection_point(&self, x: f32, y: f32, cell_width: f32) -> (u16, u16) {
+    pub fn stop_selection_drag(&mut self) {
+        self.selection_drag = None;
+    }
+
+    fn can_scroll_direction(&self, direction: i32) -> bool {
+        let screen = self.view_screen();
+        let min_offset = usize::from(self.context.is_some());
+        if direction > 0 {
+            screen.scrollback() < screen.scrollback_len()
+        } else if direction < 0 {
+            screen.scrollback() > min_offset
+        } else {
+            false
+        }
+    }
+
+    fn drag_scroll_rate(&self, y: f32, height: f32) -> Option<(i32, f32)> {
+        let rows = self.view_screen().size().0.get();
+        let grid_bottom = f32::from(rows) * ROW_HEIGHT;
+        let bottom_edge = if height > 0.0 {
+            grid_bottom.min(height.max(ROW_HEIGHT))
+        } else {
+            grid_bottom
+        };
+        let (direction, overshoot) = if y < 0.0 {
+            (1, -y)
+        } else if y >= bottom_edge {
+            (-1, y - bottom_edge)
+        } else {
+            return None;
+        };
+        let rate = (SELECTION_AUTOSCROLL_MIN_LPS + overshoot * SELECTION_AUTOSCROLL_ACCEL)
+            .min(SELECTION_AUTOSCROLL_MAX_LPS);
+        Some((direction, rate))
+    }
+
+    fn selection_point(&self, x: f32, y: f32, cell_width: f32) -> (usize, u16) {
+        let (_, view_top, _) = self.line_bounds();
         let screen = self.view_screen();
         let (rows, cols) = screen.size();
         let (rows, cols) = (rows.get(), cols.get());
         if y < 0.0 {
-            return (0, 0);
+            return (view_top, 0);
         }
         if y >= f32::from(rows) * ROW_HEIGHT {
-            return (rows - 1, cols);
+            return (view_top + usize::from(rows - 1), cols);
         }
         let row = (y / ROW_HEIGHT).floor() as u16;
         let x = (x / cell_width).clamp(0.0, f32::from(cols));
@@ -962,19 +1208,167 @@ impl TerminalDisplay {
         {
             col = if x < f32::from(col) { col - 1 } else { col + 1 };
         }
-        (row, col)
+        (view_top + usize::from(row), col)
     }
 
-    fn drag_selection(&mut self, drag: &Drag, cell_width: f32) {
+    fn drag_selection(&mut self, drag: &Drag, cell_width: f32) -> bool {
         if drag.cancelled() {
             self.clear_selection();
-            return;
+            return false;
         }
         let end = self.selection_point(drag.x, drag.y, cell_width);
-        if drag.phase == Phase::Down {
-            self.selection = Some(Selection { anchor: end, end });
-        } else if let Some(selection) = &mut self.selection {
-            selection.end = end;
+        match drag.phase {
+            Phase::Down => {
+                self.selection = Some(Selection { anchor: end, end });
+                self.selection_drag = Some(SelectionDrag {
+                    x: drag.x,
+                    y: drag.y,
+                    height: drag.h,
+                    cell_width,
+                    last_tick: None,
+                    last_direction: 0,
+                    accumulator: 0.0,
+                });
+                false
+            }
+            Phase::Move => {
+                if let Some(selection) = &mut self.selection {
+                    selection.end = end;
+                }
+                let rate = self.drag_scroll_rate(drag.y, drag.h);
+                let can_scroll =
+                    rate.is_some_and(|(direction, _)| self.can_scroll_direction(direction));
+                let active = self.selection_drag.get_or_insert(SelectionDrag {
+                    x: drag.x,
+                    y: drag.y,
+                    height: drag.h,
+                    cell_width,
+                    last_tick: None,
+                    last_direction: 0,
+                    accumulator: 0.0,
+                });
+                active.x = drag.x;
+                active.y = drag.y;
+                active.height = drag.h;
+                active.cell_width = cell_width;
+                if let Some((direction, _)) = rate
+                    && can_scroll
+                {
+                    if active.last_direction != direction {
+                        active.last_direction = direction;
+                        active.last_tick = None;
+                        active.accumulator = 0.85;
+                    }
+                    true
+                } else {
+                    active.last_direction = 0;
+                    active.last_tick = None;
+                    active.accumulator = 0.0;
+                    false
+                }
+            }
+            Phase::Up => {
+                if let Some(selection) = &mut self.selection {
+                    selection.end = end;
+                }
+                self.selection_drag = None;
+                false
+            }
+        }
+    }
+
+    fn link_at(&self, x: f32, y: f32, cell_width: f32) -> Option<&LinkTarget> {
+        let (rows, cols) = self.view_screen().size();
+        if !(0.0..f32::from(cols.get()) * cell_width).contains(&x)
+            || !(0.0..f32::from(rows.get()) * ROW_HEIGHT).contains(&y)
+        {
+            return None;
+        }
+        let cell = (y / ROW_HEIGHT) as usize * usize::from(cols.get()) + (x / cell_width) as usize;
+        self.links
+            .iter()
+            .find(|link| link.cells.iter().any(|range| range.contains(&cell)))
+            .map(|link| &link.target)
+    }
+
+    fn click_link(&mut self, drag: &Drag, cell_width: f32) -> Option<LinkTarget> {
+        match drag.phase {
+            Phase::Down => {
+                self.pressed_link = self.link_at(drag.x, drag.y, cell_width).cloned();
+                None
+            }
+            Phase::Move => {
+                if drag.dx.hypot(drag.dy) > 4.0 {
+                    self.pressed_link = None;
+                }
+                None
+            }
+            Phase::Up => {
+                let pressed = self.pressed_link.take().filter(|target| {
+                    !drag.cancelled()
+                        && drag.dx.hypot(drag.dy) <= 4.0
+                        && (0.0..drag.w).contains(&drag.x)
+                        && (0.0..drag.h).contains(&drag.y)
+                        && self.link_at(drag.x, drag.y, cell_width) == Some(target)
+                });
+                let previous = self.last_clicked_link.take();
+                if drag.clicks == 2 && pressed == previous {
+                    return pressed;
+                }
+                self.last_clicked_link = pressed;
+                None
+            }
+        }
+    }
+
+    /// Advance auto-scroll when the pointer is held outside the terminal's top or bottom edge
+    /// during a selection drag. Returns `(changed, keep_polling)`.
+    pub fn poll_selection_scroll(&mut self, now: f64) -> (bool, bool) {
+        let Some(mut drag) = self.selection_drag else {
+            return (false, false);
+        };
+        if self.selection.is_none() {
+            self.selection_drag = None;
+            return (false, false);
+        }
+        let Some((direction, rate)) = self.drag_scroll_rate(drag.y, drag.height) else {
+            drag.last_direction = 0;
+            drag.last_tick = None;
+            drag.accumulator = 0.0;
+            self.selection_drag = Some(drag);
+            return (false, false);
+        };
+        if !self.can_scroll_direction(direction) {
+            drag.last_direction = 0;
+            drag.last_tick = None;
+            drag.accumulator = 0.0;
+            self.selection_drag = Some(drag);
+            return (false, false);
+        }
+        if drag.last_direction != direction {
+            drag.last_direction = direction;
+            drag.last_tick = None;
+            drag.accumulator = 0.85;
+        }
+        let dt = match drag.last_tick {
+            Some(previous) => (now - previous).clamp(0.0, 0.2) as f32,
+            None => SELECTION_AUTOSCROLL_INTERVAL_MS as f32 / 1_000.0,
+        };
+        drag.last_tick = Some(now);
+        drag.accumulator += rate * dt;
+        let steps = (drag.accumulator.floor() as i32).min(12);
+        if steps > 0 {
+            drag.accumulator -= steps as f32;
+            self.selection_drag = Some(drag);
+            let target = self
+                .view_screen()
+                .scrollback()
+                .saturating_add_signed((direction * steps) as isize);
+            let scrolled = self.scroll_to(target);
+            (scrolled, self.can_scroll_direction(direction))
+        } else {
+            self.selection_drag = Some(drag);
+            (false, true)
         }
     }
 
@@ -992,14 +1386,10 @@ impl TerminalDisplay {
         if offset != 0 {
             screen.set_scrollback(0);
         }
-        let (rows, cols) = screen.size();
-        let tail = usize::from(rows.get()).saturating_sub(28);
+        // Some CLIs place the composer near the top with blank rows below it.
+        let cols = screen.size().1;
         let mut text = String::new();
-        for line in screen
-            .rows(0, cols.get())
-            .take(tail.min(4))
-            .chain(screen.rows(0, cols.get()).skip(tail))
-        {
+        for line in screen.rows(0, cols.get()) {
             text.push_str(&line);
             text.push('\n');
         }
@@ -1237,6 +1627,7 @@ fn terminal_color(color: vt100::Color, fallback: Color) -> Color {
     }
 }
 
+#[cfg(test)]
 pub fn terminal_view<S: 'static>(
     display: &TerminalDisplay,
     id: u64,
@@ -1244,6 +1635,27 @@ pub fn terminal_view<S: 'static>(
     resize: impl Fn(&mut S, u16, u16) + Copy + 'static,
     scroll: impl Fn(&mut S, i32) + Copy + 'static,
     display_mut: impl Fn(&mut S) -> Option<&mut TerminalDisplay> + Copy + 'static,
+) -> El {
+    let has_outline = !display.turns.commands.is_empty() || display.showing_command_context();
+    terminal_view_with_outline(
+        display,
+        (id, has_outline),
+        input,
+        resize,
+        scroll,
+        display_mut,
+        |_, _, _| {},
+    )
+}
+
+pub fn terminal_view_with_outline<S: 'static>(
+    display: &TerminalDisplay,
+    (id, show_outline): (u64, bool),
+    input: impl Fn(&mut S, Vec<u8>) + Copy + 'static,
+    resize: impl Fn(&mut S, u16, u16) + Copy + 'static,
+    scroll: impl Fn(&mut S, i32) + Copy + 'static,
+    display_mut: impl Fn(&mut S) -> Option<&mut TerminalDisplay> + Copy + 'static,
+    open_link: impl Fn(&mut S, LinkTarget, &mut Tx) + 'static,
 ) -> El {
     let screen = display.view_screen();
     let (rows, cols) = screen.size();
@@ -1277,9 +1689,16 @@ pub fn terminal_view<S: 'static>(
         .drag_threshold(0.0)
         .on_drag(move |s: &mut S, drag, tx| {
             if let Some(display) = display_mut(s) {
-                display.drag_selection(drag, cell_width);
+                let auto_scroll = display.drag_selection(drag, cell_width);
                 if drag.phase == Phase::Down {
                     tx.focus(terminal_key(id), false);
+                }
+                if auto_scroll {
+                    tx.wake_after(Duration::from_millis(SELECTION_AUTOSCROLL_INTERVAL_MS));
+                }
+                if let Some(link) = display.click_link(drag, cell_width) {
+                    display.clear_selection();
+                    open_link(s, link, tx);
                 }
                 tx.instant();
             }
@@ -1380,25 +1799,47 @@ pub fn terminal_view<S: 'static>(
             true
         });
 
+    let columns = usize::from(cols);
+    terminal = terminal.children(display.links.iter().flat_map(|link| {
+        link.cells.iter().map(|cells| {
+            el().key(format!("terminal-link-{}", cells.start))
+                .absolute(
+                    (cells.start % columns) as f32 * cell_width,
+                    (cells.start / columns) as f32 * ROW_HEIGHT + ROW_HEIGHT - 2.0,
+                )
+                .size((cells.end - cells.start) as f32 * cell_width, 1.0)
+                .fill(ACCENT.alpha(0.78))
+                .inert()
+                .a11y_hidden()
+        })
+    }));
+
     if let Some(selection) = display.selection.filter(|_| display.has_selection()) {
+        let (_, view_top, _) = display.line_bounds();
+        let view_end = view_top + usize::from(rows);
         let ((first, _), (last, _)) = selection.bounds();
-        terminal = terminal.children((first..=last).filter_map(|row| {
-            let columns = selection.columns_in(row, cols)?;
-            Some(
-                el().key(format!("terminal-selection-{row}"))
-                    .absolute(
-                        f32::from(columns.start) * cell_width,
-                        f32::from(row) * ROW_HEIGHT,
-                    )
-                    .size(
-                        f32::from(columns.end - columns.start) * cell_width,
-                        ROW_HEIGHT,
-                    )
-                    .fill(SELECTION)
-                    .inert()
-                    .a11y_hidden(),
-            )
-        }));
+        if view_end > 0 && last >= view_top && first < view_end {
+            let visible_start = first.max(view_top);
+            let visible_end = last.min(view_end - 1);
+            terminal = terminal.children((visible_start..=visible_end).filter_map(|line| {
+                let row = (line - view_top) as u16;
+                let columns = selection.columns_in(line, cols)?;
+                Some(
+                    el().key(format!("terminal-selection-{row}"))
+                        .absolute(
+                            f32::from(columns.start) * cell_width,
+                            f32::from(row) * ROW_HEIGHT,
+                        )
+                        .size(
+                            f32::from(columns.end - columns.start) * cell_width,
+                            ROW_HEIGHT,
+                        )
+                        .fill(SELECTION)
+                        .inert()
+                        .a11y_hidden(),
+                )
+            }));
+        }
     }
 
     let highlight = if let Some(context) = &display.context {
@@ -1474,6 +1915,8 @@ pub fn terminal_view<S: 'static>(
             tx.instant();
             true
         });
+    let has_outline =
+        show_outline && (!display.turns.commands.is_empty() || display.showing_command_context());
     row()
         .w_full()
         .grow(1.0)
@@ -1482,7 +1925,7 @@ pub fn terminal_view<S: 'static>(
         .gap(8.0)
         .fill(BACKGROUND)
         .child(terminal_pane)
-        .child(command_list(display, id, display_mut))
+        .children(has_outline.then(|| command_list(display, id, display_mut)))
 }
 
 fn terminal_edge_scrollbar<S: 'static>(
@@ -1528,7 +1971,11 @@ fn terminal_edge_scrollbar<S: 'static>(
                 .h(thumb.height)
                 .instant_changes()
                 .radius(3.0)
-                .fill(if active { ACCENT } else { ACCENT.alpha(0.55) })
+                .fill(if active {
+                    ACCENT.alpha(0.88)
+                } else {
+                    ACCENT.alpha(0.30)
+                })
                 .inert()
                 .a11y_hidden(),
         );
@@ -1607,17 +2054,26 @@ fn terminal_edge_scrollbar<S: 'static>(
     let badge_top = thumb.badge_top(track_height);
     let badge_key = format!("terminal-scroll-badge-{id}");
     let badge_track_key = format!("terminal-scrollbar-{id}");
-    let badge_bg = Color {
-        r: 0.032,
-        g: 0.035,
-        b: 0.044,
-        a: 0.94,
+    let badge_bg = if active {
+        Color {
+            r: 0.011,
+            g: 0.013,
+            b: 0.018,
+            a: 0.94,
+        }
+    } else {
+        Color {
+            r: 0.006,
+            g: 0.008,
+            b: 0.011,
+            a: 0.38,
+        }
     };
     let badge_hover = Color {
-        r: 0.052,
-        g: 0.058,
-        b: 0.072,
-        a: 0.98,
+        r: 0.020,
+        g: 0.025,
+        b: 0.034,
+        a: 0.96,
     };
     let mut badge = row()
         .key(badge_key)
@@ -1630,30 +2086,34 @@ fn terminal_edge_scrollbar<S: 'static>(
         )
         .size(SCROLL_BADGE_WIDTH, SCROLL_BADGE_HEIGHT)
         .instant_changes()
+        .hover_group()
         .center()
-        .radius(8.0)
+        .radius(7.0)
         .continuous_corners()
         .fill(badge_bg)
         .border(
             1.0,
             if active {
-                ACCENT.alpha(0.85)
+                ACCENT.alpha(0.75)
             } else if scrollable {
-                ACCENT.alpha(0.45)
+                HAIRLINE.alpha(0.55)
             } else {
-                MUTED.alpha(0.38)
+                HAIRLINE.alpha(0.28)
             },
         )
-        .child(
-            text(badge_text)
-                .font(TextStyle::new(11.0, 600.0))
-                .color(if active || scrollable {
-                    FOREGROUND
-                } else {
-                    MUTED
-                })
-                .a11y_hidden(),
-        );
+        .child({
+            let label_el = text(badge_text)
+                .font(TextStyle::new(11.0, 600.0).mono())
+                .color(if active { FOREGROUND } else { MUTED })
+                .a11y_hidden();
+            if active {
+                label_el
+            } else if scrollable {
+                label_el.group_opacity(0.48, 1.0)
+            } else {
+                label_el.opacity(0.40)
+            }
+        });
     if scrollable {
         badge = badge
             .role("slider")
@@ -1717,34 +2177,46 @@ fn command_list<S: 'static>(
                     number, preview, ..
                 } = &commands[i];
                 let number = *number;
+                let is_selected = selected == Some(number);
                 row()
                     .w_full()
                     .h(COMMAND_ROW_HEIGHT)
                     .gap(6.0)
-                    .px(5.0)
+                    .px(7.0)
                     .center_y()
-                    .radius(8.0)
+                    .radius(6.0)
                     .continuous_corners()
                     .role("button")
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .hover(SURFACE_MUTED)
-                    .fill(if selected == Some(number) {
-                        SURFACE_MUTED
+                    .hover(SURFACE_RAISED)
+                    .fill(if is_selected {
+                        ACCENT.alpha(0.12)
                     } else {
-                        BACKGROUND
+                        Color::TRANSPARENT
                     })
+                    .border(
+                        if is_selected { 1.0 } else { 0.0 },
+                        if is_selected {
+                            ACCENT.alpha(0.34)
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
                     .label(format!("{number}. {preview}"))
                     .help(preview.as_ref())
                     .child(
-                        text(number.to_string())
-                            .font(TextStyle::new(11.0, 600.0))
+                        text(format!("{number:02}"))
+                            .font(TextStyle::new(10.5, 600.0).mono())
                             .color(ACCENT)
                             .a11y_hidden(),
                     )
                     .child(
                         text(preview.as_ref())
-                            .font(TextStyle::new(11.0, 400.0))
+                            .font(TextStyle::new(
+                                11.5,
+                                if is_selected { 550.0 } else { 400.0 },
+                            ))
                             .color(FOREGROUND)
                             .min_w(0.0)
                             .truncate()
@@ -1762,12 +2234,13 @@ fn command_list<S: 'static>(
         .virtual_rows_version(version);
     let mut header = row()
         .w_full()
-        .h(24.0)
-        .px(4.0)
+        .h(28.0)
+        .px(6.0)
         .center_y()
         .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], HAIRLINE)
         .child(
-            text("对话目录")
+            text(format!("对话目录 · {}", display.turns.commands.len()))
                 .font(TextStyle::new(11.0, 600.0))
                 .color(MUTED),
         );
@@ -1787,16 +2260,18 @@ fn command_list<S: 'static>(
                 .px(6.0)
                 .h(20.0)
                 .center()
-                .radius(6.0)
+                .radius(5.0)
                 .continuous_corners()
-                .hover(SURFACE_MUTED)
+                .fill(ACCENT.alpha(0.12))
+                .hover(ACCENT.alpha(0.22))
+                .border(1.0, ACCENT.alpha(0.32))
                 .child(
                     text(if context.summary_only {
                         "摘要 · 返回"
                     } else {
-                        "返回"
+                        "返回实时"
                     })
-                    .font(TextStyle::new(10.5, 500.0))
+                    .font(TextStyle::new(10.5, 550.0))
                     .color(ACCENT)
                     .a11y_hidden(),
                 )
@@ -1815,7 +2290,8 @@ fn command_list<S: 'static>(
         .h_full()
         .min_h(0.0)
         .pl(8.0)
-        .border_sides([0.0, 0.0, 0.0, 1.0], SURFACE_MUTED)
+        .gap(4.0)
+        .border_sides([0.0, 0.0, 0.0, 1.0], HAIRLINE)
         .child(header)
         .child(
             col()
@@ -2026,6 +2502,50 @@ fn tilde_sequence(code: u8, mods: Mods) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrollbar_thumb_fits_a_short_track() {
+        for height in [0.0, 1.0, ROW_HEIGHT, 27.0, 28.0, 100.0] {
+            for offset in [0, 4, 8] {
+                let thumb = ScrollThumb::new(height, 1, 8, offset);
+                assert!(thumb.height >= 0.0 && thumb.top >= 0.0);
+                assert!(thumb.top + thumb.height <= height);
+                assert!(thumb.badge_top(height) >= 0.0);
+            }
+        }
+
+        let mut display = TerminalDisplay::new(40, 1);
+        display.process(b"first\r\nsecond");
+        display.refresh();
+        let mut runtime = rune::Runtime::new(
+            display,
+            |display, _| terminal_view(display, 1, |_, _| {}, |_, _, _| {}, |_, _| {}, |d| Some(d)),
+            (400.0, ROW_HEIGHT + 6.0),
+            rune::Env::new(true, 1.0),
+        );
+        for _ in 0..4 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([_, _, _, track_height], _) = runtime.presented("terminal-scrollbar-1").unwrap();
+        let ([_, _, _, thumb_height], _) = runtime.presented("terminal-scroll-thumb-1").unwrap();
+        assert!(track_height < SCROLLBAR_THUMB_MIN);
+        assert!(thumb_height <= track_height);
+    }
+
+    #[test]
+    fn cursor_only_output_reuses_visible_links() {
+        let mut display = TerminalDisplay::new(40, 3);
+        display.process(b"https://example.com");
+        assert!(display.refresh());
+        let cached = display.links.as_ptr();
+        assert_eq!(display.links.len(), 1);
+        display.process(b"\x1b[2;1H");
+        assert!(!display.refresh());
+        assert_eq!(display.links.as_ptr(), cached);
+        display.process(b"\x1b[1;1H\x1b[2K");
+        assert!(display.refresh());
+        assert!(display.links.is_empty());
+    }
 
     #[test]
     fn terminal_retains_wide_cells_attributes_and_unchanged_rows() {
@@ -2519,6 +3039,62 @@ mod tests {
     }
 
     #[test]
+    fn terminal_link_double_click_opens_targets_without_taking_over_drag_selection() {
+        let mut display = TerminalDisplay::new(40, 4);
+        display.process("产物 workflow/02-选题.md:34\r\n网址 https://google.com".as_bytes());
+        display.refresh();
+        let mut runtime = rune::Runtime::new(
+            (display, Vec::new()),
+            |state: &(TerminalDisplay, Vec<LinkTarget>), _| {
+                terminal_view_with_outline(
+                    &state.0,
+                    (1, false),
+                    |_, _| {},
+                    |_, _, _| {},
+                    |_, _| {},
+                    |state: &mut (TerminalDisplay, Vec<LinkTarget>)| Some(&mut state.0),
+                    |state, target, _| state.1.push(target),
+                )
+            },
+            (480.0, 120.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let ([x, y, _, _], _) = runtime.presented("terminal-link-5").unwrap();
+        let path = (x + 5.0, y - 8.0);
+        let click = |runtime: &mut rune::Runtime<(TerminalDisplay, Vec<LinkTarget>)>, (x, y)| {
+            runtime.pointer_move(x, y);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.08);
+        };
+        click(&mut runtime, path);
+        assert!(runtime.state.1.is_empty());
+        click(&mut runtime, path);
+        assert_eq!(
+            runtime.state.1,
+            [LinkTarget::Local("workflow/02-选题.md".into())]
+        );
+
+        let ([x, y, _, _], _) = runtime.presented("terminal-link-45").unwrap();
+        let website = (x + 6.0, y - 8.0);
+        click(&mut runtime, website);
+        click(&mut runtime, website);
+        assert_eq!(
+            runtime.state.1[1],
+            LinkTarget::Web("https://google.com".into())
+        );
+
+        runtime.pointer_move(path.0, path.1);
+        runtime.pointer_down(path.0, path.1);
+        runtime.pointer_move(path.0 + 70.0, path.1);
+        runtime.pointer_up(path.0 + 70.0, path.1);
+        runtime.frame(0.08);
+        assert!(runtime.state.0.has_selection());
+        assert_eq!(runtime.state.1.len(), 2);
+    }
+
+    #[test]
     fn selection_copies_wide_characters_and_joins_soft_wrapped_rows() {
         let mut display = TerminalDisplay::new(5, 3);
         display.process("ab你Cxy\r\ndone".as_bytes());
@@ -2676,5 +3252,172 @@ mod tests {
             "\x1b[200~echo 你好\rsecond\r[201~\x1b[201~".as_bytes()
         );
         assert_eq!(paste_bytes("\r\n\t", false), b"\r\t");
+    }
+
+    #[test]
+    fn drag_selection_auto_scrolls_up_and_down_across_screens_and_copies_full_range() {
+        fn view(display: &TerminalDisplay, _: &mut rune::Cx<TerminalDisplay>) -> El {
+            col().w_full().h_full().child(terminal_view(
+                display,
+                1,
+                |_, _| {},
+                TerminalDisplay::resize,
+                TerminalDisplay::scroll,
+                |display| Some(display),
+            ))
+        }
+
+        let mut display = TerminalDisplay::new(40, 8);
+        for line in 1..=60 {
+            display.process(format!("line {line:02}\r\n").as_bytes());
+        }
+        display.refresh();
+
+        let clipboard = rune::clipboard::memory();
+        let mut runtime =
+            rune::Runtime::new(display, view, (650.0, 220.0), rune::Env::new(true, 1.0));
+        runtime.use_clipboard(&clipboard);
+        runtime.poll = Some(|display: &mut TerminalDisplay, now, tx| {
+            let (scrolled, keep) = display.poll_selection_scroll(now);
+            if keep {
+                tx.wake_after(Duration::from_millis(SELECTION_AUTOSCROLL_INTERVAL_MS));
+            }
+            scrolled
+        });
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+
+        let ([x, y, _, h], _) = runtime.presented("terminal-1").unwrap();
+        let cell_width = (rune::text::advance("MMMM", FONT) / 4.0).max(1.0);
+        assert_eq!(runtime.state.parser.screen().scrollback(), 0);
+
+        // Start selecting near the bottom and drag past the top edge, then hold pointer steady.
+        let start_x = x + 7.0 * cell_width;
+        let start_y = y + h - ROW_HEIGHT * 1.5;
+        runtime.pointer_down(start_x, start_y);
+        runtime.pointer_move(x + 2.0 * cell_width, y - 40.0);
+        for _ in 0..45 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let scrolled_up = runtime.state.parser.screen().scrollback();
+        assert!(
+            scrolled_up >= 15,
+            "expected upward auto-scroll, got {scrolled_up}"
+        );
+
+        // Returning the pointer inside the viewport stops auto-scroll on subsequent frames.
+        let inside_y = y + ROW_HEIGHT * 1.5;
+        runtime.pointer_move(x + 2.0 * cell_width, inside_y);
+        runtime.frame(1.0 / 60.0);
+        let settled_up = runtime.state.parser.screen().scrollback();
+        for _ in 0..15 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(runtime.state.parser.screen().scrollback(), settled_up);
+
+        runtime.pointer_up(x + 2.0 * cell_width, inside_y);
+        runtime.frame(1.0 / 60.0);
+
+        // Copy via Ctrl+C should include lines across multiple screens, not just the visible viewport.
+        let ctrl_c = KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        runtime.key(ctrl_c);
+        runtime.frame(1.0 / 60.0);
+        let copied = clipboard.text().expect("copied cross-screen selection");
+        let copied_lines: Vec<&str> = copied.lines().collect();
+        let visible_rows = usize::from(runtime.state.parser.screen().size().0.get());
+        assert!(
+            copied_lines.len() > visible_rows + 5,
+            "expected selection spanning more than one screen ({visible_rows} rows), got {} lines",
+            copied_lines.len()
+        );
+        assert!(copied.contains("line 59") || copied.contains("line 60"));
+        assert_eq!(runtime.state.parser.screen().scrollback(), settled_up);
+
+        // Dragging from the top of history past the bottom edge auto-scrolls downward.
+        runtime.state.scroll(i32::MAX);
+        runtime.frame(1.0 / 60.0);
+        let at_top = runtime.state.parser.screen().scrollback();
+        assert!(at_top > 30);
+
+        runtime.pointer_down(x + cell_width, y + 4.0);
+        runtime.pointer_move(x + 6.0 * cell_width, y + h + 45.0);
+        for _ in 0..45 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let after_down = runtime.state.parser.screen().scrollback();
+        assert!(
+            after_down + 15 <= at_top,
+            "expected downward auto-scroll from {at_top}, got {after_down}"
+        );
+        runtime.pointer_up(x + 6.0 * cell_width, y + h + 45.0);
+        runtime.frame(1.0 / 60.0);
+
+        let down_selected = runtime
+            .state
+            .selected_text()
+            .expect("downward cross-screen selection");
+        assert!(down_selected.contains("ine 01"));
+        assert!(down_selected.lines().count() > visible_rows + 5);
+        assert_eq!(runtime.state.parser.screen().scrollback(), after_down);
+    }
+
+    #[test]
+    fn cross_screen_selection_joins_soft_wraps_and_survives_scroll_and_eviction() {
+        let mut display = TerminalDisplay::new(8, 3);
+        display.process("alpha你beta\r\nsecond\r\nthird\r\nfourth\r\nfifth".as_bytes());
+        display.refresh();
+
+        // Lines: 0="alpha你b" (wrapped), 1="eta", 2="second", 3="third", 4="fourth", 5="fifth"
+        display.selection = Some(Selection {
+            anchor: (0, 5),
+            end: (5, 3),
+        });
+        assert_eq!(
+            display.selected_text().as_deref(),
+            Some("你beta\nsecond\nthird\nfourth\nfif")
+        );
+
+        // Scrolling keeps the selection intact and preserves the scroll offset after reading text.
+        display.scroll(2);
+        assert_eq!(display.parser.screen().scrollback(), 2);
+        assert_eq!(
+            display.selected_text().as_deref(),
+            Some("你beta\nsecond\nthird\nfourth\nfif")
+        );
+        assert_eq!(display.parser.screen().scrollback(), 2);
+
+        // Evicting scrollback history past the selection clears it cleanly without panicking.
+        for _ in 0..2_020 {
+            display.process(b"overflow\r\n");
+        }
+        display.refresh();
+        assert!(!display.has_selection());
+        assert_eq!(display.selected_text(), None);
+
+        // Alternate screen has no scrollback and must not auto-scroll on edge drag.
+        display.process(b"\x1b[?1049h\x1b[Halt screen");
+        display.refresh();
+        display.selection = Some(Selection {
+            anchor: (0, 0),
+            end: (0, 3),
+        });
+        display.selection_drag = Some(SelectionDrag {
+            x: 10.0,
+            y: -30.0,
+            height: 57.0,
+            cell_width: 8.0,
+            last_tick: None,
+            last_direction: 1,
+            accumulator: 0.9,
+        });
+        assert_eq!(display.poll_selection_scroll(1.0), (false, false));
     }
 }

@@ -259,6 +259,24 @@ pub fn enable(root: &Path, executable: &Path, agents: &[String]) -> Result<Vec<P
     }
     let pending = prepare(root, &codex_root, executable, agents)?;
     let mut changed = Vec::new();
+    if codex_root != root {
+        // Codex only loads the shared hooks when the worktree has a .codex directory.
+        let directory = root.join(".codex");
+        match fs::create_dir(&directory) {
+            Ok(()) => changed.push(directory),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let metadata = fs::symlink_metadata(&directory)
+                    .map_err(|error| format!("cannot inspect {}: {error}", directory.display()))?;
+                if !metadata.is_dir() || is_redirect(&directory, &metadata) {
+                    return Err(format!(
+                        "Codex worktree settings path is not a regular directory: {}",
+                        directory.display()
+                    ));
+                }
+            }
+            Err(error) => return Err(format!("cannot create {}: {error}", directory.display())),
+        }
+    }
     for file in pending {
         if file.original.as_deref() == Some(file.content.as_slice()) {
             continue;
@@ -848,9 +866,24 @@ mod tests {
         enable(&wt, &exe, &["codex".into(), "agy".into()]).unwrap();
 
         assert!(main.join(".codex/hooks.json").is_file());
+        let local_codex = wt.join(".codex");
+        assert!(local_codex.is_dir());
+        assert!(!local_codex.join("hooks.json").exists());
         assert!(!main.join(".agents-go/project.json").exists());
         assert!(wt.join(".agents-go/project.json").is_file());
         assert!(wt.join(".agents/hooks.json").is_file());
+
+        let local_config = local_codex.join("config.toml");
+        fs::write(&local_config, b"# Existing worktree configuration\n").unwrap();
+        assert!(
+            enable(&wt, &exe, &["codex".into(), "agy".into()])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fs::read(local_config).unwrap(),
+            b"# Existing worktree configuration\n"
+        );
     }
 
     #[test]

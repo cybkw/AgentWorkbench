@@ -1,33 +1,342 @@
-use rune::{WindowHandle, raw_window_handle::RawWindowHandle};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SC_MINIMIZE, SW_MINIMIZE, ShowWindow, WM_CLOSE, WM_NCDESTROY, WM_SYSCOMMAND,
+use std::{
+    cell::RefCell,
+    io,
+    mem::size_of,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    process::Command,
+    ptr::{null, null_mut},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering},
+    },
 };
 
-const MINIMIZE_SUBCLASS: usize = 0x4157_4d43;
+use rune::{Tx, Waker, WindowHandle, raw_window_handle::RawWindowHandle};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    RemoveWindowSubclass, SE_ERR_NOASSOC, SetWindowSubclass, Shell_NotifyIconW, ShellExecuteW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GWLP_HINSTANCE, GetCursorPos,
+    GetWindowLongPtrW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LoadIconW, LoadImageW,
+    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW, SC_MINIMIZE, SW_HIDE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
+    WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SYSCOMMAND,
+};
 
-pub(crate) fn minimize_on_close(window: &WindowHandle) {
+const WORKBENCH_SUBCLASS: usize = 0x4157_4d43;
+const TRAY_ICON_ID: u32 = 1;
+const WM_AWB_MINIMIZE_TO_TRAY: u32 = WM_APP + 0x40;
+const WM_AWB_TRAY_EVENT: u32 = WM_APP + 0x41;
+const MENU_SHOW_WINDOW: usize = 1001;
+const MENU_QUIT_APP: usize = 1002;
+
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_ICON_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TRAY_ICON_HANDLE: AtomicIsize = AtomicIsize::new(0);
+static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TRAY_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+static WINDOW_WAKER: Mutex<Option<Waker>> = Mutex::new(None);
+
+thread_local! {
+    static MAIN_WINDOW: RefCell<Option<WindowHandle>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn local_timestamp() -> String {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLocalTime(time: *mut SYSTEMTIME);
+    }
+    let mut time = SYSTEMTIME::default();
+    // SAFETY: GetLocalTime writes a SYSTEMTIME to a valid, initialized buffer.
+    unsafe { GetLocalTime(&mut time) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+    )
+}
+
+pub(crate) fn register_window_waker(waker: Waker) {
+    if let Ok(mut guard) = WINDOW_WAKER.lock() {
+        *guard = Some(waker);
+    }
+}
+
+fn wake_app() {
+    if let Ok(guard) = WINDOW_WAKER.lock()
+        && let Some(waker) = guard.as_ref()
+    {
+        waker();
+    }
+}
+
+pub(crate) fn take_close_requested() -> bool {
+    CLOSE_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn take_tray_quit_requested() -> bool {
+    TRAY_QUIT_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn minimize_to_tray() -> bool {
+    let hwnd = MAIN_HWND.load(Ordering::Acquire) as HWND;
+    if hwnd.is_null() {
+        return false;
+    }
+    // SAFETY: `MAIN_HWND` is cleared on `WM_NCDESTROY`; posting a custom message runs tray setup
+    // and window hiding on the window's owning UI thread.
+    unsafe { PostMessageW(hwnd, WM_AWB_MINIMIZE_TO_TRAY, 0, 0) != 0 }
+}
+
+pub(crate) fn open_local_path(path: &Path) -> io::Result<()> {
+    let path = crate::projects::canonical_compatible_path(path);
+    let extension = path.extension().map(|ext| ext.to_ascii_lowercase());
+    let extension = extension.as_deref().and_then(|ext| ext.to_str());
+    if path.metadata()?.is_file() {
+        if matches!(
+            extension,
+            Some(
+                "appinstaller"
+                    | "application"
+                    | "appref-ms"
+                    | "com"
+                    | "cpl"
+                    | "dll"
+                    | "exe"
+                    | "jar"
+                    | "lnk"
+                    | "msc"
+                    | "msi"
+                    | "msp"
+                    | "mst"
+                    | "pif"
+                    | "scr"
+                    | "url"
+                    | "website"
+            )
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "此路径指向程序、安装包或快捷方式",
+            ));
+        }
+        if matches!(
+            extension,
+            Some(
+                "ahk"
+                    | "bat"
+                    | "cmd"
+                    | "hta"
+                    | "inf"
+                    | "ins"
+                    | "isp"
+                    | "js"
+                    | "jse"
+                    | "pl"
+                    | "ps1"
+                    | "psm1"
+                    | "py"
+                    | "pyw"
+                    | "rb"
+                    | "reg"
+                    | "sct"
+                    | "sh"
+                    | "vb"
+                    | "vbe"
+                    | "vbs"
+                    | "ws"
+                    | "wsc"
+                    | "wsf"
+                    | "wsh"
+            )
+        ) {
+            return open_as_text(&path);
+        }
+    }
+
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: Both strings are NUL-terminated, and Windows gets a literal path and no arguments.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            windows_sys::w!("open"),
+            name.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as usize;
+    if result > 32 {
+        return Ok(());
+    }
+    if result == SE_ERR_NOASSOC as usize
+        && matches!(extension, Some("log" | "markdown" | "md" | "txt"))
+    {
+        return open_as_text(&path);
+    }
+    Err(io::Error::other(format!(
+        "Windows 无法打开路径（错误 {result}）"
+    )))
+}
+
+fn open_as_text(path: &Path) -> io::Result<()> {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法定位 Windows 系统目录"))?;
+    Command::new(system_root.join("System32").join("notepad.exe"))
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+
+pub(crate) fn install_window_controls(window: &WindowHandle) {
+    MAIN_WINDOW.set(Some(window.clone()));
     let installed = window.with_raw_handle(|handle| {
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {
             return Err("expected a Win32 window handle");
         };
+        let hwnd = handle.hwnd.get() as HWND;
         // SAFETY: Rune calls this on the window's owning UI thread. The subclass owns no data.
-        let installed = unsafe {
-            SetWindowSubclass(
-                handle.hwnd.get() as HWND,
-                Some(subclass),
-                MINIMIZE_SUBCLASS,
-                0,
-            )
-        };
+        let installed = unsafe { SetWindowSubclass(hwnd, Some(subclass), WORKBENCH_SUBCLASS, 0) };
         if installed == 0 {
             return Err("SetWindowSubclass failed");
         }
+        MAIN_HWND.store(hwnd as isize, Ordering::Release);
+        // SAFETY: Passing a static NUL-terminated UTF-16 string to RegisterWindowMessageW.
+        let msg = unsafe { RegisterWindowMessageW(windows_sys::w!("TaskbarCreated")) };
+        TASKBAR_CREATED_MSG.store(msg, Ordering::Release);
         Ok(())
     });
     if let Err(error) = installed.and_then(|result| result.map_err(str::to_owned)) {
-        eprintln!("Could not enable minimize on close: {error}");
+        eprintln!("Could not install workbench window controls: {error}");
+    }
+}
+
+pub(crate) fn confirm_rune_close(state: &mut crate::app::State, tx: &mut Tx) {
+    // Rune's accessibility action closes through its host without sending WM_CLOSE.
+    if !rune::quitting() {
+        state.request_quit(tx);
+        MAIN_WINDOW.with_borrow(|window| {
+            if let Some(window) = window {
+                window.open();
+            }
+        });
+    }
+}
+
+unsafe fn tray_icon_handle(hwnd: HWND) -> HICON {
+    let existing = TRAY_ICON_HANDLE.load(Ordering::Acquire) as HICON;
+    if !existing.is_null() {
+        return existing;
+    }
+    // SAFETY: Valid live window handle on UI thread.
+    let instance = unsafe { GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) } as *mut core::ffi::c_void;
+    let loaded = unsafe {
+        LoadImageW(
+            instance,
+            std::ptr::without_provenance::<u16>(1),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE,
+        ) as HICON
+    };
+    if !loaded.is_null() {
+        TRAY_ICON_HANDLE.store(loaded as isize, Ordering::Release);
+        return loaded;
+    }
+    unsafe { LoadIconW(null_mut(), IDI_APPLICATION) }
+}
+
+unsafe fn build_notify_data(hwnd: HWND, with_icon_and_tip: bool) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    if with_icon_and_tip {
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_AWB_TRAY_EVENT;
+        nid.hIcon = unsafe { tray_icon_handle(hwnd) };
+        let tip: Vec<u16> = "Agent Workbench".encode_utf16().collect();
+        let len = tip.len().min(nid.szTip.len().saturating_sub(1));
+        nid.szTip[..len].copy_from_slice(&tip[..len]);
+    }
+    nid
+}
+
+unsafe fn add_tray_icon(hwnd: HWND) -> bool {
+    let nid = unsafe { build_notify_data(hwnd, true) };
+    let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) != 0 };
+    if ok {
+        TRAY_ICON_ACTIVE.store(true, Ordering::Release);
+    }
+    ok
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    if TRAY_ICON_ACTIVE.swap(false, Ordering::AcqRel) {
+        let nid = unsafe { build_notify_data(hwnd, false) };
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+}
+
+unsafe fn restore_from_tray(hwnd: HWND) {
+    unsafe {
+        remove_tray_icon(hwnd);
+        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe fn show_tray_context_menu(hwnd: HWND) {
+    // SAFETY: Executed on the window's owning UI thread in response to WM_RBUTTONUP.
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_SHOW_WINDOW,
+            windows_sys::w!("显示工作台"),
+        );
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, MENU_QUIT_APP, windows_sys::w!("完全退出"));
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        // Per Win32 TrackPopupMenu docs, set foreground before tracking and post WM_NULL after.
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        ) as usize;
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+
+        match cmd {
+            MENU_SHOW_WINDOW => restore_from_tray(hwnd),
+            MENU_QUIT_APP => {
+                remove_tray_icon(hwnd);
+                TRAY_QUIT_REQUESTED.store(true, Ordering::Release);
+                wake_app();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -39,20 +348,48 @@ unsafe extern "system" fn subclass(
     id: usize,
     _: usize,
 ) -> LRESULT {
-    if message == WM_CLOSE && !rune::quitting() {
-        // SAFETY: this callback receives a live window on its owner thread. The normal minimize
-        // command updates winit's window state, and posting it avoids reentering the close handler.
+    if message == WM_AWB_MINIMIZE_TO_TRAY {
         unsafe {
-            if PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as WPARAM, 0) == 0 {
+            if TRAY_ICON_ACTIVE.load(Ordering::Acquire) || add_tray_icon(hwnd) {
+                ShowWindow(hwnd, SW_HIDE);
+            } else if PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as WPARAM, 0) == 0 {
                 ShowWindow(hwnd, SW_MINIMIZE);
             }
         }
+        return 0;
+    }
+    if message == WM_AWB_TRAY_EVENT {
+        let event = (lparam as u32) & 0xffff;
+        unsafe {
+            match event {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore_from_tray(hwnd),
+                WM_RBUTTONUP => show_tray_context_menu(hwnd),
+                _ => {}
+            }
+        }
+        return 0;
+    }
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+    if taskbar_msg != 0 && message == taskbar_msg && TRAY_ICON_ACTIVE.load(Ordering::Acquire) {
+        unsafe {
+            add_tray_icon(hwnd);
+        }
+    }
+    if message == WM_CLOSE && !rune::quitting() {
+        CLOSE_REQUESTED.store(true, Ordering::Release);
+        wake_app();
         return 0;
     }
     // SAFETY: remove only our subclass when the window is destroyed. Preserve the rest of the
     // window's message chain, including Windows shutdown and Rune's own explicit quit.
     unsafe {
         if message == WM_NCDESTROY {
+            remove_tray_icon(hwnd);
+            let icon = TRAY_ICON_HANDLE.swap(0, Ordering::AcqRel) as HICON;
+            if !icon.is_null() {
+                DestroyIcon(icon);
+            }
+            MAIN_HWND.store(0, Ordering::Release);
             RemoveWindowSubclass(hwnd, Some(subclass), id);
         }
         DefSubclassProc(hwnd, message, wparam, lparam)

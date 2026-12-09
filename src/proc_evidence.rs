@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::io;
 use std::mem::{offset_of, size_of, size_of_val};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::Arc;
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
@@ -30,6 +32,8 @@ pub struct ProcessEvidence {
 pub(super) struct JobEvidence {
     members: Vec<(u32, OwnedHandle, ProcessEvidence)>,
     pid_buffer: Vec<usize>,
+    untracked: HashSet<u32>,
+    evidence: Arc<[ProcessEvidence]>,
 }
 
 impl JobEvidence {
@@ -37,6 +41,8 @@ impl JobEvidence {
         Self {
             members: Vec::new(),
             pid_buffer: vec![0; HEADER_WORDS + 16],
+            untracked: HashSet::new(),
+            evidence: Arc::default(),
         }
     }
 
@@ -44,35 +50,40 @@ impl JobEvidence {
         &mut self,
         job: HANDLE,
         root_pid: u32,
-    ) -> io::Result<(bool, Vec<ProcessEvidence>)> {
+    ) -> io::Result<(bool, &Arc<[ProcessEvidence]>)> {
         let pids = job_pids(job, &mut self.pid_buffer)?;
+        self.untracked.clear();
+        self.untracked.extend(
+            pids.iter()
+                .filter_map(|&pid| u32::try_from(pid).ok())
+                .filter(|&pid| pid != root_pid && pid != 0),
+        );
+        let has_descendants = !self.untracked.is_empty();
+        let previous_count = self.members.len();
         self.members
-            .retain(|(pid, _, _)| pids.contains(&(*pid as usize)));
-        let mut has_descendants = false;
+            .retain(|(pid, _, _)| self.untracked.remove(pid));
+        let mut changed = self.members.len() != previous_count;
         for &pid in pids {
             let Ok(pid) = u32::try_from(pid) else {
                 continue;
             };
-            if pid == root_pid || pid == 0 {
-                continue;
-            }
-            has_descendants = true;
-            if self.members.iter().any(|(existing, _, _)| *existing == pid) {
-                continue;
-            }
-            if let Some((handle, evidence)) = process_evidence(job, pid) {
+            if self.untracked.remove(&pid)
+                && let Some((handle, evidence)) = process_evidence(job, pid)
+            {
                 // Keep the process object alive for as long as its evidence is cached. This
                 // keeps the PID from being reused for another process between snapshots.
                 self.members.push((pid, handle, evidence));
+                changed = true;
             }
         }
-        Ok((
-            has_descendants,
-            self.members
+        if changed {
+            self.evidence = self
+                .members
                 .iter()
                 .map(|(_, _, member)| member.clone())
-                .collect(),
-        ))
+                .collect();
+        }
+        Ok((has_descendants, &self.evidence))
     }
 }
 

@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
 
 use super::sha256;
@@ -13,20 +14,41 @@ const HISTORY_FILE: &str = "history.jsonl";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct Record {
+pub(crate) struct Record<Text = String> {
     pub seq: u64,
     pub timestamp_ms: u64,
     pub agent: String,
     pub session_id: String,
     pub turn_id: Option<String>,
     pub role: String,
-    pub text: String,
+    pub text: Text,
     pub cwd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
     pub reply_to: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     event_key: Option<String>,
+}
+
+// Appending needs the record identity but still validates the entire record.
+struct CheckText;
+
+impl<'de> Deserialize<'de> for CheckText {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(Self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for CheckText {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(self)
+    }
 }
 
 /// Append complete hook messages only. Enabling a project belongs to the caller;
@@ -98,23 +120,36 @@ fn capture_with_timeout(
     // Separate hook processes share this lock. Read the authoritative sequence
     // under the same lock that protects the complete append and durable flush.
     lock_history(&file, false, lock_timeout)?;
-    let records = load_records(&mut file)?;
-    if event_key.as_ref().is_some_and(|key| {
-        records
-            .iter()
-            .any(|record| record.event_key.as_ref() == Some(key))
-    }) {
+    let mut duplicate = false;
+    let mut last_user = None;
+    let mut matching_turn = None;
+    let last_seq = scan_records(&mut file, |record: Record<CheckText>| {
+        duplicate |= event_key.is_some() && record.event_key == event_key;
+        if role == "assistant"
+            && record.role == "user"
+            && record.agent == agent
+            && record.session_id == session_id
+        {
+            let has_turn = record.turn_id.is_some();
+            last_user = Some((record.seq, has_turn));
+            if has_turn && record.turn_id.as_deref() == turn_id {
+                matching_turn = Some(record.seq);
+            }
+        }
+    })?;
+    if duplicate {
         return Ok(None);
     }
-    let seq = records
-        .last()
-        .map_or(Some(1), |record| record.seq.checked_add(1))
+    let seq = last_seq
+        .checked_add(1)
         .ok_or_else(|| "Project history sequence is exhausted.".to_owned())?;
-    let reply_to = if role == "assistant" {
-        previous_user(&records, agent, session_id, turn_id)
-    } else {
-        None
-    };
+    // Older hooks may omit a turn ID. Use the most recent prompt as a
+    // fallback only if it had no turn ID or the reply also has no turn ID.
+    let reply_to = matching_turn.or_else(|| {
+        last_user
+            .filter(|&(_, has_turn)| !has_turn || turn_id.is_none())
+            .map(|(seq, _)| seq)
+    });
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "System clock precedes the Unix epoch.".to_owned())?
@@ -178,14 +213,18 @@ fn read_with_timeout(
         Err(err) => return Err(format!("Could not open project history: {err}")),
     };
     lock_history(&file, true, lock_timeout)?;
-    let mut records = load_records(&mut file)?;
-    records.retain(|record| {
-        from.is_none_or(|start| record.seq >= start) && through.is_none_or(|end| record.seq <= end)
-    });
-    if records.len() > limit {
-        records.drain(..records.len() - limit);
-    }
-    Ok(records)
+    let mut records = VecDeque::new();
+    scan_records(&mut file, |record| {
+        if from.is_none_or(|start| record.seq >= start)
+            && through.is_none_or(|end| record.seq <= end)
+        {
+            if records.len() == limit {
+                records.pop_front();
+            }
+            records.push_back(record);
+        }
+    })?;
+    Ok(records.into())
 }
 
 fn lock_history(file: &File, shared: bool, timeout: Duration) -> Result<(), String> {
@@ -265,38 +304,14 @@ fn optional_string<'a>(payload: &'a Value, field: &str) -> Result<Option<&'a str
     }
 }
 
-fn previous_user(
-    records: &[Record],
-    agent: &str,
-    session_id: &str,
-    turn_id: Option<&str>,
-) -> Option<u64> {
-    let same_session = || {
-        records.iter().rev().filter(|record| {
-            record.agent == agent && record.session_id == session_id && record.role == "user"
-        })
-    };
-    if let Some(turn_id) = turn_id {
-        if let Some(record) =
-            same_session().find(|record| record.turn_id.as_deref() == Some(turn_id))
-        {
-            return Some(record.seq);
-        }
-        // Older hooks may omit a turn ID. Do not override an explicitly
-        // different turn just because its prompt arrived more recently.
-        return same_session()
-            .next()
-            .filter(|record| record.turn_id.is_none())
-            .map(|record| record.seq);
-    }
-    same_session().next().map(|record| record.seq)
-}
-
-fn load_records(file: &mut File) -> Result<Vec<Record>, String> {
+fn scan_records<T: de::DeserializeOwned>(
+    file: &mut File,
+    mut visit: impl FnMut(Record<T>),
+) -> Result<u64, String> {
     file.seek(SeekFrom::Start(0))
         .map_err(|err| format!("Could not rewind project history: {err}"))?;
     let mut reader = BufReader::new(file);
-    let mut records: Vec<Record> = Vec::new();
+    let mut last_seq = 0_u64;
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -309,31 +324,29 @@ fn load_records(file: &mut File) -> Result<Vec<Record>, String> {
         if !line.ends_with(b"\n") {
             return Err(format!(
                 "Project history ends with an incomplete record at line {}.",
-                records.len() + 1
+                last_seq.saturating_add(1)
             ));
         }
-        let record: Record = serde_json::from_slice(&line).map_err(|err| {
+        let record: Record<T> = serde_json::from_slice(&line).map_err(|err| {
             format!(
                 "Project history is corrupted at line {}: {err}",
-                records.len() + 1
+                last_seq.saturating_add(1)
             )
         })?;
-        let expected_seq = records
-            .last()
-            .map_or(Some(1), |prev| prev.seq.checked_add(1));
-        if Some(record.seq) != expected_seq
+        if Some(record.seq) != last_seq.checked_add(1)
             || record.agent.trim().is_empty()
             || record.session_id.trim().is_empty()
             || record.role.trim().is_empty()
         {
             return Err(format!(
                 "Project history has invalid record metadata at line {}.",
-                records.len() + 1
+                last_seq.saturating_add(1)
             ));
         }
-        records.push(record);
+        last_seq = record.seq;
+        visit(record);
     }
-    Ok(records)
+    Ok(last_seq)
 }
 
 fn quoted(value: &str) -> String {
@@ -433,6 +446,48 @@ mod tests {
     }
 
     #[test]
+    fn matches_an_older_turn_and_respects_legacy_reply_fallbacks() {
+        let dir = TestDir::new();
+        let save = |event, session, turn: Option<&str>| {
+            capture(
+                &dir.0,
+                "codex",
+                &json!({
+                    "hook_event_name": event,
+                    "session_id": session,
+                    "turn_id": turn,
+                    "cwd": dir.0.to_string_lossy(),
+                    "prompt": "question",
+                    "last_assistant_message": "answer",
+                }),
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        let first = save("UserPromptSubmit", "s1", Some("first"));
+        let second = save("UserPromptSubmit", "s1", Some("second"));
+        save("UserPromptSubmit", "s2", Some("first"));
+        let reply = save("Stop", "s1", Some("first"));
+        assert_eq!(reply.reply_to, Some(first.seq));
+        assert_eq!(save("Stop", "s1", Some("unknown")).reply_to, None);
+        assert_eq!(save("Stop", "s1", None).reply_to, Some(second.seq));
+
+        let legacy = save("UserPromptSubmit", "s1", None);
+        assert_eq!(
+            save("Stop", "s1", Some("legacy")).reply_to,
+            Some(legacy.seq)
+        );
+        assert_eq!(save("Stop", "s2", Some("first")).reply_to, Some(3));
+
+        let range = read(&dir.0, Some(1), Some(reply.seq), 2).unwrap();
+        assert_eq!(
+            range.iter().map(|record| record.seq).collect::<Vec<_>>(),
+            [3, reply.seq]
+        );
+    }
+
+    #[test]
     fn refuses_capture_when_tail_is_corrupted_without_modifying_history() {
         let dir = TestDir::new();
         let history = dir.0.join(CONTEXT_DIR).join(HISTORY_FILE);
@@ -450,5 +505,32 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("incomplete record"));
         assert_eq!(fs::read(&history).unwrap(), b"{\"seq\":1,\"broken");
+    }
+
+    #[test]
+    fn validates_records_beyond_the_requested_range() {
+        let dir = TestDir::new();
+        capture(
+            &dir.0,
+            "codex",
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "s1",
+                "cwd": dir.0.to_string_lossy(),
+                "prompt": "first",
+            }),
+        )
+        .unwrap();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(dir.0.join(CONTEXT_DIR).join(HISTORY_FILE))
+            .unwrap();
+        file.write_all(b"{\"seq\":2").unwrap();
+        drop(file);
+        assert!(
+            read(&dir.0, Some(1), Some(1), 1)
+                .unwrap_err()
+                .contains("incomplete record at line 2")
+        );
     }
 }
