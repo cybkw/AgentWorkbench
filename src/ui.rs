@@ -13,10 +13,10 @@ use rune::{
 use crate::agent_status::{Agent, Status};
 use crate::app::{
     CloseTarget, ExternalProjectTarget, History, LauncherHover, RecordingStatus, Section, Session,
-    State, TerminalLauncher,
+    State, TerminalLauncher, TerminalRename,
 };
 use crate::handover::{HandoverDialog, HandoverDocViewer, HandoverFallback, same_codex_home};
-use crate::launch::{AgentAccount, SessionAccount, codex_accounts};
+use crate::launch::{AgentAccount, SessionAccount};
 use crate::projects::{Conversation, HistorySnapshot, Message, Project};
 use crate::terminal_view::terminal_view_with_outline;
 
@@ -309,6 +309,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .as_ref()
                 .map(|dialog| handover_dialog(state, dialog)),
         )
+        .children(state.terminal_rename.as_ref().and_then(|rename| {
+            let session = state
+                .sessions
+                .iter()
+                .find(|session| session.id == rename.id)?;
+            Some(terminal_rename_dialog(rename, session_agent(session)))
+        }))
         .children(
             state
                 .handover_doc_viewer
@@ -504,7 +511,7 @@ fn current_terminal_title(state: &State, session: &Session) -> El {
                 FOREGROUND,
             )),
         _ => label(
-            session_title(agent, session.id),
+            session_title(agent, session.id, None),
             12.5,
             TITLEBAR_TEXT_WEIGHT,
             FOREGROUND,
@@ -698,10 +705,17 @@ fn sidebar_group_header_before(
 struct ProjectAgent {
     id: u64,
     agent: Option<Agent>,
+    custom_name: Option<String>,
     status: Option<Status>,
     from: Option<u64>,
     generation: Option<u32>,
     account: Option<SessionAccount>,
+}
+
+impl ProjectAgent {
+    fn title(&self) -> String {
+        session_title(self.agent, self.id, self.custom_name.as_deref())
+    }
 }
 
 fn order_project_agents(agents: &[ProjectAgent]) -> Vec<ProjectAgent> {
@@ -986,6 +1000,7 @@ fn sidebar(
         agents[session.project].push(ProjectAgent {
             id: session.id,
             agent: session_agent(session),
+            custom_name: session.custom_name.clone(),
             status: session_status(session),
             from: session.handover_from.filter(|_| delivered),
             generation: session.handover_generation.filter(|_| delivered),
@@ -1588,8 +1603,9 @@ fn project_handover_links(project: usize, agents: &[ProjectAgent]) -> Option<El>
     )
 }
 
-fn agent_menu(can_handover: bool) -> PopupMenu {
+fn agent_menu(can_handover: bool, can_rename: bool) -> PopupMenu {
     PopupMenu::new()
+        .items(can_rename.then(|| PopupItem::new("rename-agent", "重命名…")))
         .item(PopupItem::new("handover-agent", "交接至新会话").enabled(can_handover))
         .separator()
         .item(PopupItem::new("close-agent", "关闭"))
@@ -1635,26 +1651,28 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
     let ProjectAgent {
         id,
         agent,
+        ref custom_name,
         status,
         from,
         generation,
         ref account,
     } = *node;
-    let name = session_title(agent, id);
+    let name = node.title();
+    let can_rename = agent.is_some() || custom_name.is_some();
     let successors = branch
         .iter()
         .filter(|node| node.from == Some(id))
-        .map(|node| session_title(node.agent, node.id))
+        .map(ProjectAgent::title)
         .collect::<Vec<_>>();
     let mut detail = Vec::new();
     if let Some(acct) = account {
         detail.push(acct.label.clone());
     }
     if let Some(parent) = from {
-        let source = branch.iter().find(|node| node.id == parent).map_or_else(
-            || parent.to_string(),
-            |node| session_title(node.agent, parent),
-        );
+        let source = branch
+            .iter()
+            .find(|node| node.id == parent)
+            .map_or_else(|| parent.to_string(), ProjectAgent::title);
         detail.push(format!("承接自 {source}"));
     }
     if !successors.is_empty() {
@@ -1771,7 +1789,7 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
                                         if !detail.is_empty() {
                                             format!("{name} · {}", detail.join(" · "))
                                         } else {
-                                            name
+                                            name.clone()
                                         },
                                     ),
                                 )
@@ -1820,14 +1838,15 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
         )
         .child(close_terminal_button(
             id,
-            agent,
+            &name,
             matches!(state.closing, Some(CloseTarget::Terminal(target)) if target == id),
         ))
         .on_secondary_press(move |state: &mut State, press, tx| {
             tx.popup_menu(
-                agent_menu(state.can_handover_session(id)),
+                agent_menu(state.can_handover_session(id), can_rename),
                 press,
                 move |state: &mut State, picked, tx| match picked {
+                    Some("rename-agent") => state.open_terminal_rename(id, tx),
                     Some("handover-agent") => state.open_handover_dialog(id),
                     Some("close-agent") => {
                         state.ask_close(id);
@@ -1924,7 +1943,8 @@ fn attention(state: &State, pending: usize, pending_index: usize, session: &Sess
     let project = state.catalog.projects[project_index].name();
     let title = format!("{pending} 项待人工确认");
     let queue_tag = format!("{}/{pending} →", pending_index + 1);
-    let target = format!("{project} / {}", session_title(session_agent(session), id));
+    let name = session_title(session_agent(session), id, session.custom_name.as_deref());
+    let target = format!("{project} / {name}");
     row()
         .key("pending-session")
         .role("button")
@@ -2259,7 +2279,11 @@ fn project_close_confirmation(state: &State, index: usize) -> El {
 fn terminal_close_popover(session: &Session) -> El {
     let title = format!(
         "关闭 {}？",
-        session_title(session_agent(session), session.id)
+        session_title(
+            session_agent(session),
+            session.id,
+            session.custom_name.as_deref()
+        )
     );
     let anchor = format!("close-terminal-{}", session.id);
     let dismiss = |state: &mut State, tx: &mut Tx| {
@@ -3166,7 +3190,7 @@ fn destructive_confirmation(
         )
 }
 
-fn handover_overlay(
+fn dialog_overlay(
     key: &str,
     title: &str,
     width: f32,
@@ -3200,6 +3224,73 @@ fn handover_overlay(
                 )
                 .shadow(14.0, 36.0, color_alpha(0x000000, 0.65)),
         )
+}
+
+fn terminal_rename_dialog(rename: &TerminalRename, agent: Option<Agent>) -> El {
+    let title = "重命名终端";
+    let default_name = session_title(agent, rename.id, None);
+    let content = col()
+        .child(label(title, 16.0, 640.0, FOREGROUND))
+        .child(
+            col()
+                .gap(6.0)
+                .child(label("终端名称", 12.0, 400.0, MUTED))
+                .child(
+                    row()
+                        .w_full()
+                        .h(34.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(color(CANVAS))
+                        .border(1.0, color(LINE_STRONG))
+                        .child(
+                            text_input(&rename.name, TextStyle::new(12.5, 400.0))
+                                .key("terminal-rename-name")
+                                .label("终端名称")
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .py(4.0)
+                                .color(color(FOREGROUND))
+                                .placeholder(default_name, color(SUBTLE))
+                                .autofocus()
+                                .on_edit(|state: &mut State| {
+                                    &mut state
+                                        .terminal_rename
+                                        .as_mut()
+                                        .expect("rename dialog is open")
+                                        .name
+                                })
+                                .on_submit(State::confirm_terminal_rename),
+                        ),
+                )
+                .child(label("留空使用默认名称", 11.0, 400.0, MUTED)),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(button(
+                    "terminal-rename-cancel",
+                    "取消",
+                    false,
+                    State::dismiss_terminal_rename,
+                ))
+                .child(button(
+                    "terminal-rename-confirm",
+                    "保存",
+                    true,
+                    State::confirm_terminal_rename,
+                )),
+        );
+    dialog_overlay(
+        "terminal-rename",
+        title,
+        380.0,
+        State::dismiss_terminal_rename,
+        content,
+    )
 }
 
 fn handover_dialog(state: &State, dialog: &HandoverDialog) -> El {
@@ -3239,7 +3330,7 @@ fn handover_dialog(state: &State, dialog: &HandoverDialog) -> El {
         .child(row().w_full().justify_end().gap(8.0)
             .child(button("handover-dialog-cancel", "取消", false, dismiss_handover_dialog))
             .child(button("handover-confirm", "交接至新会话", true, State::confirm_handover)));
-    handover_overlay(
+    dialog_overlay(
         "handover",
         "交接至新会话",
         (state.window_width - 32.0).clamp(0.0, 520.0),
@@ -3472,7 +3563,7 @@ fn handover_doc_viewer(state: &State, doc: &HandoverDocViewer) -> El {
                 ))
                 .child(button("handover-close-document", "关闭", true, close)),
         );
-    handover_overlay(
+    dialog_overlay(
         "handover-document",
         &doc.title,
         (state.window_width - 32.0).clamp(0.0, 680.0),
@@ -3566,8 +3657,8 @@ fn terminals(state: &State) -> El {
     };
     let id = selected.id;
     let external = state.selected_session_external_target();
-    let command_count = selected.display.command_count();
-    let has_outline_data = command_count > 0 || selected.display.is_viewing_context();
+    let prompt_count = selected.display.prompt_count();
+    let has_outline_data = prompt_count > 0 || selected.display.is_viewing_context();
     let show_outline = has_outline_data && state.outline_visible();
     body.radius(10.0)
         .continuous_corners()
@@ -3609,8 +3700,8 @@ fn terminals(state: &State) -> El {
                     row()
                         .key("toggle-command-outline")
                         .role("button")
-                        .label("切换对话目录")
-                        .help("展开或收起右侧对话目录")
+                        .label("切换提示词足迹")
+                        .help("展开或收起当前终端已提交的提示词")
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .h(26.0)
@@ -3638,16 +3729,16 @@ fn terminals(state: &State) -> El {
                             },
                         )
                         .child(label(
-                            "目录",
+                            "提示词足迹",
                             11.5,
-                            if show_outline { 560.0 } else { 460.0 },
+                            400.0,
                             if show_outline {
                                 ACCENT_BRIGHT
                             } else {
                                 SECONDARY
                             },
                         ))
-                        .child(count_chip(command_count.to_string(), show_outline, 500.0))
+                        .child(count_chip(prompt_count.to_string(), show_outline, 500.0))
                         .on_press(|s: &mut State| s.toggle_outline())
                 }))
                 .child(terminal_copy_button(selected)),
@@ -3729,9 +3820,11 @@ fn session_agent(session: &Session) -> Option<Agent> {
     session.agent.map(|(agent, _)| agent)
 }
 
-fn session_title(agent: Option<Agent>, id: u64) -> String {
-    let name = agent.map_or("PowerShell", Agent::label);
-    format!("{name} · {id}")
+fn session_title(agent: Option<Agent>, id: u64, custom_name: Option<&str>) -> String {
+    match custom_name {
+        Some(name) => name.to_owned(),
+        None => format!("{} · {id}", agent.map_or("PowerShell", Agent::label)),
+    }
 }
 
 fn session_icon(state: &State, agent: Option<Agent>, size: f32) -> El {
@@ -3746,10 +3839,10 @@ fn session_icon(state: &State, agent: Option<Agent>, size: f32) -> El {
         .a11y_hidden()
 }
 
-fn close_terminal_button(id: u64, agent: Option<Agent>, confirming: bool) -> El {
+fn close_terminal_button(id: u64, name: &str, confirming: bool) -> El {
     el().key(format!("close-terminal-{id}"))
         .role("button")
-        .label(format!("关闭 {}", session_title(agent, id)))
+        .label(format!("关闭 {name}"))
         .help("关闭会话")
         .focusable(true)
         .cursor(Cursor::Pointer)
@@ -4262,7 +4355,7 @@ fn conversation_menu(state: &mut State, index: usize, anchor: PopupAnchor, tx: &
     let mut accounts = Vec::new();
     if conversation.agent == "codex" {
         if can_fork {
-            accounts = codex_accounts();
+            accounts = state.launcher_fork_accounts();
         }
         let mut options =
             PopupMenu::new().items(accounts.iter().enumerate().map(|(index, (label, _))| {
@@ -4611,6 +4704,7 @@ mod tests {
         ProjectAgent {
             id,
             agent: Some(agent),
+            custom_name: None,
             status: Some(status),
             from: None,
             generation: None,
@@ -4770,6 +4864,83 @@ mod tests {
         });
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.handover_dialog.is_none());
+    }
+
+    #[test]
+    fn sidebar_rename_targets_the_clicked_agent_and_can_reset_or_cancel() {
+        let mut state = State::open();
+        let cwd = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let source = state.add_session_for_test(0, cwd.clone(), None);
+        state.set_handover_agent_for_test(source, Agent::Codex, Status::Ready);
+        let selected = state.add_session_for_test(0, cwd, None);
+        state.set_handover_agent_for_test(selected, Agent::Claude, Status::Ready);
+        state.select_session(selected, &mut Tx::default());
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        let open = |runtime: &mut rune::Runtime<State>| {
+            for _ in 0..4 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let ([x, y, w, h], _) = runtime.presented(&format!("agent-node-{source}")).unwrap();
+            runtime.secondary_down(x + w * 0.5, y + h * 0.5);
+            runtime.secondary_up(x + w * 0.5, y + h * 0.5);
+            runtime.frame(1.0 / 60.0);
+            runtime.resolve_popup(Some("rename-agent")).unwrap();
+            for _ in 0..4 {
+                runtime.frame(1.0 / 60.0);
+            }
+            assert_eq!(runtime.state.terminal_rename.as_ref().unwrap().id, source);
+        };
+        let key = |runtime: &mut rune::Runtime<State>, key| {
+            runtime.key(rune::KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+        };
+
+        open(&mut runtime);
+        key(&mut runtime, rune::Key::Text("  发布检查  ".into()));
+        key(&mut runtime, rune::Key::Enter);
+        assert!(runtime.state.terminal_rename.is_none());
+        assert_eq!(
+            runtime.state.sessions[0].custom_name.as_deref(),
+            Some("发布检查")
+        );
+        assert_eq!(runtime.state.selected_session().unwrap().id, selected);
+        assert!(runtime.state.sessions[1].custom_name.is_none());
+
+        open(&mut runtime);
+        assert_eq!(
+            runtime
+                .state
+                .terminal_rename
+                .as_ref()
+                .unwrap()
+                .name
+                .selected(),
+            "发布检查"
+        );
+        key(&mut runtime, rune::Key::Text("放弃修改".into()));
+        key(&mut runtime, rune::Key::Escape);
+        assert!(runtime.state.terminal_rename.is_none());
+        assert_eq!(
+            runtime.state.sessions[0].custom_name.as_deref(),
+            Some("发布检查")
+        );
+
+        open(&mut runtime);
+        key(&mut runtime, rune::Key::Backspace);
+        key(&mut runtime, rune::Key::Enter);
+        assert!(runtime.state.terminal_rename.is_none());
+        assert!(runtime.state.sessions[0].custom_name.is_none());
     }
 
     fn handover_accounts_fixture(names: &[&str]) -> Vec<AgentAccount> {
@@ -5804,7 +5975,7 @@ mod tests {
         let display = state.terminal_display_mut(sid).unwrap();
         display.process("\x1b[2m›\x1b[22m 核对视觉改版\r\n".as_bytes());
         display.index_turns(true);
-        assert_eq!(display.command_count(), 1);
+        assert_eq!(display.prompt_count(), 1);
 
         // Wide window shows outline by default and toggle collapses it.
         let mut runtime =
@@ -5955,7 +6126,7 @@ mod tests {
                             },
                             Message {
                                 role: "assistant".into(),
-                                text: "已完成四阶冷黑底面、四态解耦色板、置顶项目分组、统一 14px 弹窗与对话目录开关改造，全套测试通过。".into(),
+                                text: "已完成四阶冷黑底面、四态解耦色板、置顶项目分组、统一 14px 弹窗与提示词足迹开关改造，全套测试通过。".into(),
                                 seq: 2,
                             },
                         ],

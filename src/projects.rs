@@ -346,16 +346,15 @@ impl Conversation {
     }
 
     pub fn resume_cwd_pending(&self) -> bool {
-        self.body.as_ref().is_some_and(|body| {
-            body.message_count.is_none()
-                && body.source.native.is_some()
-                && body.source.ledger.is_some()
-        })
+        self.body
+            .as_ref()
+            .is_some_and(|body| body.resume_cwd_pending)
     }
 
     pub fn load_messages(&mut self, contents: ConversationMessages) {
         if let Some(body) = &mut self.body {
             body.loaded = true;
+            body.resume_cwd_pending = false;
             body.title = message_title(&contents.messages);
             body.message_count = Some(contents.messages.len());
         }
@@ -434,6 +433,7 @@ pub(crate) struct ConversationBody {
     title: Option<String>,
     message_count: Option<usize>,
     loaded: bool,
+    resume_cwd_pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -810,6 +810,21 @@ fn finalize_snapshot(grouped: GroupedConversations, limited: bool, path: &Path) 
                 messages: entry.messages.into(),
                 cwd: entry.cwd,
             });
+            // A missing or unreadable native transcript can fall back to the ledger.
+            // Only wait for that decision when it can change the resume directory.
+            let resume_cwd_pending =
+                entry
+                    .native
+                    .as_ref()
+                    .zip(ledger.as_ref())
+                    .is_some_and(|(native, ledger)| {
+                        !ledger.cwd.as_deref().is_some_and(|ledger_cwd| {
+                            [native.cwd.as_path(), ledger_cwd].into_iter().all(|path| {
+                                path.is_absolute()
+                                    && !path.to_string_lossy().chars().any(char::is_control)
+                            }) && same_path(&native.cwd, ledger_cwd)
+                        })
+                    });
             (
                 entry.last_timestamp_ms.unwrap_or(0),
                 last_seq,
@@ -826,6 +841,7 @@ fn finalize_snapshot(grouped: GroupedConversations, limited: bool, path: &Path) 
                         title: entry.title,
                         message_count,
                         loaded: false,
+                        resume_cwd_pending,
                     }),
                 },
             )
@@ -1541,6 +1557,10 @@ mod tests {
         let listed = load_history_with_agy_root(&project, Some(&agy_root), None).unwrap();
         assert!(listed.conversations.iter().all(|c| c.messages.is_empty()));
         assert_eq!(listed.conversations[0].message_count(), None);
+        assert!(
+            listed.conversations[2].resume_cwd_pending(),
+            "resume must wait when the native and ledger directories differ"
+        );
         let snapshot = materialize_history(listed).unwrap();
         assert_eq!(snapshot.conversations.len(), 3);
         assert_eq!(snapshot.conversations[0].agent, "agy");
@@ -1607,6 +1627,48 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn history_resume_uses_agreed_directory_before_reading_transcript() {
+        let temp = TestDirectory::new();
+        let project = temp.project("resume-project");
+        let ledger = write_history(&project, []);
+        let native_cwd = project.join("workspace");
+        // The ledger and native index can spell the same directory differently.
+        let equivalent_cwd = native_cwd.join(".");
+        let invalid_cwd = native_cwd.join("invalid\n");
+
+        for (ledger_cwd, expected_pending) in [
+            (Some(equivalent_cwd), false),
+            (Some(project.join("different")), true),
+            (Some(PathBuf::from("relative")), true),
+            (Some(invalid_cwd), true),
+            (None, true),
+        ] {
+            let grouped = HashMap::from([(
+                ("agy".into(), "session".into()),
+                GroupedConversation {
+                    cwd: ledger_cwd,
+                    native: Some(NativeSource {
+                        path: project.join("unread-transcript.jsonl"),
+                        cwd: native_cwd.clone(),
+                    }),
+                    messages: vec![LedgerMessage {
+                        offset: 0,
+                        len: 1,
+                        seq: 1,
+                    }],
+                    ..GroupedConversation::default()
+                },
+            )]);
+            let snapshot = finalize_snapshot(grouped, true, &ledger);
+            let conversation = &snapshot.conversations[0];
+            assert!(snapshot.limited);
+            assert_eq!(conversation.cwd.as_deref(), Some(native_cwd.as_path()));
+            assert!(!conversation.messages_loaded());
+            assert_eq!(conversation.resume_cwd_pending(), expected_pending);
+        }
     }
 
     #[test]

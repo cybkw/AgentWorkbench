@@ -195,6 +195,66 @@ fn find_application_in_dirs(command: &str, dirs: &[PathBuf]) -> bool {
     })
 }
 
+fn resolve_agent_program(candidates: &[&str]) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    let extensions = env::var("PATHEXT").ok()?;
+    let extensions = extensions
+        .split(';')
+        .filter(|ext| !ext.is_empty())
+        .collect::<Vec<_>>();
+    if extensions.iter().any(|ext| {
+        !ext.strip_prefix('.').is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+    }) {
+        return None;
+    }
+    let dirs = env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect::<Vec<_>>();
+    // Relative PATH entries are interpreted by the child PowerShell in its own directory.
+    if dirs.iter().any(|dir| !dir.is_absolute()) {
+        return None;
+    }
+    for name in candidates {
+        for dir in &dirs {
+            for ext in &extensions {
+                let path = dir.join(format!("{name}{ext}"));
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+            if dir.join(name).is_file() {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+pub fn agent_direct_command(agent: Agent) -> Option<(PathBuf, Vec<OsString>)> {
+    let program = resolve_agent_program(agent_command_candidates(agent))?;
+    Some((program, vec![full_access_flag(agent).into()]))
+}
+
+impl ResumeSession {
+    pub fn direct_command(&self) -> Option<(PathBuf, Vec<OsString>)> {
+        // Fork uses the installation already verified against the other account.
+        if self.fork_target().is_some() {
+            return None;
+        }
+        let program = resolve_agent_program(&agent_command_candidates(self.agent)[..1])?;
+        Some((
+            program,
+            vec![
+                self.option.into(),
+                self.id.clone().into(),
+                full_access_flag(self.agent).into(),
+            ],
+        ))
+    }
+}
+
 pub fn agent_accounts(agent: Agent) -> Vec<AgentAccount> {
     let user_home = env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -313,7 +373,7 @@ pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
             // Prefer native and npm .cmd entry points when PowerShell script execution is restricted.
             // Both the command/options and the UUID have been restricted above.
             let executable = agent_command_candidates(agent)[0];
-            writeln!(script, "\n$workbenchCli = Get-Command '{executable}' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1\n& $(if ($workbenchCli) {{ $workbenchCli.Source }} else {{ '{executable}' }}) '{option}' '{id}' {permission_flag}")
+            writeln!(script, "\n$workbenchCli = Get-Command '{executable}' -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue\n& $(if ($workbenchCli) {{ $workbenchCli.Source }} else {{ '{executable}' }}) '{option}' '{id}' {permission_flag}")
                 .expect("write to PowerShell script string");
         }
     }
@@ -327,7 +387,7 @@ pub fn powershell_for_agent(agent: Agent, codex_home: Option<PathBuf>) -> io::Re
     for candidate in candidates {
         writeln!(
             script,
-            "if (-not $workbenchCli) {{ $workbenchCli = Get-Command '{candidate}' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }}"
+            "if (-not $workbenchCli) {{ $workbenchCli = Get-Command '{candidate}' -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue }}"
         )
         .expect("write to PowerShell script string");
     }
@@ -489,7 +549,7 @@ mod tests {
                 .filter_map(|line| line.split_once("Get-Command '"))
                 .map(|(_, command)| {
                     command
-                        .strip_suffix("' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }")
+                        .strip_suffix("' -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue }")
                         .unwrap()
                 })
                 .collect::<Vec<_>>();

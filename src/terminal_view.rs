@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::num::NonZeroU16;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -6,12 +6,15 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use agent_workbench::prompt_trail::Submission;
 use rune::{
     Color, Cursor, Drag, El, GridRow, GrowthSpec, Key, KeyEvent, Mods, Phase, PopupItem, PopupMenu,
     ScrollSpec, Span, TextStyle, Tx, WheelEvent, col, el, grid, row, text,
 };
 
 use crate::terminal_links::{self, LinkTarget, TerminalLink};
+
+mod antigravity;
 
 pub fn terminal_key(id: u64) -> String {
     format!("terminal-{id}")
@@ -282,26 +285,33 @@ impl vt100::Callbacks for ShellMetadata {
 
 #[derive(Default)]
 struct TurnIndex {
-    lines: BTreeMap<usize, String>,
+    lines: BTreeMap<usize, InlineTurn>,
     indexed_history_end: usize,
     codex: bool,
     selected: Option<usize>,
     commands: Rc<VecDeque<Command>>,
     next_number: usize,
-    alternate_visible: Option<Vec<String>>,
-    alternate_submitted: bool,
+    inline_reflow: BTreeMap<usize, Rc<str>>,
+    inline_submitted: bool,
+    alternate_initialized: bool,
     alternate_draft: Option<String>,
     frames: VecDeque<Rc<CommandFrame>>,
     frame_bytes: usize,
     selected_command: Option<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InlineTurn {
+    number: usize,
+    preview: String,
+}
+
 #[derive(Clone)]
 struct Command {
     number: usize,
     preview: Rc<str>,
-    line: Option<usize>,
     context: Option<(Weak<CommandFrame>, u16)>,
+    antigravity: Option<Rc<antigravity::Prompt>>,
 }
 
 struct CommandFrame {
@@ -333,7 +343,7 @@ impl CommandContext {
         size: (NonZeroU16, NonZeroU16),
     ) -> Self {
         let mut context = Self {
-            parser: Self::viewport(&frame, size),
+            parser: Self::viewport(&frame, size, summary_only),
             frame,
             prompt_row: usize::from(prompt_row),
             summary_only,
@@ -343,7 +353,16 @@ impl CommandContext {
         context
     }
 
-    fn viewport(frame: &CommandFrame, (rows, cols): (NonZeroU16, NonZeroU16)) -> vt100::Parser {
+    fn viewport(
+        frame: &CommandFrame,
+        (rows, cols): (NonZeroU16, NonZeroU16),
+        summary_only: bool,
+    ) -> vt100::Parser {
+        if summary_only {
+            let mut parser = vt100::Parser::new(rows, cols, 0);
+            parser.process(frame.contents.as_bytes());
+            return parser;
+        }
         let (source_rows, source_cols) = frame.size;
         let mut parser =
             vt100::Parser::new(source_rows, source_cols, usize::from(source_rows.get()));
@@ -366,18 +385,13 @@ impl CommandContext {
 
     fn resize(&mut self, size: (NonZeroU16, NonZeroU16)) {
         let top = self.top();
-        self.parser = Self::viewport(&self.frame, size);
+        self.parser = Self::viewport(&self.frame, size, self.summary_only);
         self.set_top(top);
     }
 }
 
 impl TurnIndex {
-    fn record(
-        &mut self,
-        preview: &str,
-        line: Option<usize>,
-        context: Option<(Weak<CommandFrame>, u16)>,
-    ) {
+    fn record(&mut self, preview: &str, context: Option<(Weak<CommandFrame>, u16)>) -> usize {
         self.next_number += 1;
         let commands = Rc::make_mut(&mut self.commands);
         if commands.len() == COMMAND_LIMIT {
@@ -386,9 +400,82 @@ impl TurnIndex {
         commands.push_back(Command {
             number: self.next_number,
             preview: Rc::from(preview),
-            line,
             context,
+            antigravity: None,
         });
+        self.next_number
+    }
+
+    fn command(&self, number: usize) -> Option<&Command> {
+        let index = number.checked_sub(self.commands.front()?.number)?;
+        self.commands.get(index)
+    }
+
+    fn antigravity_line(
+        &self,
+        transcript: &antigravity::Transcript,
+        command: &Command,
+    ) -> Option<usize> {
+        let prompt = command.antigravity.as_deref()?;
+        let matching = self.commands.iter().filter(|other| {
+            other
+                .antigravity
+                .as_deref()
+                .is_some_and(|other| prompt.same_text(other))
+        });
+        let ordinal = matching
+            .clone()
+            .take_while(|other| other.number < command.number)
+            .count();
+        transcript.find(prompt, ordinal, matching.count())
+    }
+
+    fn capture_antigravity_frames(&mut self, screen: &mut vt100::Screen) {
+        let now = std::time::Instant::now();
+        if !screen.alternate_screen()
+            || screen.hide_cursor()
+            || !self.commands.iter().rev().take(8).any(|command| {
+                command.context.is_none()
+                    && command
+                        .antigravity
+                        .as_deref()
+                        .is_some_and(|prompt| prompt.capture_until >= now)
+            })
+        {
+            return;
+        }
+        let transcript = antigravity::Transcript::read(screen, 0);
+        let matches: Vec<_> = self
+            .commands
+            .iter()
+            .enumerate()
+            .rev()
+            .take(8)
+            .filter_map(|(index, command)| {
+                let prompt = command.antigravity.as_deref()?;
+                if command.context.is_some() || prompt.capture_until < now {
+                    return None;
+                }
+                self.antigravity_line(&transcript, command)
+                    .map(|row| (index, row as u16))
+            })
+            .collect();
+        if !matches.is_empty() {
+            let frame = self.capture(screen);
+            let commands = Rc::make_mut(&mut self.commands);
+            for (index, row) in matches {
+                commands[index].context = Some((frame.clone(), row));
+            }
+        }
+    }
+
+    fn begin_inline_reflow(&mut self) {
+        for turn in self.lines.values() {
+            if let Some(command) = self.command(turn.number) {
+                self.inline_reflow
+                    .insert(turn.number, command.preview.clone());
+            }
+        }
     }
 
     fn capture(&mut self, screen: &vt100::Screen) -> Weak<CommandFrame> {
@@ -403,45 +490,32 @@ impl TurnIndex {
     }
 
     fn update_alternate(&mut self, screen: &vt100::Screen) {
-        if self.alternate_visible.is_some() && !self.alternate_submitted {
+        if screen.hide_cursor() || (self.alternate_initialized && self.alternate_draft.is_none()) {
             return;
         }
-        let observed: Vec<_> = (0..screen.size().0.get())
-            .filter_map(|row| codex_turn_preview(screen, row).map(|preview| (row, preview)))
-            .collect();
-        if observed.is_empty() {
-            return;
-        }
-        let (rows, visible): (Vec<_>, Vec<_>) = observed.into_iter().unzip();
-        let start = if let Some(previous) = &self.alternate_visible {
-            let overlap = (1..=previous.len().min(visible.len()))
-                .rev()
-                .find(|&n| previous.ends_with(&visible[..n]))
-                .unwrap_or(0);
-            if overlap == visible.len() {
-                // A full redraw can put a repeated message on the same row.
-                let draft = self.alternate_draft.as_deref();
-                if draft != visible.last().map(String::as_str)
-                    || codex_composer_preview(screen).as_deref() == draft
-                {
-                    return;
-                }
-                visible.len() - 1
-            } else if overlap == 0 {
-                visible.len() - 1
-            } else {
-                overlap
+        let mut observed = (0..screen.size().0.get())
+            .filter_map(|row| codex_turn_text(screen, row).map(|text| (row, text)));
+        if let Some(draft) = self.alternate_draft.as_deref() {
+            // Scrolling or redrawing can expose older prompts. Only the latest transcript
+            // prompt can confirm this submission, once the composer has released the draft.
+            if let Some((row, text)) = observed.next_back()
+                && text == draft
+                && codex_composer_text(screen).as_deref() != Some(draft)
+            {
+                let frame = self.capture(screen);
+                self.record(&prompt_preview(&text), Some((frame, row)));
+                self.alternate_initialized = true;
+                self.alternate_draft = None;
             }
-        } else {
-            0
-        };
-        let frame = self.capture(screen);
-        for (&row, preview) in rows[start..].iter().zip(&visible[start..]) {
-            self.record(preview, None, Some((frame.clone(), row)));
+            return;
         }
-        self.alternate_submitted = false;
-        self.alternate_draft = None;
-        self.alternate_visible = Some(visible);
+        if let Some((row, text)) = observed.next() {
+            let frame = self.capture(screen);
+            for (row, text) in std::iter::once((row, text)).chain(observed) {
+                self.record(&prompt_preview(&text), Some((frame.clone(), row)));
+            }
+            self.alternate_initialized = true;
+        }
     }
 
     fn remove(&mut self, line: usize) {
@@ -456,13 +530,22 @@ impl TurnIndex {
             if codex && !resized {
                 self.update_alternate(screen);
             }
+            if !resized {
+                self.capture_antigravity_frames(screen);
+            }
             return;
         }
-        self.alternate_visible = None;
-        self.alternate_submitted = false;
+        self.alternate_initialized = false;
         self.alternate_draft = None;
+        if !codex {
+            self.inline_reflow.clear();
+            self.inline_submitted = false;
+        }
         let live_top = oldest + screen.scrollback_len();
         let rows = usize::from(screen.size().0.get());
+        let selected_turn = self
+            .selected
+            .and_then(|line| self.lines.get(&line).map(|turn| turn.number));
         if live_top < self.indexed_history_end && !resized {
             // A terminal reset can replace the entire screen without emitting discard callbacks.
             self.lines.clear();
@@ -490,64 +573,173 @@ impl TurnIndex {
             self.lines.pop_last();
         }
         if !codex && self.lines.is_empty() {
-            self.selected = None;
+            if self
+                .selected_command
+                .and_then(|number| self.command(number))
+                .is_none_or(|command| command.antigravity.is_none())
+            {
+                self.selected = None;
+            }
             return;
         }
 
         let offset = screen.scrollback();
+        let mut observed = Vec::new();
         let mut line = start;
         while line < live_top {
             screen.set_scrollback(live_top - line);
             let count = rows.min(live_top - line);
-            self.scan(screen, line, count, !resized);
+            Self::scan(screen, line, count, &mut observed);
             line += count;
         }
         screen.set_scrollback(0);
-        self.scan(screen, live_top, rows, !resized);
+        Self::scan(screen, live_top, rows, &mut observed);
         screen.set_scrollback(offset);
-        self.selected = self.selected.filter(|&line| {
-            self.lines.contains_key(&line) || (line >= oldest && line < live_top + rows)
-        });
+        self.update_inline_lines(start, observed, resized);
+        self.selected =
+            selected_turn.and_then(|number| self.inline_line(number).map(|(line, _)| line));
     }
 
-    fn scan(&mut self, screen: &vt100::Screen, start: usize, count: usize, record: bool) {
+    fn scan(
+        screen: &vt100::Screen,
+        start: usize,
+        count: usize,
+        observed: &mut Vec<(usize, String)>,
+    ) {
         for row in 0..count {
-            let line = start + row;
-            if !self.codex && !self.lines.contains_key(&line) {
-                continue;
-            }
             if let Some(preview) = codex_turn_preview(screen, row as u16) {
-                if record && self.lines.get(&line) != Some(&preview) {
-                    self.record(&preview, Some(line), None);
-                }
-                self.lines.insert(line, preview);
-            } else {
-                self.lines.remove(&line);
+                observed.push((start + row, preview));
             }
         }
     }
+
+    fn update_inline_lines(&mut self, start: usize, observed: Vec<(usize, String)>, resized: bool) {
+        let previous = self.lines.split_off(&start);
+        let mut matches = vec![None; observed.len()];
+        if self.inline_reflow.is_empty() || self.inline_submitted {
+            for ((line, preview), number) in observed.iter().zip(&mut matches) {
+                *number = previous
+                    .get(line)
+                    .filter(|turn| turn.preview == *preview)
+                    .map(|turn| turn.number);
+            }
+        }
+
+        if !self.inline_reflow.is_empty() && matches.iter().any(Option::is_none) {
+            self.match_reflowed_lines(&observed, &mut matches);
+        }
+
+        let previous_number = self.next_number;
+        for ((line, preview), number) in observed.into_iter().zip(matches) {
+            let number = match number {
+                Some(number) => number,
+                None if self.codex && !resized => {
+                    // ConPTY and the TUI can paint the same transcript at different widths
+                    // in successive updates. Wait for a new submission before numbering a
+                    // second copy of an already known prompt in those redraws.
+                    if !self.inline_submitted
+                        && self
+                            .inline_reflow
+                            .values()
+                            .any(|old| same_reflowed_prompt(old, &preview))
+                    {
+                        continue;
+                    }
+                    self.record(&preview, None)
+                }
+                None => continue,
+            };
+            self.lines.insert(line, InlineTurn { number, preview });
+        }
+        if self.next_number != previous_number {
+            self.inline_reflow.clear();
+            self.inline_submitted = false;
+        }
+    }
+
+    fn match_reflowed_lines(&self, observed: &[(usize, String)], matches: &mut [Option<usize>]) {
+        let mut used: HashSet<_> = self
+            .lines
+            .values()
+            .map(|turn| turn.number)
+            .chain(matches.iter().flatten().copied())
+            .collect();
+        // Redraws can show just the latest part of the transcript. Match backwards
+        // so repeated messages keep their order and each number is used at most once.
+        let mut upper = usize::MAX;
+        for ((_, preview), number) in observed.iter().zip(matches).rev() {
+            if number.is_none() {
+                *number = self
+                    .inline_reflow
+                    .range(..upper)
+                    .rev()
+                    .find(|(number, old)| {
+                        !used.contains(number) && same_reflowed_prompt(old, preview)
+                    })
+                    .map(|(&number, _)| number);
+            }
+            if let Some(number) = *number {
+                upper = number;
+                used.insert(number);
+            }
+        }
+    }
+
+    fn inline_line(&self, number: usize) -> Option<(usize, &str)> {
+        self.lines.iter().find_map(|(&line, turn)| {
+            (turn.number == number).then_some((line, turn.preview.as_str()))
+        })
+    }
+}
+
+fn same_reflowed_prompt(left: &str, right: &str) -> bool {
+    let left = left
+        .strip_suffix('…')
+        .filter(|s| !s.is_empty())
+        .unwrap_or(left);
+    let right = right
+        .strip_suffix('…')
+        .filter(|s| !s.is_empty())
+        .unwrap_or(right);
+    left.starts_with(right) || right.starts_with(left)
 }
 
 fn codex_turn_preview(screen: &vt100::Screen, row: u16) -> Option<String> {
+    codex_turn_text(screen, row).map(|text| prompt_preview(&text))
+}
+
+fn codex_turn_text(screen: &vt100::Screen, row: u16) -> Option<String> {
     // Codex inline history dims the user-message chevron. The active composer
     // uses a bold chevron, or dims both chevron and placeholder when disabled.
     let marker = screen.cell(row, 0)?;
     if marker.contents() != "›" || !marker.dim() {
         return None;
     }
-    codex_message_preview(screen, row)
+    codex_message_text(screen, row)
 }
 
-fn codex_composer_preview(screen: &vt100::Screen) -> Option<String> {
+fn codex_composer_text(screen: &vt100::Screen) -> Option<String> {
     let (row, col) = screen.cursor_position();
-    let marker = screen.cell(row, 0)?;
-    if col < 2 || marker.contents() != "›" || marker.dim() {
+    if col < 2 {
         return None;
     }
-    codex_message_preview(screen, row)
+    // Codex indents continuation lines by two columns. On a multiline draft,
+    // the cursor may be several rows below the chevron.
+    let row = (0..=row).rev().find(|&row| {
+        (0..2).any(|col| {
+            screen
+                .cell(row, col)
+                .is_some_and(|cell| !cell.contents().trim().is_empty())
+        })
+    })?;
+    let marker = screen.cell(row, 0)?;
+    if marker.contents() != "›" || !marker.bold() || marker.dim() {
+        return None;
+    }
+    codex_message_text(screen, row)
 }
 
-fn codex_message_preview(screen: &vt100::Screen, row: u16) -> Option<String> {
+fn codex_message_text(screen: &vt100::Screen, row: u16) -> Option<String> {
     let cols = screen.size().1.get();
     if !(2..cols).any(|col| {
         screen
@@ -559,12 +751,16 @@ fn codex_message_preview(screen: &vt100::Screen, row: u16) -> Option<String> {
     let content = screen
         .rows(2, cols.saturating_sub(2))
         .nth(usize::from(row))?;
-    let mut chars = content.trim().chars();
+    Some(content.trim().to_owned())
+}
+
+fn prompt_preview(text: &str) -> String {
+    let mut chars = text.chars();
     let mut preview: String = chars.by_ref().take(64).collect();
     if chars.next().is_some() {
         preview.push('…');
     }
-    (!preview.is_empty()).then_some(preview)
+    preview
 }
 
 struct CachedRow {
@@ -623,12 +819,44 @@ impl TerminalDisplay {
         self.turns.next_number != previous
     }
 
+    pub fn record_antigravity_submission(&mut self, submission: Submission) -> bool {
+        if self.turns.commands.iter().any(|command| {
+            command.antigravity.as_deref().is_some_and(|prompt| {
+                prompt.conversation == submission.conversation && prompt.turn == submission.turn
+            })
+        }) {
+            return false;
+        }
+        let plain = submission
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let preview = prompt_preview(&plain);
+        let preview = preview
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        if preview.is_empty() {
+            return false;
+        }
+        self.turns.record(&preview, None);
+        Rc::make_mut(&mut self.turns.commands)
+            .back_mut()
+            .unwrap()
+            .antigravity = Some(Rc::new(antigravity::Prompt::new(submission)));
+        self.turns
+            .capture_antigravity_frames(self.parser.screen_mut());
+        true
+    }
+
     pub fn note_codex_submit(&mut self) {
         let screen = self.parser.screen();
         if screen.alternate_screen() {
-            self.turns.alternate_submitted = true;
-            self.turns.alternate_draft = codex_composer_preview(screen);
+            self.turns.alternate_draft = codex_composer_text(screen);
             self.alt_scroll.jump_to_bottom();
+        } else if !self.turns.inline_reflow.is_empty() {
+            self.turns.inline_submitted = true;
         }
     }
 
@@ -671,27 +899,44 @@ impl TerminalDisplay {
 
     fn jump_to_turn(&mut self, line: usize, preview: &str) -> bool {
         if self.parser.screen().alternate_screen()
-            || self.turns.lines.get(&line).map(String::as_str) != Some(preview)
+            || self
+                .turns
+                .lines
+                .get(&line)
+                .map(|turn| turn.preview.as_str())
+                != Some(preview)
         {
             return false;
         }
+        let jumped = self.jump_inline_line(line, |screen, row| {
+            codex_turn_preview(screen, row).as_deref() == Some(preview)
+        });
+        if !jumped {
+            self.turns.remove(line);
+        }
+        jumped
+    }
+
+    fn jump_inline_line(
+        &mut self,
+        line: usize,
+        verify: impl FnOnce(&vt100::Screen, u16) -> bool,
+    ) -> bool {
         let oldest = self.parser.callbacks().discarded_rows;
         let screen = self.parser.screen_mut();
         let live_top = oldest + screen.scrollback_len();
         let previous = screen.scrollback();
         let rows = usize::from(screen.size().0.get());
         if line < oldest || line >= live_top + rows {
-            self.turns.remove(line);
             return false;
         }
         let context = 2.min(rows - 1);
         let offset = live_top.saturating_sub(line.saturating_sub(context));
         screen.set_scrollback(offset);
         let row = line - (live_top - screen.scrollback());
-        let valid = codex_turn_preview(screen, row as u16).as_deref() == Some(preview);
+        let valid = verify(screen, row as u16);
         screen.set_scrollback(previous);
         if !valid {
-            self.turns.remove(line);
             return false;
         }
         self.turns.selected = Some(line);
@@ -700,20 +945,32 @@ impl TerminalDisplay {
     }
 
     fn jump_to_command(&mut self, number: usize) {
-        let Some(command) = self
-            .turns
-            .commands
-            .front()
-            .and_then(|first| number.checked_sub(first.number))
-            .and_then(|index| self.turns.commands.get(index))
-            .cloned()
-        else {
+        let Some(command) = self.turns.command(number).cloned() else {
             return;
         };
         self.leave_command_context();
         self.turns.selected_command = Some(number);
-        if let Some(line) = command.line
-            && self.jump_to_turn(line, &command.preview)
+        let alternate = self.parser.screen().alternate_screen();
+        let agy_line = command.antigravity.as_ref().and_then(|_| {
+            let oldest = if alternate {
+                0
+            } else {
+                self.parser.callbacks().discarded_rows
+            };
+            let transcript = antigravity::Transcript::read(self.parser.screen_mut(), oldest);
+            self.turns.antigravity_line(&transcript, &command)
+        });
+        if !alternate
+            && let Some(line) = agy_line
+            && self.jump_inline_line(line, |_, _| true)
+        {
+            return;
+        }
+        if let Some((line, preview)) = self
+            .turns
+            .inline_line(number)
+            .map(|(line, preview)| (line, preview.to_owned()))
+            && self.jump_to_turn(line, &preview)
         {
             return;
         }
@@ -725,8 +982,12 @@ impl TerminalDisplay {
             .context
             .as_ref()
             .and_then(|(frame, row)| Some((frame.upgrade()?, *row)));
+        if alternate && let Some(row) = agy_line {
+            captured = Some((Rc::new(CommandFrame::capture(screen)), row as u16));
+        }
         // Prefer newer output for a unique message still visible on the live alternate screen.
-        if screen.alternate_screen()
+        if command.antigravity.is_none()
+            && screen.alternate_screen()
             && command.context.is_some()
             && self
                 .turns
@@ -773,7 +1034,7 @@ impl TerminalDisplay {
         }
     }
 
-    pub fn command_count(&self) -> usize {
+    pub fn prompt_count(&self) -> usize {
         self.turns.commands.len()
     }
 
@@ -938,6 +1199,17 @@ impl TerminalDisplay {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let (rows, cols) = grid_size(cols, rows);
         if self.parser.screen().size() != (rows, cols) {
+            if self
+                .turns
+                .selected_command
+                .and_then(|number| self.turns.command(number))
+                .is_some_and(|command| command.antigravity.is_some())
+            {
+                self.turns.selected = None;
+            }
+            if !self.parser.screen().alternate_screen() {
+                self.turns.begin_inline_reflow();
+            }
             self.parser.set_size(rows, cols);
             self.update_turns(self.turns.codex, true);
             if let Some(context) = &mut self.context {
@@ -2240,13 +2512,13 @@ fn command_list<S: 'static>(
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], HAIRLINE)
         .child(
-            text(format!("对话目录 · {}", display.turns.commands.len()))
-                .font(TextStyle::new(11.0, 600.0))
+            text(format!("提示词足迹 · {}", display.prompt_count()))
+                .font(TextStyle::new(11.0, 400.0))
                 .color(MUTED),
         );
     if let Some(context) = &display.context {
         let tip = if context.summary_only {
-            "原始上下文已超出保留范围，点击返回实时终端"
+            "当前无法定位原始上下文，点击返回实时终端"
         } else {
             "点击返回实时终端"
         };
@@ -2612,6 +2884,70 @@ mod tests {
         display.process(format!("\x1b[2m›\x1b[22m {prompt}\r\n").as_bytes());
     }
 
+    fn codex_draft(display: &mut TerminalDisplay, draft: &str) {
+        display.process(format!("\x1b[1m›\x1b[22m {draft}").as_bytes());
+    }
+
+    fn agy_submission(turn: &str, text: &str) -> Submission {
+        Submission {
+            conversation: "agy-conversation".into(),
+            turn: turn.into(),
+            text: text.into(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn antigravity_uses_confirmed_submissions_and_jumps_to_each_repeated_echo() {
+        let mut display = TerminalDisplay::new(40, 16);
+        let text = "核对第一行\n再核对第二行";
+        let draft = "────────────────\r\n> 核对第一行\r\n  再核对第二行\r\n────────────────\r\n? for shortcuts";
+        display.process(draft.as_bytes());
+        display.index_turns(false);
+        assert_eq!(display.prompt_count(), 0);
+        assert!(display.record_antigravity_submission(agy_submission("first", text)));
+        assert!(!display.record_antigravity_submission(agy_submission("first", text)));
+        display.jump_to_command(1);
+        assert!(display.context.as_ref().unwrap().summary_only);
+
+        display.process(b"\x1b[2J\x1b[H");
+        let echo = "> /plan 核对第一行\r\n  再核对第二行\r\nQA_OK\r\n";
+        for _ in 0..2 {
+            display.process(echo.as_bytes());
+        }
+        display.process(draft.as_bytes());
+        assert!(display.record_antigravity_submission(agy_submission("second", text)));
+        assert_eq!(display.prompt_count(), 2);
+        display.resize(32, 16);
+        for (number, line) in [(1, 0), (2, 3)] {
+            display.jump_to_command(number);
+            assert!(!display.showing_command_context());
+            assert_eq!(display.turns.selected, Some(line));
+        }
+
+        display.process(b"\x1b[2J\x1b[3J\x1b[H");
+        display.process(echo.as_bytes());
+        display.jump_to_command(1);
+        assert!(display.context.as_ref().unwrap().summary_only);
+    }
+
+    #[test]
+    fn antigravity_captures_an_alternate_screen_after_the_echo_arrives() {
+        let mut display = TerminalDisplay::new(40, 10);
+        display.process(b"\x1b[?1049h");
+        display.process(
+            "────────────────\r\n> test prompt\r\n────────────────\r\n? for shortcuts".as_bytes(),
+        );
+        display.record_antigravity_submission(agy_submission("1", "test prompt"));
+        assert!(display.turns.command(1).unwrap().context.is_none());
+        display.process("\x1b[2J\x1b[H> test prompt\r\nQA_OK\r\n────────────────\r\n> \r\n────────────────\r\n? for shortcuts".as_bytes());
+        display.index_turns(false);
+        display.process(b"\x1b[2J\x1b[Hdifferent frame");
+        display.jump_to_command(1);
+        assert!(!display.context.as_ref().unwrap().summary_only);
+        assert!(display.text().contains("> test prompt\nQA_OK"));
+    }
+
     #[test]
     fn inline_codex_turns_follow_scrollback_and_ignore_unsubmitted_text() {
         let mut display = TerminalDisplay::new(40, 8);
@@ -2670,28 +3006,109 @@ mod tests {
     }
 
     #[test]
+    fn inline_codex_keeps_prompt_numbers_and_jump_targets_when_redrawn_after_resize() {
+        let mut display = TerminalDisplay::new(92, 12);
+        let prompt =
+            "Check the selected terminal and the prompt trail after the sidebar changes width";
+        display.process(b"heading\r\n");
+        user_turn(&mut display, prompt);
+        display.process(b"answer\r\n");
+        display.index_turns(true);
+        assert_eq!(display.prompt_count(), 1);
+
+        display.resize(44, 12);
+        display.process(b"\x1b[H\x1b[J");
+        display.process(b"heading\r\n\r\n\r\n");
+        user_turn(&mut display, &prompt[..41]);
+        display.index_turns(true);
+        assert_eq!(display.prompt_count(), 1);
+
+        display.process(b"\x1b[H\x1b[2J\x1b[3J");
+        display.index_turns(true);
+        display.process(b"heading\r\n\r\n");
+        let (first, second) = prompt.split_at(38);
+        user_turn(&mut display, first);
+        display.process(format!("  {second}\r\nanswer\r\n").as_bytes());
+        display.index_turns(true);
+
+        assert_eq!(display.prompt_count(), 1);
+        display.jump_to_command(1);
+        assert!(!display.showing_command_context());
+        assert_eq!(display.turns.selected, Some(2));
+
+        display.scroll(0);
+        codex_draft(&mut display, first);
+        display.note_codex_submit();
+        display.process(b"\r\x1b[K");
+        user_turn(&mut display, first);
+        display.index_turns(true);
+        assert_eq!(display.prompt_count(), 2);
+        display.jump_to_command(2);
+        assert!(!display.showing_command_context());
+        assert_eq!(display.turns.selected, Some(5));
+
+        display.resize(92, 12);
+        display.process(b"\x1b[H\x1b[2J\x1b[3Jheading\r\n");
+        user_turn(&mut display, prompt);
+        display.process(b"answer\r\n");
+        user_turn(&mut display, prompt);
+        display.index_turns(true);
+        assert_eq!(display.prompt_count(), 2);
+        for (number, line) in [(1, 1), (2, 3)] {
+            display.jump_to_command(number);
+            assert!(!display.showing_command_context());
+            assert_eq!(display.turns.selected, Some(line));
+        }
+    }
+
+    #[test]
+    fn alternate_empty_enter_does_not_index_prompts_from_scrolled_history() {
+        let mut display = TerminalDisplay::new(60, 12);
+        display.process(b"\x1b[?1049h");
+        user_turn(&mut display, "latest prompt");
+        codex_draft(&mut display, "");
+        display.index_turns(true);
+
+        display.note_codex_submit();
+        display.process(b"\x1b[2J\x1b[H");
+        user_turn(&mut display, "older prompt from scrollback");
+        display.index_turns(true);
+
+        assert_eq!(display.prompt_count(), 1);
+    }
+
+    #[test]
     fn alternate_codex_lists_observed_submissions_once_and_keeps_their_numbers() {
         let mut display = TerminalDisplay::new(60, 12);
         display.process(b"\x1b[?1049h");
         user_turn(&mut display, "first instruction");
-        display.process("\x1b[1m›\x1b[22m draft\r\n".as_bytes());
+        codex_draft(&mut display, "first instruction");
         display.index_turns(true);
         display.index_turns(true);
-        assert_eq!(display.turns.commands.len(), 1);
+        assert_eq!(display.prompt_count(), 1);
 
         display.note_codex_submit();
+        display.index_turns(true);
+        assert_eq!(display.prompt_count(), 1);
+        display.process(b"\x1b[2J\x1b[H");
         user_turn(&mut display, "first instruction");
         display.index_turns(true);
         display.index_turns(true);
+        assert_eq!(display.prompt_count(), 2);
+
+        codex_draft(&mut display, "second instruction\r\n  with a second line");
+        display.note_codex_submit();
         display.process(b"\x1b[2J\x1b[H");
+        user_turn(&mut display, "older prompt uncovered by the redraw");
         display.index_turns(true);
-        display.note_codex_submit();
+        assert_eq!(display.prompt_count(), 2);
         user_turn(&mut display, "second instruction");
+        display.process(b"  with a second line\r\n");
         display.index_turns(true);
-        display.process("\x1b[1m›\x1b[22m second instruction".as_bytes());
+        codex_draft(&mut display, "second instruction");
         display.note_codex_submit();
         display.index_turns(true);
-        assert_eq!(display.turns.commands.len(), 3);
+        assert_eq!(display.prompt_count(), 3);
         display.process(b"\x1b[2J\x1b[H");
         user_turn(&mut display, "second instruction");
         display.index_turns(true);
@@ -2702,13 +3119,13 @@ mod tests {
                 .turns
                 .commands
                 .iter()
-                .map(|command| (command.number, command.preview.as_ref(), command.line))
+                .map(|command| (command.number, command.preview.as_ref()))
                 .collect::<Vec<_>>(),
             [
-                (1, "first instruction", None),
-                (2, "first instruction", None),
-                (3, "second instruction", None),
-                (4, "second instruction", None),
+                (1, "first instruction"),
+                (2, "first instruction"),
+                (3, "second instruction"),
+                (4, "second instruction"),
             ],
         );
     }
@@ -2788,6 +3205,7 @@ mod tests {
         user_turn(&mut display, "first command");
         display.process(b"first answer\r\n");
         display.index_turns(true);
+        codex_draft(&mut display, "second command");
         display.note_codex_submit();
         display.process(b"\x1b[2J\x1b[H");
         user_turn(&mut display, "second command");

@@ -5,8 +5,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use agent_workbench::prompt_trail::{ENDPOINT_ENV, Endpoint, Inbox};
 use serde_json::{Value, json};
 
 struct TestDir(PathBuf);
@@ -38,13 +39,23 @@ fn cli_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_agent-workbench-cli"))
 }
 
-fn run_encoded_powershell_hook(command: &str, stdin_json: &Value) -> (i32, String, String) {
+fn run_encoded_powershell_hook(
+    command: &str,
+    stdin_json: &Value,
+    endpoint: Option<Endpoint>,
+) -> (i32, String, String) {
     let encoded = command
         .split("-EncodedCommand ")
         .nth(1)
         .expect("encoded PowerShell command")
         .trim();
-    let mut child = Command::new("powershell.exe")
+    let mut process = Command::new("powershell.exe");
+    if let Some(endpoint) = endpoint {
+        process.env(ENDPOINT_ENV, endpoint.environment_value());
+    } else {
+        process.env_remove(ENDPOINT_ENV);
+    }
+    let mut child = process
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -104,6 +115,7 @@ fn real_windows_hooks_capture_codex_claude_agy_and_resume_via_powershell() {
             "cwd": project.to_string_lossy(),
             "prompt": "第一行 🚀\n第二行 \"quotes\" 'single'",
         }),
+        None,
     );
     assert_eq!(code, 0, "codex hook failed: {stderr}");
 
@@ -191,21 +203,36 @@ fn real_windows_hooks_capture_codex_claude_agy_and_resume_via_powershell() {
     let agy_cmd = agy_hooks["agents-go-project-history"]["Stop"][0]["command"]
         .as_str()
         .unwrap();
-    let (agy_code, agy_stdout, agy_stderr) = run_encoded_powershell_hook(
-        agy_cmd,
-        &json!({
-            "hookEventName": "Stop",
-            "conversationId": session,
-            "transcriptPath": transcript.to_string_lossy(),
-            "lastUserInput": "检查 Agy 实时采集",
-            "cwd": project.to_string_lossy(),
-            "workspacePaths": [project.to_string_lossy()],
-            "continuationActive": false,
-            "terminationReason": "NO_TOOL_CALL"
-        }),
-    );
-    assert_eq!(agy_code, 0, "agy hook failed: {agy_stderr}");
-    assert_eq!(agy_stdout.trim(), "{}");
+    let (ready, delivered) = std::sync::mpsc::channel();
+    let inbox = Inbox::open(move || {
+        let _ = ready.send(());
+    })
+    .unwrap();
+    let first_terminal = Endpoint::new(inbox.port()).unwrap();
+    let second_terminal = Endpoint::new(inbox.port()).unwrap();
+    assert_ne!(first_terminal.token(), second_terminal.token());
+    let submission = json!({
+        "hookEventName": "Stop",
+        "conversationId": session,
+        "transcriptPath": transcript.to_string_lossy(),
+        "lastUserInput": "检查 Agy 实时采集",
+        "cwd": project.to_string_lossy(),
+        "workspacePaths": [project.to_string_lossy()],
+        "continuationActive": false,
+        "terminationReason": "NO_TOOL_CALL"
+    });
+    for terminal in [first_terminal, second_terminal] {
+        let (code, stdout, stderr) =
+            run_encoded_powershell_hook(agy_cmd, &submission, Some(terminal));
+        assert_eq!(code, 0, "agy hook failed: {stderr}");
+        assert_eq!(stdout.trim(), "{}");
+        delivered.recv_timeout(Duration::from_secs(3)).unwrap();
+        let event = inbox.try_recv().unwrap();
+        assert_eq!(event.terminal, terminal.token());
+        assert_eq!(event.submission.conversation, session);
+        assert_eq!(event.submission.turn, "0:2026-12-01T06:00:00Z");
+        assert_eq!(event.submission.text, "检查 Agy 实时采集");
+    }
 
     // 5. Verify `context history --json` and `context resume` synchronously in PowerShell.
     let history = Command::new(cli_exe())
@@ -320,6 +347,7 @@ fn powershell_hook_resists_unicode_curly_quote_injection_in_project_path() {
             "cwd": project.to_string_lossy(),
             "workspacePaths": [project.to_string_lossy()]
         }),
+        None,
     );
     assert_eq!(code, 0, "agy curly-quote hook failed: {stderr}");
     assert!(!stdout.contains("PWNED"), "injection triggered: {stdout}");

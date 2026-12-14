@@ -500,7 +500,7 @@ fn antigravity_live_status(lines: &[&str]) -> Option<Status> {
     })
 }
 
-fn antigravity_ready_footer(footer: &str) -> bool {
+pub(crate) fn antigravity_ready_footer(footer: &str) -> bool {
     if starts_with(footer, "? for shortcuts") {
         return true;
     }
@@ -517,7 +517,7 @@ fn antigravity_ready_footer(footer: &str) -> bool {
         && matches!(effort.trim(), "low" | "medium" | "high" | "xhigh" | "max")
 }
 
-fn antigravity_divider(line: &str) -> bool {
+pub(crate) fn antigravity_divider(line: &str) -> bool {
     strip_edges(line).starts_with("──")
 }
 

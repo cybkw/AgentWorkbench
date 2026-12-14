@@ -5,6 +5,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use agent_workbench::project_context;
+use agent_workbench::prompt_trail::Inbox;
 use rune::{FileDialogOptions, Ime, Latest, TextEdit, Tx, Waker};
 
 use crate::agent_icons::AgentIcons;
@@ -19,7 +20,8 @@ use crate::handover::{
 };
 use crate::launch::{
     AGENT_LAUNCH_FAILED, AgentAccount, ResumeSession, SessionAccount, agent_accounts,
-    detect_installed_agents, powershell, powershell_for_agent,
+    agent_direct_command, codex_accounts, detect_installed_agents, powershell,
+    powershell_for_agent,
 };
 use crate::projects::{
     Catalog, ConversationMessages, HistorySnapshot, Project, canonical_compatible_path,
@@ -41,6 +43,8 @@ const HANDOVER_SCREEN_QUIET: Duration = Duration::from_millis(400);
 const PTY_EVENTS_PER_SESSION: usize = 24;
 const PTY_EVENTS_PER_POLL: usize = 96;
 const PTY_POLL_TIME: Duration = Duration::from_millis(5);
+const SHELL_PREPARATION_TTL: Duration = Duration::from_secs(30);
+const LAUNCHER_DISCOVERY_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -123,10 +127,16 @@ pub struct HistoryDeletion {
     pub title: String,
 }
 
+pub struct TerminalRename {
+    pub id: u64,
+    pub name: TextEdit,
+}
+
 pub struct Session {
     pub id: u64,
     pub project: usize,
     pub agent: Option<(Agent, Status)>,
+    pub custom_name: Option<String>,
     pub display: TerminalDisplay,
     pub process: Option<TerminalSession>,
     pub handover_from: Option<u64>,
@@ -172,7 +182,7 @@ impl Session {
     }
 
     fn quota_account(&self) -> Option<QuotaAccount> {
-        let agent = self.detected?;
+        let (agent, _) = self.agent?;
         QuotaAccount::for_agent(agent, self.process.as_ref()?.codex_home())
     }
 
@@ -247,6 +257,9 @@ impl Session {
             return (false, false);
         }
         self.reported_cwd = Some(raw_cwd.to_path_buf());
+        if same_path(raw_cwd, &self.cwd) {
+            return (false, false);
+        }
         let cwd = canonical_compatible_path(raw_cwd);
         if same_path(&cwd, &self.cwd) {
             return (false, false);
@@ -374,6 +387,48 @@ struct LaunchResult {
     process: io::Result<TerminalSession>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ShellPreparation {
+    project: PathBuf,
+    cwd: PathBuf,
+    size: (u16, u16),
+}
+
+struct PreparedShell {
+    key: ShellPreparation,
+    expires: Instant,
+    cwd: PathBuf,
+    process: io::Result<TerminalSession>,
+}
+
+#[derive(Default)]
+struct LauncherDiscovery {
+    agents: Vec<Agent>,
+    accounts: Vec<(Agent, Vec<AgentAccount>)>,
+    fork_accounts: Vec<(String, PathBuf)>,
+}
+
+impl LauncherDiscovery {
+    fn scan() -> (Instant, Self) {
+        let agents = detect_installed_agents();
+        let accounts = agents
+            .iter()
+            .filter_map(|&agent| {
+                let list = agent_accounts(agent);
+                (!list.is_empty()).then_some((agent, list))
+            })
+            .collect();
+        (
+            Instant::now(),
+            Self {
+                agents,
+                accounts,
+                fork_accounts: codex_accounts(),
+            },
+        )
+    }
+}
+
 enum LaunchTarget {
     Shell,
     Resume(ResumeSession),
@@ -429,6 +484,7 @@ fn after_removal(project: usize, removed: usize) -> Option<usize> {
 }
 
 pub struct State {
+    prompt_inbox: Option<Inbox>,
     pub catalog: Catalog,
     catalog_path: Option<PathBuf>,
     pub project_filter: TextEdit,
@@ -447,6 +503,12 @@ pub struct State {
     pending_launches: HashMap<u64, PendingLaunch>,
     launch_sender: Sender<LaunchResult>,
     launch_receiver: Receiver<LaunchResult>,
+    shell_request: Latest<PreparedShell>,
+    shell_preparation: Option<ShellPreparation>,
+    prepared_shell: Option<PreparedShell>,
+    starting_prepared_shell: Option<u64>,
+    launcher_discovery_request: Latest<(Instant, LauncherDiscovery)>,
+    launcher_discovery: Option<(Instant, LauncherDiscovery)>,
     focus_on_launch: Option<u64>,
     selected_sessions: HashMap<usize, u64>,
     collapsed_projects: HashSet<usize>,
@@ -478,6 +540,7 @@ pub struct State {
     catalog_request: Latest<io::Result<CatalogChange>>,
     pending_working_dirs: HashMap<PathBuf, Option<PathBuf>>,
     pub handover_dialog: Option<HandoverDialog>,
+    pub terminal_rename: Option<TerminalRename>,
     pub handovers: Vec<HandoverJob>,
     pub handover_fallback: Option<HandoverFallback>,
     pub handover_doc_viewer: Option<HandoverDocViewer>,
@@ -512,6 +575,7 @@ impl State {
         let (launch_sender, launch_receiver) = mpsc::channel();
         let (handover_worker_tx, handover_worker_rx) = mpsc::channel();
         Self {
+            prompt_inbox: None,
             project: (!catalog.projects.is_empty()).then_some(0),
             catalog,
             catalog_path,
@@ -530,6 +594,12 @@ impl State {
             pending_launches: HashMap::new(),
             launch_sender,
             launch_receiver,
+            shell_request: Latest::default(),
+            shell_preparation: None,
+            prepared_shell: None,
+            starting_prepared_shell: None,
+            launcher_discovery_request: Latest::default(),
+            launcher_discovery: None,
             focus_on_launch: None,
             selected_sessions: HashMap::new(),
             collapsed_projects: HashSet::new(),
@@ -561,6 +631,7 @@ impl State {
             catalog_request: Latest::default(),
             pending_working_dirs: HashMap::new(),
             handover_dialog: None,
+            terminal_rename: None,
             handovers: Vec::new(),
             handover_fallback: None,
             handover_doc_viewer: None,
@@ -574,16 +645,22 @@ impl State {
     }
 
     pub fn setup(&mut self, waker: Waker) {
+        let wake = waker.clone();
+        self.prompt_inbox = Inbox::open(move || wake()).ok();
         self.history_request.set_waker(waker.clone());
         self.history_messages_request.set_waker(waker.clone());
         self.history_delete_request.set_waker(waker.clone());
         self.history_fork_request.set_waker(waker.clone());
         self.recording_request.set_waker(waker.clone());
         self.catalog_request.set_waker(waker.clone());
+        self.shell_request.set_waker(waker.clone());
+        self.launcher_discovery_request.set_waker(waker.clone());
         self.agent_icons = Some(AgentIcons::load(waker.clone()));
         #[cfg(windows)]
         crate::platform::register_window_waker(waker.clone());
         self.waker = Some(waker);
+        self.refresh_launcher_discovery();
+        self.prepare_shell(self.project);
         if self.catalog_path.is_some() {
             if let Some(selected) = self
                 .project
@@ -839,6 +916,7 @@ impl State {
             id,
             project,
             agent: None,
+            custom_name: None,
             display: TerminalDisplay::new(80, 24),
             process: None,
             handover_from: None,
@@ -906,6 +984,7 @@ impl State {
                     session.size.0,
                     session.size.1,
                     &crate::conpty::CodexHome::Inherit,
+                    None,
                 )
                 .unwrap(),
             );
@@ -955,6 +1034,7 @@ impl State {
         self.notice = None;
         self.closing = None;
         self.clear_history();
+        self.prepare_shell(self.project);
         if self.section == Section::History {
             self.refresh_history();
         } else {
@@ -1018,6 +1098,7 @@ impl State {
 
     pub fn refresh_history(&mut self) {
         let Some(project) = self.project else { return };
+        self.refresh_launcher_discovery();
         let path = self.catalog.projects[project].path.clone();
         if matches!(
             self.recording_status.get(&path),
@@ -1036,6 +1117,73 @@ impl State {
         let deletions = self.history_deletion_path();
         self.history_request
             .request(path, move |path| load_history(&path, deletions.as_deref()));
+    }
+
+    fn refresh_launcher_discovery(&self) {
+        if self.waker.is_some()
+            && !self.launcher_discovery_request.is_pending()
+            && self
+                .launcher_discovery
+                .as_ref()
+                .is_none_or(|(checked, _)| checked.elapsed() >= LAUNCHER_DISCOVERY_TTL)
+        {
+            self.launcher_discovery_request
+                .request((), |()| LauncherDiscovery::scan());
+        }
+    }
+
+    pub fn launcher_fork_accounts(&self) -> Vec<(String, PathBuf)> {
+        self.refresh_launcher_discovery();
+        self.launcher_discovery
+            .as_ref()
+            .map_or_else(Vec::new, |(_, discovery)| discovery.fork_accounts.clone())
+    }
+
+    fn shell_key(&self, project: usize) -> Option<ShellPreparation> {
+        let entry = self.catalog.projects.get(project)?;
+        Some(ShellPreparation {
+            project: entry.path.clone(),
+            cwd: entry.working_dir().to_owned(),
+            size: self.terminal_size.unwrap_or((100, 30)),
+        })
+    }
+
+    fn prepare_shell(&mut self, project: Option<usize>) {
+        let key = project.and_then(|project| self.shell_key(project));
+        if self.waker.is_none()
+            || self.starting_prepared_shell.is_some()
+            || self.shell_preparation == key
+        {
+            return;
+        }
+        self.shell_preparation = key.clone();
+        self.prepared_shell = None;
+        if let Some(key) = key {
+            let prompt_port = self.prompt_inbox.as_ref().map(Inbox::port);
+            self.shell_request.request(key, move |key| {
+                let (cols, rows) = key.size;
+                let process = powershell(None).and_then(|launch| {
+                    TerminalSession::spawn(
+                        &launch.program,
+                        &launch.args,
+                        &key.cwd,
+                        cols,
+                        rows,
+                        &launch.codex_home,
+                        prompt_port,
+                    )
+                });
+                let cwd = canonical_compatible_path(&key.cwd);
+                PreparedShell {
+                    key,
+                    cwd,
+                    process,
+                    expires: Instant::now() + SHELL_PREPARATION_TTL,
+                }
+            });
+        } else {
+            self.shell_request.cancel();
+        }
     }
 
     pub fn select_history_conversation(&mut self, index: Option<usize>) {
@@ -1253,14 +1401,12 @@ impl State {
         if self.catalog_busy || project >= self.catalog.projects.len() {
             return;
         }
-        let agents = detect_installed_agents();
-        let accounts = agents
-            .iter()
-            .filter_map(|&agent| {
-                let list = agent_accounts(agent);
-                (!list.is_empty()).then_some((agent, list))
-            })
-            .collect();
+        self.refresh_launcher_discovery();
+        self.prepare_shell(Some(project));
+        let (agents, accounts) = self.launcher_discovery.as_ref().map_or_else(
+            || (Vec::new(), Vec::new()),
+            |(_, discovery)| (discovery.agents.clone(), discovery.accounts.clone()),
+        );
         self.terminal_launcher = Some(TerminalLauncher {
             project,
             agents,
@@ -1378,14 +1524,49 @@ impl State {
         let size = self.terminal_size.unwrap_or((100, 30));
         let sender = self.launch_sender.clone();
         let wake = self.waker.clone();
+        let prompt_port = self.prompt_inbox.as_ref().map(Inbox::port);
         let codex_home = match &target {
             LaunchTarget::Resume(session) => session.fork_target().map(|(path, _)| path.to_owned()),
             LaunchTarget::Agent { codex_home, .. } => codex_home.clone(),
             LaunchTarget::Shell => None,
         };
+        if matches!(target, LaunchTarget::Shell)
+            && self.starting_prepared_shell.is_none()
+            && let Some(key) = &self.shell_preparation
+            && key.cwd == cwd
+            && self.shell_key(project).as_ref() == Some(key)
+            && self.prepared_shell.as_ref().is_none_or(|prepared| {
+                prepared.expires > Instant::now()
+                    && prepared
+                        .process
+                        .as_ref()
+                        .is_ok_and(TerminalSession::is_running)
+            })
+        {
+            self.pending_launches.insert(
+                id,
+                PendingLaunch {
+                    project,
+                    codex_home,
+                    handover,
+                },
+            );
+            self.focus_on_launch = Some(id);
+            self.notice = None;
+            self.starting_prepared_shell = Some(id);
+            if let Some(wake) = &self.waker {
+                wake();
+            }
+            return Some(id);
+        }
         let worker = std::thread::Builder::new()
             .name("workbench-pty-launch".into())
             .spawn(move || {
+                let direct = match &target {
+                    LaunchTarget::Shell => None,
+                    LaunchTarget::Resume(session) => session.direct_command(),
+                    LaunchTarget::Agent { agent, .. } => agent_direct_command(*agent),
+                };
                 let launch = match target {
                     LaunchTarget::Shell => powershell(None),
                     LaunchTarget::Resume(session) => powershell(Some(session)),
@@ -1394,6 +1575,20 @@ impl State {
                     }
                 };
                 let process = launch.and_then(|launch| {
+                    if let Some((program, args)) = direct
+                        && let Ok(shell) = powershell(None)
+                        && let Ok(process) = TerminalSession::spawn_agent(
+                            &program,
+                            &args,
+                            &shell,
+                            &cwd,
+                            size,
+                            &launch.codex_home,
+                            prompt_port,
+                        )
+                    {
+                        return Ok(process);
+                    }
                     TerminalSession::spawn(
                         &launch.program,
                         &launch.args,
@@ -1401,12 +1596,13 @@ impl State {
                         size.0,
                         size.1,
                         &launch.codex_home,
+                        prompt_port,
                     )
                 });
                 let result = LaunchResult {
                     id,
                     size,
-                    cwd,
+                    cwd: canonical_compatible_path(&cwd),
                     process,
                 };
                 if sender.send(result).is_ok()
@@ -1470,6 +1666,7 @@ impl State {
                     id,
                     project,
                     agent: None,
+                    custom_name: None,
                     display: TerminalDisplay::new(size.0, size.1),
                     process: Some(process),
                     handover_from,
@@ -1483,7 +1680,7 @@ impl State {
                     handover_empty: false,
                     handover_launch_failed: false,
                     size,
-                    cwd: canonical_compatible_path(&cwd),
+                    cwd,
                     reported_cwd: None,
                     external_root: None,
                     exited: false,
@@ -2355,6 +2552,37 @@ impl State {
         }
     }
 
+    pub fn open_terminal_rename(&mut self, id: u64, tx: &mut Tx) {
+        if let Some(session) = self.session_mut(id)
+            && (session.agent.is_some() || session.custom_name.is_some())
+        {
+            let mut name = TextEdit::new(session.custom_name.clone().unwrap_or_default());
+            name.anchor = 0;
+            name.focus = name.text.len();
+            self.terminal_rename = Some(TerminalRename { id, name });
+            tx.instant();
+        }
+    }
+
+    pub fn dismiss_terminal_rename(&mut self, tx: &mut Tx) {
+        if let Some(rename) = self.terminal_rename.take() {
+            tx.focus_when_shown(format!("select-agent-{}", rename.id), true);
+            tx.instant();
+        }
+    }
+
+    pub fn confirm_terminal_rename(&mut self, tx: &mut Tx) {
+        if let Some(rename) = &self.terminal_rename {
+            let id = rename.id;
+            let name = rename.name.text.trim();
+            let custom_name = (!name.is_empty()).then(|| name.to_owned());
+            if let Some(session) = self.session_mut(id) {
+                session.custom_name = custom_name;
+            }
+            self.dismiss_terminal_rename(tx);
+        }
+    }
+
     pub fn ask_close(&mut self, id: u64) {
         if self.sessions.iter().any(|session| session.id == id) {
             self.closing = Some(CloseTarget::Terminal(id));
@@ -2390,6 +2618,13 @@ impl State {
             return;
         };
         let project = self.sessions.remove(index).project;
+        if self
+            .terminal_rename
+            .as_ref()
+            .is_some_and(|rename| rename.id == id)
+        {
+            self.terminal_rename = None;
+        }
         self.stop_handover_for_session(id);
         if matches!(self.closing, Some(CloseTarget::Terminal(target)) if target == id) {
             self.closing = None;
@@ -2446,6 +2681,13 @@ impl State {
             session.project = index;
             true
         });
+        if self
+            .terminal_rename
+            .as_ref()
+            .is_some_and(|rename| !self.sessions.iter().any(|session| session.id == rename.id))
+        {
+            self.terminal_rename = None;
+        }
         self.pending_launches.retain(|_, launch| {
             let Some(index) = after_removal(launch.project, removed) else {
                 return false;
@@ -2528,7 +2770,7 @@ impl State {
             return;
         };
         session.display.clear_selection();
-        let submitted = matches!(session.agent, Some((Agent::Codex, _)))
+        let submitted = matches!(session.agent, Some((Agent::Codex, status)) if status != Status::Blocked)
             && matches!(bytes.as_slice(), b"\r" | b"\n");
         if let Err(error) = process.write(bytes) {
             self.notice = Some(format!("终端输入失败：{error}"));
@@ -2597,6 +2839,48 @@ impl State {
             return true;
         }
         let mut changed = false;
+        if let Some(result) = self.launcher_discovery_request.take() {
+            self.launcher_discovery = Some(result);
+        }
+        if let Some((_, discovery)) = &self.launcher_discovery
+            && let Some(launcher) = &mut self.terminal_launcher
+            && launcher.selected_agent.is_none()
+            && launcher.hovered.is_none()
+            && (launcher.agents != discovery.agents || launcher.accounts != discovery.accounts)
+        {
+            // Adding entries moves the wheel slots. Keep the hovered button in place.
+            launcher.agents.clone_from(&discovery.agents);
+            launcher.accounts.clone_from(&discovery.accounts);
+            changed = true;
+        }
+        if let Some(result) = self.shell_request.take() {
+            self.prepared_shell = Some(result);
+        }
+        if let Some(id) = self.starting_prepared_shell
+            && let Some(prepared) = self.prepared_shell.take()
+        {
+            self.starting_prepared_shell = None;
+            self.shell_preparation = None;
+            self.finish_launch(
+                LaunchResult {
+                    id,
+                    size: prepared.key.size,
+                    cwd: prepared.cwd,
+                    process: prepared.process,
+                },
+                tx,
+            );
+            changed = true;
+        }
+        if let Some(prepared) = &self.prepared_shell {
+            let remaining = prepared.expires.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.prepared_shell = None;
+                self.shell_preparation = None;
+            } else {
+                tx.wake_after(remaining);
+            }
+        }
         #[cfg(windows)]
         if crate::platform::take_close_requested() {
             self.request_quit(tx);
@@ -2748,6 +3032,7 @@ impl State {
             changed = true;
         }
 
+        changed |= self.poll_prompt_trail(tx);
         changed |= self.poll_terminals(now, tx);
         if let Some(wake) = &self.waker {
             let selected = self
@@ -2768,7 +3053,46 @@ impl State {
             });
             changed = true;
         }
+        let preparation_project = self
+            .terminal_launcher
+            .as_ref()
+            .map(|launcher| launcher.project)
+            .or(self.project);
+        if self.shell_preparation.as_ref().is_some_and(|prepared| {
+            preparation_project
+                .and_then(|project| self.shell_key(project))
+                .is_none_or(|current| {
+                    current.project != prepared.project || current.cwd != prepared.cwd
+                })
+        }) {
+            self.prepare_shell(preparation_project);
+        }
         changed | self.poll_handovers(tx)
+    }
+
+    fn poll_prompt_trail(&mut self, tx: &mut Tx) -> bool {
+        let Some(inbox) = &self.prompt_inbox else {
+            return false;
+        };
+        let mut changed = false;
+        for _ in 0..32 {
+            let Some(event) = inbox.try_recv() else {
+                return changed;
+            };
+            if let Some(session) = self.sessions.iter_mut().find(|session| {
+                session
+                    .process
+                    .as_ref()
+                    .and_then(TerminalSession::prompt_token)
+                    == Some(event.terminal)
+            }) {
+                changed |= session
+                    .display
+                    .record_antigravity_submission(event.submission);
+            }
+        }
+        tx.wake_after(Duration::from_millis(1));
+        changed
     }
 
     fn poll_terminals(&mut self, now: f64, tx: &mut Tx) -> bool {
@@ -3293,6 +3617,75 @@ mod tests {
     }
 
     #[test]
+    fn launcher_discovery_preserves_the_hovered_button_until_the_pointer_leaves() {
+        let mut state = State::open();
+        state.catalog.projects = vec![Project {
+            path: std::env::temp_dir(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.open_terminal_launcher_for_test(0, vec![], vec![]);
+        state.set_launcher_hover(LauncherHover::Shell, true);
+        state.launcher_discovery = Some((
+            Instant::now(),
+            LauncherDiscovery {
+                agents: vec![Agent::Codex],
+                ..LauncherDiscovery::default()
+            },
+        ));
+        let mut tx = Tx::default();
+        state.poll(0.0, &mut tx);
+        assert!(state.terminal_launcher.as_ref().unwrap().agents.is_empty());
+        state.set_launcher_hover(LauncherHover::Shell, false);
+        state.poll(0.0, &mut tx);
+        assert_eq!(
+            state.terminal_launcher.as_ref().unwrap().agents,
+            [Agent::Codex]
+        );
+    }
+
+    #[test]
+    fn opening_a_project_terminal_claims_its_in_flight_preparation() {
+        let cwd = std::env::temp_dir();
+        let mut state = State::open();
+        state.catalog_path = None;
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        state.waker = Some(std::sync::Arc::new(|| {}));
+        let mut tx = Tx::default();
+
+        state.open_terminal_launcher(0);
+        state.launch_launcher_shell(&mut tx);
+        assert_eq!(state.starting_prepared_shell, state.focus_on_launch);
+        assert_eq!(state.launching(), 1);
+
+        let timeout = Instant::now() + Duration::from_secs(8);
+        loop {
+            state.poll(0.0, &mut tx);
+            if let Some(session) = state.sessions.first()
+                && session.display.prompt_epoch() > 0
+            {
+                assert!(same_path(
+                    session.working_dir(),
+                    &canonical_compatible_path(&cwd),
+                ));
+                break;
+            }
+            assert!(
+                Instant::now() < timeout,
+                "prepared PowerShell prompt did not arrive"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(state.sessions.len(), 1);
+        assert!(state.starting_prepared_shell.is_none());
+    }
+
+    #[test]
     fn masked_shell_input_stays_out_of_the_conversation_list() {
         fn wait_for(state: &mut State, mut ready: impl FnMut(&mut TerminalDisplay) -> bool) {
             let deadline = Instant::now() + Duration::from_secs(8);
@@ -3349,7 +3742,7 @@ mod tests {
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
-        assert_eq!(runtime.state.sessions[0].display.command_count(), 0);
+        assert_eq!(runtime.state.sessions[0].display.prompt_count(), 0);
         assert!(runtime.presented("terminal-command-rows-1").is_none());
         assert!(runtime.presented("terminal-command-1-1").is_none());
     }
@@ -3371,6 +3764,7 @@ mod tests {
                 id,
                 project: 0,
                 agent: None,
+                custom_name: None,
                 display: TerminalDisplay::new(80, 24),
                 process: None,
                 handover_from: None,
@@ -3426,6 +3820,7 @@ mod tests {
                 id,
                 project: 0,
                 agent: None,
+                custom_name: None,
                 display: TerminalDisplay::new(80, 24),
                 process: None,
                 handover_from: None,
@@ -3587,6 +3982,7 @@ mod tests {
             id: 1,
             project: 0,
             agent: None,
+            custom_name: None,
             display: TerminalDisplay::new(80, 24),
             process: None,
             handover_from: None,

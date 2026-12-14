@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agent_workbench::prompt_trail::{ENDPOINT_ENV, Endpoint};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
@@ -60,6 +61,7 @@ pub struct TerminalSession {
     control: Arc<Control>,
     waker: Arc<Mutex<Option<Wake>>>,
     codex_home: CodexHome,
+    prompt_endpoint: Option<Endpoint>,
 }
 
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
@@ -138,6 +140,7 @@ impl TerminalSession {
             }),
             waker: Arc::new(Mutex::new(None)),
             codex_home: CodexHome::Inherit,
+            prompt_endpoint: None,
         }
     }
 
@@ -148,9 +151,38 @@ impl TerminalSession {
         cols: u16,
         rows: u16,
         codex_home: &CodexHome,
+        prompt_port: Option<u16>,
     ) -> io::Result<Self> {
         let size = geometry(cols, rows)?;
-        let command = ChildCommand::new(program, args, cwd, codex_home)?;
+        let endpoint = prompt_port.and_then(Endpoint::new);
+        let command = ChildCommand::new(program, args, cwd, codex_home, endpoint)?;
+        Self::spawn_commands(command, None, cwd, size, codex_home, endpoint)
+    }
+
+    pub fn spawn_agent(
+        program: &Path,
+        args: &[OsString],
+        shell: &crate::launch::Launch,
+        cwd: &Path,
+        size: (u16, u16),
+        codex_home: &CodexHome,
+        prompt_port: Option<u16>,
+    ) -> io::Result<Self> {
+        let size = geometry(size.0, size.1)?;
+        let endpoint = prompt_port.and_then(Endpoint::new);
+        let command = ChildCommand::agent(program, args, cwd, codex_home, endpoint)?;
+        let followup = ChildCommand::new(&shell.program, &shell.args, cwd, codex_home, endpoint)?;
+        Self::spawn_commands(command, Some(followup), cwd, size, codex_home, endpoint)
+    }
+
+    fn spawn_commands(
+        command: ChildCommand,
+        followup: Option<ChildCommand>,
+        cwd: &Path,
+        size: COORD,
+        codex_home: &CodexHome,
+        prompt_endpoint: Option<Endpoint>,
+    ) -> io::Result<Self> {
         let (input_read, input_write) = pipe()?;
         let (output_read, output_write) = pipe()?;
         // SAFETY: INVALID_HANDLE_VALUE creates a new standalone completion port.
@@ -158,7 +190,7 @@ impl TerminalSession {
             owned(unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) })?;
         let control = Arc::new(Control {
             port,
-            dimensions: AtomicU32::new(pack_size(cols, rows)),
+            dimensions: AtomicU32::new(pack_size(size.X as u16, size.Y as u16)),
             watch_processes: AtomicBool::new(false),
         });
         let (input, input_rx) = InputQueue::new();
@@ -197,19 +229,50 @@ impl TerminalSession {
                 let child = command.spawn(&console, &child_control.port);
                 drop((input_read, output_write));
                 match child {
-                    Ok((job, process)) => {
+                    Ok(child) => {
                         if start_tx.send(Ok(())).is_ok() {
-                            child_control.wait_for_exit(
+                            let natural_exit = child_control.wait_for_exit(
                                 &console,
                                 size,
-                                &process,
-                                &job,
+                                &child,
+                                followup.is_some(),
                                 &output_tx,
                                 &child_waker,
                             );
+                            if let (Some(followup), Some(size)) = (followup, natural_exit)
+                                && child_control.dimensions.load(Ordering::Acquire) != 0
+                                && output_tx
+                                    .send(TerminalEvent::Processes(Arc::default()))
+                                    .is_ok()
+                            {
+                                notify(&child_waker);
+                                let ChildProcess { job, process: _ } = child;
+                                match followup.spawn_in_job(&console, &job) {
+                                    Ok(process) => {
+                                        let child = ChildProcess { job, process };
+                                        child_control.wait_for_exit(
+                                            &console,
+                                            size,
+                                            &child,
+                                            false,
+                                            &output_tx,
+                                            &child_waker,
+                                        );
+                                    }
+                                    Err(error) => {
+                                        let message =
+                                            format!("\r\n无法启动 PowerShell：{error}\r\n");
+                                        if output_tx
+                                            .send(TerminalEvent::Output(message.into_bytes()))
+                                            .is_ok()
+                                        {
+                                            notify(&child_waker);
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        // Close the job first to end the entire terminal's process tree.
-                        drop(job);
+                        child_control.dimensions.store(0, Ordering::Release);
                     }
                     Err(error) => {
                         let _ = start_tx.send(Err(error));
@@ -227,6 +290,7 @@ impl TerminalSession {
             events,
             control,
             waker,
+            prompt_endpoint,
             codex_home: match codex_home {
                 CodexHome::Inherit => std::env::var_os("CODEX_HOME")
                     .filter(|home| !home.is_empty())
@@ -238,6 +302,14 @@ impl TerminalSession {
 
     pub fn codex_home(&self) -> &CodexHome {
         &self.codex_home
+    }
+
+    pub fn prompt_token(&self) -> Option<[u8; 16]> {
+        self.prompt_endpoint.as_ref().map(Endpoint::token)
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.control.dimensions.load(Ordering::Acquire) != 0
     }
 
     pub fn set_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
@@ -356,43 +428,47 @@ impl Control {
         &self,
         console: &Pseudoconsole,
         initial_size: COORD,
-        process: &OwnedHandle,
-        job: &OwnedHandle,
+        child: &ChildProcess,
+        include_root: bool,
         events: &SyncSender<TerminalEvent>,
         waker: &Mutex<Option<Wake>>,
-    ) {
-        let process = process.as_raw_handle();
+    ) -> Option<COORD> {
+        let process = child.process.as_raw_handle();
         let port = self.port.as_raw_handle();
         let exit_wait = ProcessExitWait::new(port, process);
         // SAFETY: The worker still owns the process handle.
-        let root_pid = unsafe { GetProcessId(process) };
+        let excluded_pid = if include_root {
+            0
+        } else {
+            unsafe { GetProcessId(process) }
+        };
         let mut watch = None;
-        let mut applied = pack_size(initial_size.X as u16, initial_size.Y as u16);
+        let mut applied = initial_size;
         let exit_timeout = if exit_wait.is_some() { INFINITE } else { 1000 };
         loop {
             let evidence_timeout = watch.as_ref().map_or(INFINITE, EvidenceWatch::timeout);
             let Ok(packet) = next_packet(port, exit_timeout.min(evidence_timeout)) else {
-                break;
+                return None;
             };
             // SAFETY: If registration failed, a zero-duration wait probes our own live handle.
             if packet == Some(PROCESS_EXIT_PACKET)
                 || (exit_wait.is_none()
                     && unsafe { WaitForSingleObject(process, 0) } == WAIT_OBJECT_0)
             {
-                break;
+                return Some(applied);
             }
             let dimensions = self.dimensions.load(Ordering::Acquire);
             if dimensions == 0 {
-                break;
+                return None;
             }
-            if dimensions != applied {
+            if dimensions != pack_size(applied.X as u16, applied.Y as u16) {
                 let size = COORD {
                     X: (dimensions >> 16) as i16,
                     Y: dimensions as i16,
                 };
                 // SAFETY: This worker owns the live pseudoconsole and serializes its operations.
                 unsafe { ResizePseudoConsole(console.0, size) };
-                applied = dimensions;
+                applied = size;
             }
             if watch.is_none() && self.watch_processes.load(Ordering::Acquire) {
                 watch = Some(EvidenceWatch::new());
@@ -404,10 +480,9 @@ impl Control {
                 if packet == Some(COMMAND_PACKET) {
                     watch.command_submitted();
                 }
-                watch.refresh_if_due(job.as_raw_handle(), root_pid, events, waker);
+                watch.refresh_if_due(child.job.as_raw_handle(), excluded_pid, events, waker);
             }
         }
-        self.dimensions.store(0, Ordering::Release);
     }
 }
 
@@ -587,6 +662,11 @@ impl Drop for Pseudoconsole {
     }
 }
 
+struct ChildProcess {
+    job: OwnedHandle,
+    process: OwnedHandle,
+}
+
 struct ChildCommand {
     program: Vec<u16>,
     command_line: Vec<u16>,
@@ -595,11 +675,64 @@ struct ChildCommand {
 }
 
 impl ChildCommand {
+    fn agent(
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        codex_home: &CodexHome,
+        endpoint: Option<Endpoint>,
+    ) -> io::Result<Self> {
+        let ext = program.extension().and_then(OsStr::to_str);
+        if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            return Self::new(program, args, cwd, codex_home, endpoint);
+        }
+        let script = program.to_str().filter(|script| {
+            !script
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '%' | '!' | '"' | '&' | '^' | '(' | ')'))
+        });
+        let Some(script) = script.filter(|_| {
+            ext.is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+            })
+        }) else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "requires PowerShell dispatch",
+            ));
+        };
+        // cmd.exe has its own /S /C quote handling. Only fixed flags, verbs and UUIDs are passed.
+        let mut tail = format!(" /d /v:off /s /c \"\"{script}\"");
+        for arg in args {
+            let arg = arg
+                .to_str()
+                .filter(|arg| {
+                    !arg.is_empty() && arg.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid batch argument")
+                })?;
+            tail.push(' ');
+            tail.push_str(arg);
+        }
+        tail.push('"');
+        let cmd = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SystemRoot"))?
+            .join(r"System32\cmd.exe");
+        let mut command = Self::new(&cmd, &[], cwd, codex_home, endpoint)?;
+        command.command_line.pop();
+        command.command_line.extend(tail.encode_utf16());
+        command.command_line.push(0);
+        Ok(command)
+    }
+
     fn new(
         program: &Path,
         args: &[OsString],
         cwd: &Path,
         codex_home: &CodexHome,
+        endpoint: Option<Endpoint>,
     ) -> io::Result<Self> {
         let mut command_line = Vec::new();
         push_arg(&mut command_line, program.as_os_str())?;
@@ -612,16 +745,21 @@ impl ChildCommand {
             program: nul_terminated(program.as_os_str())?,
             command_line,
             cwd: nul_terminated(cwd.as_os_str())?,
-            environment: child_environment(codex_home),
+            environment: child_environment_from(std::env::vars_os(), codex_home, endpoint),
         })
     }
 
-    fn spawn(
+    fn spawn(self, console: &Pseudoconsole, port: &OwnedHandle) -> io::Result<ChildProcess> {
+        let job = create_job(port)?;
+        let process = self.spawn_in_job(console, &job)?;
+        Ok(ChildProcess { job, process })
+    }
+
+    fn spawn_in_job(
         mut self,
         console: &Pseudoconsole,
-        port: &OwnedHandle,
-    ) -> io::Result<(OwnedHandle, OwnedHandle)> {
-        let job = create_job(port)?;
+        job: &OwnedHandle,
+    ) -> io::Result<OwnedHandle> {
         let job_handles = [job.as_raw_handle()];
         let mut attributes = ProcessAttributes::new()?;
         // ConPTY expects the HPCON value itself. The job attribute expects an array of handles.
@@ -662,7 +800,7 @@ impl ChildCommand {
             )
         })?;
         drop(owned(process.hThread)?);
-        Ok((job, owned(process.hProcess)?))
+        owned(process.hProcess)
     }
 }
 
@@ -834,13 +972,10 @@ fn push_arg(command: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-fn child_environment(codex_home: &CodexHome) -> Vec<u16> {
-    child_environment_from(std::env::vars_os(), codex_home)
-}
-
 fn child_environment_from(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     codex_home: &CodexHome,
+    endpoint: Option<Endpoint>,
 ) -> Vec<u16> {
     let override_codex = !matches!(codex_home, CodexHome::Inherit);
     // An independently hosted CLI must not report existing global hooks to an enclosing Herdr.
@@ -849,6 +984,7 @@ fn child_environment_from(
         .filter(|(key, _)| {
             let key = key.to_string_lossy().to_ascii_uppercase();
             !key.starts_with("HERDR_")
+                && key != ENDPOINT_ENV
                 && !matches!(key.as_str(), "TERM" | "COLORTERM")
                 && !(override_codex && matches!(key.as_str(), "CODEX_HOME" | "CODEX_SQLITE_HOME"))
         })
@@ -857,6 +993,9 @@ fn child_environment_from(
     variables.push(("COLORTERM".into(), "truecolor".into()));
     if let CodexHome::Custom(home) = codex_home {
         variables.push(("CODEX_HOME".into(), home.as_os_str().to_owned()));
+    }
+    if let Some(endpoint) = endpoint {
+        variables.push((ENDPOINT_ENV.into(), endpoint.environment_value().into()));
     }
     variables.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
     let mut block = Vec::new();
@@ -892,6 +1031,7 @@ mod tests {
             80,
             24,
             &CodexHome::Inherit,
+            None,
         )
         .unwrap()
     }
@@ -931,6 +1071,54 @@ mod tests {
         output
             .windows(text.len())
             .any(|window| window == text.as_bytes())
+    }
+
+    #[test]
+    fn direct_batch_keeps_arguments_and_returns_to_interactive_shell() {
+        let root = std::env::temp_dir().join(format!("workbench agent {}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = root.join("agent wrapper.cmd");
+        std::fs::write(
+            &entry,
+            "@echo off\r\necho AWB_AGENT:%~1:%~2:%CODEX_HOME%:END\r\n",
+        )
+        .unwrap();
+        let shell = crate::launch::powershell(None).unwrap();
+        let home = root.join("profile");
+        let process = TerminalSession::spawn_agent(
+            &entry,
+            &[
+                "resume".into(),
+                "01944141-a9e8-7b89-92fe-011231231234".into(),
+            ],
+            &shell,
+            &root,
+            (240, 30),
+            &CodexHome::Custom(home.clone()),
+            None,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        wait_until(&process, &mut output, |out, _| contains(out, "]9;9;"));
+        assert!(
+            contains(
+                &output,
+                &format!(
+                    "AWB_AGENT:resume:01944141-a9e8-7b89-92fe-011231231234:{}:END",
+                    home.display()
+                ),
+            ),
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        process
+            .write(b"[Console]::WriteLine('AWB_'+'RETURNED')\r".to_vec())
+            .unwrap();
+        wait_until(&process, &mut output, |out, _| {
+            contains(out, "AWB_RETURNED")
+        });
+        drop(process);
+        std::fs::remove_file(entry).unwrap();
     }
 
     #[test]
@@ -1092,7 +1280,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let absent = cwd.join("definitely-does-not-exist-conpty-test.exe");
         assert!(matches!(
-            TerminalSession::spawn(&absent, &[], &cwd, 80, 24, &CodexHome::Inherit),
+            TerminalSession::spawn(&absent, &[], &cwd, 80, 24, &CodexHome::Inherit, None),
             Err(error) if error.kind() == io::ErrorKind::NotFound
         ));
     }
@@ -1115,7 +1303,11 @@ mod tests {
             (OsString::from("KEEP"), OsString::from("1")),
         ];
 
-        let inherited = decode(child_environment_from(base.clone(), &CodexHome::Inherit));
+        let inherited = decode(child_environment_from(
+            base.clone(),
+            &CodexHome::Inherit,
+            None,
+        ));
         assert!(inherited.iter().any(|entry| entry == r"CODEX_HOME=C:\old"));
         assert!(
             inherited
@@ -1123,7 +1315,11 @@ mod tests {
                 .any(|entry| entry == r"CODEX_SQLITE_HOME=C:\old-sqlite")
         );
 
-        let cleared = decode(child_environment_from(base.clone(), &CodexHome::Default));
+        let cleared = decode(child_environment_from(
+            base.clone(),
+            &CodexHome::Default,
+            None,
+        ));
         assert!(!cleared.iter().any(|entry| entry.starts_with("CODEX_HOME=")));
         assert!(
             !cleared
@@ -1135,6 +1331,7 @@ mod tests {
         let custom = decode(child_environment_from(
             base,
             &CodexHome::Custom(PathBuf::from(r"C:\Users\demo\.codex-account-b")),
+            None,
         ));
         assert!(
             custom
