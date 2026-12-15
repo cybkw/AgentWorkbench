@@ -33,9 +33,10 @@ const BOOTSTRAP: &str = concat!(
     "set /p AGENT_WORKBENCH_PROBE_GATE= && echo __agent_workbench_codex_probe_ready__ ",
     "&& \"%AGENT_WORKBENCH_CODEX_PROBE_EXE%\" app-server --stdio"
 );
+// The headless slash command also works before agy usage was added in 1.5.22.
 const USAGE_BOOTSTRAP: &str = concat!(
     "set /p AGENT_WORKBENCH_PROBE_GATE= && echo __agent_workbench_codex_probe_ready__ ",
-    "&& \"%AGENT_WORKBENCH_CODEX_PROBE_EXE%\" usage --json"
+    "&& \"%AGENT_WORKBENCH_CODEX_PROBE_EXE%\" --print /usage --output-format json"
 );
 
 /// Verify that this configuration can resolve the exact stored thread without starting a turn.
