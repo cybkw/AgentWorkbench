@@ -18,11 +18,49 @@ use crate::agent_status::Agent;
 use crate::launch::AgentAccount;
 use crate::{antigravity_history, projects};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionWorkflow {
+    Handover,
+    Review,
+}
+
+impl SessionWorkflow {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Handover => "交接",
+            Self::Review => "审查",
+        }
+    }
+
+    pub fn document_label(self) -> &'static str {
+        match self {
+            Self::Handover => "交接文档",
+            Self::Review => "审查材料",
+        }
+    }
+
+    pub fn summary_label(self) -> &'static str {
+        match self {
+            Self::Handover => "阶段交接摘要",
+            Self::Review => "原会话工作摘要",
+        }
+    }
+
+    fn goal_label(self) -> &'static str {
+        match self {
+            Self::Handover => "下一阶段目标",
+            Self::Review => "审查重点",
+        }
+    }
+}
+
 pub struct HandoverDialog {
+    pub workflow: SessionWorkflow,
     pub source_session_id: u64,
     pub source_agent: Agent,
     pub source_codex_home: Option<PathBuf>,
     pub target_agent: Agent,
+    pub targets: Vec<Agent>,
     pub target_codex_home: Option<PathBuf>,
     pub codex_accounts: Vec<AgentAccount>,
     pub next_goal: TextEdit,
@@ -37,6 +75,7 @@ pub fn same_codex_home(left: Option<&Path>, right: Option<&Path>) -> bool {
 }
 
 pub struct HandoverJob {
+    pub workflow: SessionWorkflow,
     pub id: u64,
     pub source_session_id: u64,
     pub source_agent: Agent,
@@ -76,6 +115,7 @@ pub enum HandoverStage {
 }
 
 pub struct HandoverFallback {
+    pub workflow: SessionWorkflow,
     pub source_session_id: u64,
     pub project_root: PathBuf,
     pub reason: String,
@@ -98,19 +138,21 @@ impl HandoverJob {
         if target_blocked {
             return ("新会话等待人工确认，处理后自动继续".into(), true);
         }
+        let action = self.workflow.label();
+        let document = self.workflow.document_label();
         let text = match self.stage {
-            HandoverStage::PreparingSource => "正在准备交接",
+            HandoverStage::PreparingSource => format!("正在准备{action}"),
             HandoverStage::SendingSourcePrompt { .. } | HandoverStage::WaitingSourceStart => {
-                "正在向原会话发送交接请求"
+                format!("正在向原会话请求{action}摘要")
             }
-            HandoverStage::WaitingSourceFinish => "原会话正在生成交接摘要",
-            HandoverStage::ExtractingSummary { .. } => "正在读取交接摘要",
-            HandoverStage::BuildingHandoverDoc => "正在生成交接文档",
-            HandoverStage::LaunchingTarget => "正在启动新会话",
-            HandoverStage::WaitingTargetReady { .. } => "正在等待新会话就绪",
-            HandoverStage::SubmittingTarget { .. } => "正在向新会话发送读取引导",
+            HandoverStage::WaitingSourceFinish => format!("原会话正在生成{action}摘要"),
+            HandoverStage::ExtractingSummary { .. } => format!("正在读取{action}摘要"),
+            HandoverStage::BuildingHandoverDoc => format!("正在生成{document}"),
+            HandoverStage::LaunchingTarget => "正在启动新会话".into(),
+            HandoverStage::WaitingTargetReady { .. } => "正在等待新会话就绪".into(),
+            HandoverStage::SubmittingTarget { .. } => format!("正在向新会话发送{action}请求"),
         };
-        (text.to_owned(), false)
+        (text, false)
     }
 }
 
@@ -135,19 +177,23 @@ pub enum HandoverTask {
         baseline_seq: u64,
         include_native: bool,
     },
-    BuildDoc {
-        id: u64,
-        project_root: PathBuf,
-        cwd: PathBuf,
-        source_session_id: u64,
-        source_agent: Agent,
-        target_agent: Agent,
-        next_goal: String,
-        summary: String,
-    },
+    BuildDoc(SessionDocumentRequest),
     ReadDoc {
+        workflow: SessionWorkflow,
         path: PathBuf,
     },
+}
+
+pub struct SessionDocumentRequest {
+    pub workflow: SessionWorkflow,
+    pub id: u64,
+    pub project_root: PathBuf,
+    pub cwd: PathBuf,
+    pub source_session_id: u64,
+    pub source_agent: Agent,
+    pub target_agent: Agent,
+    pub next_goal: String,
+    pub summary: String,
 }
 
 pub enum HandoverWorkerResult {
@@ -164,6 +210,7 @@ pub enum HandoverWorkerResult {
         result: io::Result<HandoverDocViewer>,
     },
     DocRead {
+        workflow: SessionWorkflow,
         path: PathBuf,
         result: io::Result<HandoverDocViewer>,
     },
@@ -212,32 +259,18 @@ impl HandoverTask {
                 });
                 HandoverWorkerResult::ProbeFinished { id, outcome }
             }
-            Self::BuildDoc {
-                id,
-                project_root,
-                cwd,
-                source_session_id,
-                source_agent,
-                target_agent,
-                next_goal,
-                summary,
-            } => {
-                let result = write_handover_doc(
-                    id,
-                    &project_root,
-                    &cwd,
-                    (source_agent, source_session_id),
-                    target_agent,
-                    &next_goal,
-                    &summary,
-                )
-                .map(|(path, content)| doc_viewer(path, content));
-                HandoverWorkerResult::DocBuilt { id, result }
-            }
-            Self::ReadDoc { path } => {
-                let result =
-                    fs::read_to_string(&path).map(|content| doc_viewer(path.clone(), content));
-                HandoverWorkerResult::DocRead { path, result }
+            Self::BuildDoc(request) => HandoverWorkerResult::DocBuilt {
+                id: request.id,
+                result: request.write(),
+            },
+            Self::ReadDoc { workflow, path } => {
+                let result = fs::read_to_string(&path)
+                    .map(|content| doc_viewer(workflow, path.clone(), content));
+                HandoverWorkerResult::DocRead {
+                    workflow,
+                    path,
+                    result,
+                }
             }
         }
     }
@@ -275,9 +308,9 @@ fn native_reply(project_root: &Path, cwd: &Path, nonce: &str) -> Option<String> 
     })
 }
 
-fn doc_viewer(path: PathBuf, content: String) -> HandoverDocViewer {
+fn doc_viewer(workflow: SessionWorkflow, path: PathBuf, content: String) -> HandoverDocViewer {
     HandoverDocViewer {
-        title: "会话交接文档".into(),
+        title: format!("会话{}", workflow.document_label()),
         path,
         content,
     }
@@ -296,6 +329,12 @@ const SOURCE_PROMPT: &str = concat!(
     "3. 关键文件路径、符号名与下一步具体动作。"
 );
 
+const REVIEW_SOURCE_PROMPT: &str = concat!(
+    "请根据本会话已有上下文为独立审查提供事实摘要，不要修改文件或执行命令。",
+    "用极简 Markdown（400 字内）列出：1. 用户目标和验收要求 2. 已完成的改动及相关文件、符号、提交或产物路径 ",
+    "3. 已运行的验证与结果、未验证项和已知限制。将未确认的信息标为未验证，留给审查者独立判断。"
+);
+
 fn sentinel_markers(nonce: &str) -> (String, String) {
     (
         format!("<<<AWB_HANDOVER_BEGIN:{nonce}>>>"),
@@ -303,12 +342,20 @@ fn sentinel_markers(nonce: &str) -> (String, String) {
     )
 }
 
-pub fn build_handover_prompt(nonce: &str) -> String {
+pub fn build_handover_prompt(workflow: SessionWorkflow, nonce: &str) -> String {
     let (begin, end) = sentinel_markers(nonce);
-    format!("{SOURCE_PROMPT}请将全部摘要内容放在独占一行的 {begin} 与 {end} 之间输出。")
+    let prompt = match workflow {
+        SessionWorkflow::Handover => SOURCE_PROMPT,
+        SessionWorkflow::Review => REVIEW_SOURCE_PROMPT,
+    };
+    format!("{prompt}请将全部摘要内容放在独占一行的 {begin} 与 {end} 之间输出。")
 }
 
-pub fn build_target_delivery_line(doc_path: &Path, next_goal: &str) -> String {
+pub fn build_target_delivery_line(
+    workflow: SessionWorkflow,
+    doc_path: &Path,
+    next_goal: &str,
+) -> String {
     let path: String = doc_path
         .to_string_lossy()
         .chars()
@@ -319,14 +366,30 @@ pub fn build_target_delivery_line(doc_path: &Path, next_goal: &str) -> String {
         .filter(|ch| !ch.is_control() || ch.is_whitespace())
         .collect();
     let goal = goal.split_whitespace().collect::<Vec<_>>().join(" ");
-    if goal.is_empty() {
-        format!(
+    match workflow {
+        SessionWorkflow::Review => {
+            let focus = if goal.is_empty() {
+                String::new()
+            } else {
+                format!("审查重点：{goal}。")
+            };
+            format!(
+                concat!(
+                    "请读取审查材料 \"{}\" 并独立审查上一会话已完成的工作。{}",
+                    "围绕本次任务和对应改动审查。把材料中的摘要当作线索，以实际文件、产物和变更为依据，查看相关的已暂存、未暂存、未跟踪文件和关联提交。",
+                    "不要修改项目文件、创建提交或继续实现，只执行不会改动项目的检查。",
+                    "按严重程度列出有证据的问题，注明文件与行号或产物位置、影响和修复建议。",
+                    "如无发现，请明确说明，并列出已验证范围与仍未验证的风险。"
+                ),
+                path, focus
+            )
+        }
+        SessionWorkflow::Handover if goal.is_empty() => format!(
             "请先读取交接文档 \"{path}\" 完整承接上一会话上下文，用 2-3 句话确认已接手并等待我的下一步指令，暂不要修改代码或执行命令。"
-        )
-    } else {
-        format!(
+        ),
+        SessionWorkflow::Handover => format!(
             "请先读取交接文档 \"{path}\" 完整承接上一会话上下文，本阶段目标：{goal}。请先简短确认已接手并说明接下来的执行思路。"
-        )
+        ),
     }
 }
 
@@ -378,7 +441,7 @@ pub fn strip_sentinel_markers(text: &str, nonce: &str) -> String {
 pub fn validate_summary(raw: &str) -> Result<String, &'static str> {
     let text = raw.trim();
     if text.chars().take(12).count() < 12 {
-        return Err("交接摘要为空、过短或已取消");
+        return Err("摘要为空、过短或已取消");
     }
     let phrase = text
         .trim_matches(|ch: char| {
@@ -406,7 +469,7 @@ pub fn validate_summary(raw: &str) -> Result<String, &'static str> {
             | "an error occurred"
             | "something went wrong"
     ) {
-        return Err("原会话取消交接或报告错误");
+        return Err("原会话取消了摘要请求或报告错误");
     }
     Ok(text.to_owned())
 }
@@ -414,7 +477,7 @@ pub fn validate_summary(raw: &str) -> Result<String, &'static str> {
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 const GIT_OUTPUT_LIMIT: u64 = 256 * 1024;
 
-pub fn collect_git_snapshot(cwd: &Path) -> Option<String> {
+fn collect_git_snapshot(cwd: &Path, workflow: SessionWorkflow) -> Option<String> {
     let deadline = Instant::now() + GIT_TIMEOUT;
     let branch = git_output(cwd, &["branch", "--show-current"], deadline)?;
     let status = git_output(cwd, &["status", "--short"], deadline)?;
@@ -429,9 +492,31 @@ pub fn collect_git_snapshot(cwd: &Path) -> Option<String> {
     };
     let status = status.lines().take(80).collect::<Vec<_>>().join("\n");
     let diff = diff.lines().take(60).collect::<Vec<_>>().join("\n");
-    Some(format!(
+    let mut snapshot = format!(
         "## 当前 Git 变更快照（客观采集）\n- 分支：{branch}\n- 工作区状态：\n```text\n{status}\n```\n- 变更统计：\n```text\n{diff}\n```\n"
-    ))
+    );
+    if workflow == SessionWorkflow::Review {
+        if let Some(head) = git_output(cwd, &["rev-parse", "HEAD"], deadline) {
+            writeln!(snapshot, "- 采集时 HEAD：{}", head.trim()).expect("write to String");
+        }
+        if let Some(staged) = git_output(
+            cwd,
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--stat",
+            ],
+            deadline,
+        ) && !staged.trim().is_empty()
+        {
+            let staged = staged.lines().take(60).collect::<Vec<_>>().join("\n");
+            writeln!(snapshot, "- 已暂存变更统计：\n```text\n{staged}\n```")
+                .expect("write to String");
+        }
+    }
+    Some(snapshot)
 }
 
 fn git_output(cwd: &Path, args: &[&str], deadline: Instant) -> Option<String> {
@@ -496,63 +581,79 @@ fn git_output(cwd: &Path, args: &[&str], deadline: Instant) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub fn write_handover_doc(
-    job_id: u64,
-    project_root: &Path,
-    cwd: &Path,
-    source: (Agent, u64),
-    target: Agent,
-    next_goal: &str,
-    summary: &str,
-) -> io::Result<(PathBuf, String)> {
-    let timestamp_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs();
-    let (source_agent, source_session_id) = source;
-    let mut content = format!(
-        "# 会话交接文档\n\n- 来源会话：{} · {source_session_id}\n- 目标 Agent：{}\n- 工作目录：{}\n- 生成时间：{}\n",
-        source_agent.label(),
-        target.label(),
-        cwd.display(),
-        crate::platform::local_timestamp(),
-    );
-    let next_goal = next_goal.trim();
-    if !next_goal.is_empty() {
-        write!(content, "\n## 下一阶段目标\n{next_goal}\n").expect("write to String");
-    }
-    write!(content, "\n## 阶段交接摘要\n{}\n", summary.trim()).expect("write to String");
-    if let Some(snapshot) = collect_git_snapshot(cwd) {
-        content.push('\n');
-        content.push_str(&snapshot);
-    }
+impl SessionDocumentRequest {
+    fn write(self) -> io::Result<HandoverDocViewer> {
+        let Self {
+            workflow,
+            id,
+            project_root,
+            cwd,
+            source_session_id,
+            source_agent,
+            target_agent,
+            next_goal,
+            summary,
+        } = self;
+        let timestamp_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
+        let document = workflow.document_label();
+        let mut content = format!(
+            "# 会话{document}\n\n- 来源会话：{} · {source_session_id}\n- 目标 Agent：{}\n- 工作目录：{}\n- 生成时间：{}\n",
+            source_agent.label(),
+            target_agent.label(),
+            cwd.display(),
+            crate::platform::local_timestamp(),
+        );
+        let next_goal = next_goal.trim();
+        if !next_goal.is_empty() {
+            write!(content, "\n## {}\n{next_goal}\n", workflow.goal_label())
+                .expect("write to String");
+        }
+        write!(
+            content,
+            "\n## {}\n{}\n",
+            workflow.summary_label(),
+            summary.trim()
+        )
+        .expect("write to String");
+        if let Some(snapshot) = collect_git_snapshot(&cwd, workflow) {
+            content.push('\n');
+            content.push_str(&snapshot);
+        }
 
-    let directory = project_root.join(".agents-go").join("handovers");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("handover-{timestamp_secs}-{job_id}.md"));
-    let staged = path.with_extension("tmp");
-    // A fixed sibling temporary name prevents two Workbench instances from
-    // replacing each other's document if their timestamp and job ID coincide.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged)?;
-    let result = match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => file
-            .write_all(content.as_bytes())
-            .and_then(|()| file.sync_all()),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "同名交接文档已存在",
-        )),
-        Err(error) => Err(error),
-    };
-    drop(file);
-    if let Err(error) = result.and_then(|()| fs::rename(&staged, &path)) {
-        let _ = fs::remove_file(staged);
-        return Err(error);
+        let (directory, prefix) = match workflow {
+            SessionWorkflow::Handover => ("handovers", "handover"),
+            SessionWorkflow::Review => ("reviews", "review"),
+        };
+        let directory = project_root.join(".agents-go").join(directory);
+        fs::create_dir_all(&directory)?;
+        let path = directory.join(format!("{prefix}-{timestamp_secs}-{id}.md"));
+        let staged = path.with_extension("tmp");
+        // A fixed sibling temporary name prevents two Workbench instances from
+        // replacing each other's document if their timestamp and job ID coincide.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        let result = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => file
+                .write_all(content.as_bytes())
+                .and_then(|()| file.sync_all()),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("同名{document}已存在"),
+            )),
+            Err(error) => Err(error),
+        };
+        drop(file);
+        if let Err(error) = result.and_then(|()| fs::rename(&staged, &path)) {
+            let _ = fs::remove_file(staged);
+            return Err(error);
+        }
+        Ok(doc_viewer(workflow, path, content))
     }
-    Ok((path, content))
 }
 
 #[cfg(test)]
@@ -568,7 +669,7 @@ mod tests {
         assert!(nonce.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(nonce, generate_nonce(2));
 
-        let prompt = build_handover_prompt(&nonce);
+        let prompt = build_handover_prompt(SessionWorkflow::Handover, &nonce);
         assert!(!prompt.contains(['\r', '\n']));
         assert!(prompt.starts_with(
             "请先不要修改任何代码或执行命令，直接用极简 Markdown 输出 3 段阶段交接摘要（供下一新会话直接承接，总计控制在 400 字内）：1. 当前目标与未完成项 2. 已验证决策与已排除方案（说明为何不走旧路） 3. 关键文件路径、符号名与下一步具体动作。"
@@ -580,7 +681,7 @@ mod tests {
 
     #[test]
     fn screen_summary_requires_complete_independent_markers_and_uses_latest_block() {
-        let prompt = build_handover_prompt(NONCE);
+        let prompt = build_handover_prompt(SessionWorkflow::Handover, NONCE);
         assert_eq!(
             extract_screen_summary(std::slice::from_ref(&prompt), NONCE),
             None
@@ -640,10 +741,14 @@ mod tests {
     #[test]
     fn target_delivery_uses_one_line_and_preserves_the_document_path() {
         let path = Path::new(r"F:\项目  两个空格\.agents-go\handovers\handover-32-1.md");
-        let no_goal = build_target_delivery_line(path, "");
+        let no_goal = build_target_delivery_line(SessionWorkflow::Handover, path, "");
         assert!(no_goal.contains("等待我的下一步指令"));
         assert!(!no_goal.contains("本阶段目标"));
-        let with_goal = build_target_delivery_line(path, "准备\r\n\t下一步\u{0000}\u{2028}验证");
+        let with_goal = build_target_delivery_line(
+            SessionWorkflow::Handover,
+            path,
+            "准备\r\n\t下一步\u{0000}\u{2028}验证",
+        );
         assert!(with_goal.contains("本阶段目标：准备 下一步 验证。"));
         for text in [no_goal, with_goal] {
             assert!(text.contains(path.to_str().unwrap()));
@@ -659,15 +764,23 @@ mod tests {
             generate_nonce(6)
         ));
         fs::create_dir(&root).unwrap();
-        let (file, content) = write_handover_doc(
-            7,
-            &root,
-            &root,
-            (Agent::Codex, 41),
-            Agent::Claude,
-            "补齐回归测试",
-            "1. 现有摘要足以开始下一阶段。\n2. 确认已通过。\n3. 检查 src/handover.rs。",
-        )
+        let HandoverDocViewer {
+            path: file,
+            content,
+            ..
+        } = SessionDocumentRequest {
+            workflow: SessionWorkflow::Handover,
+            id: 7,
+            project_root: root.clone(),
+            cwd: root.clone(),
+            source_session_id: 41,
+            source_agent: Agent::Codex,
+            target_agent: Agent::Claude,
+            next_goal: "补齐回归测试".into(),
+            summary: "1. 现有摘要足以开始下一阶段。\n2. 确认已通过。\n3. 检查 src/handover.rs。"
+                .into(),
+        }
+        .write()
         .unwrap();
         assert_eq!(file.parent().unwrap(), root.join(".agents-go/handovers"));
         assert!(
@@ -683,6 +796,46 @@ mod tests {
         assert!(content.contains("## 下一阶段目标\n补齐回归测试"));
         assert!(content.contains("## 阶段交接摘要\n1. 现有摘要足以开始下一阶段。"));
         assert!(!content.contains("## 当前 Git 变更快照"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_brief_and_delivery_request_an_independent_assessment() {
+        let root = std::env::temp_dir().join(format!("awb-review-{}", generate_nonce(7)));
+        let HandoverDocViewer {
+            title,
+            path,
+            content,
+        } = SessionDocumentRequest {
+            workflow: SessionWorkflow::Review,
+            id: 7,
+            project_root: root.clone(),
+            cwd: root.clone(),
+            source_session_id: 41,
+            source_agent: Agent::Codex,
+            target_agent: Agent::Claude,
+            next_goal: "核对验收要求".into(),
+            summary: "产物位于 docs/spec.md，尚未验证边界条件。".into(),
+        }
+        .write()
+        .unwrap();
+        assert_eq!(title, "会话审查材料");
+        assert_eq!(path.parent().unwrap(), root.join(".agents-go/reviews"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        assert!(content.contains("## 审查重点\n核对验收要求"));
+        assert!(content.contains("## 原会话工作摘要\n产物位于 docs/spec.md"));
+
+        let source = build_handover_prompt(SessionWorkflow::Review, NONCE);
+        assert!(source.contains("用户目标和验收要求"));
+        assert!(source.contains(&sentinel_markers(NONCE).1));
+        let delivery =
+            build_target_delivery_line(SessionWorkflow::Review, &path, "核对\r\n验收要求");
+        assert!(delivery.contains(path.to_str().unwrap()));
+        assert!(delivery.contains("审查重点：核对 验收要求"));
+        assert!(delivery.contains("按严重程度列出有证据的问题"));
+        assert!(delivery.contains("不要修改项目文件"));
+        assert!(!delivery.chars().any(char::is_control));
+
         fs::remove_dir_all(root).unwrap();
     }
 }

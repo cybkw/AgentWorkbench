@@ -14,9 +14,9 @@ use crate::codex_preflight;
 use crate::conpty::{TerminalEvent, TerminalSession};
 use crate::handover::{
     HandoverDialog, HandoverDocViewer, HandoverFallback, HandoverJob, HandoverProbeOutcome,
-    HandoverStage, HandoverTask, HandoverWorkerResult, build_handover_prompt,
-    build_target_delivery_line, extract_screen_summary, generate_nonce, same_codex_home,
-    validate_summary,
+    HandoverStage, HandoverTask, HandoverWorkerResult, SessionDocumentRequest, SessionWorkflow,
+    build_handover_prompt, build_target_delivery_line, extract_screen_summary, generate_nonce,
+    same_codex_home, validate_summary,
 };
 use crate::launch::{
     AGENT_LAUNCH_FAILED, AgentAccount, ResumeSession, SessionAccount, agent_accounts,
@@ -141,7 +141,8 @@ pub struct Session {
     pub process: Option<TerminalSession>,
     pub handover_from: Option<u64>,
     pub handover_generation: Option<u32>,
-    pub handover_doc: Option<PathBuf>,
+    pub review_from: Option<u64>,
+    pub workflow_doc: Option<(SessionWorkflow, PathBuf)>,
     codex_home: Option<PathBuf>,
     last_output_at: Option<Instant>,
     pty_pending: bool,
@@ -211,7 +212,7 @@ impl Session {
 
     fn write_handover(&mut self, expected: Agent, bytes: Vec<u8>) -> io::Result<()> {
         if !self.handover_can_submit(expected) {
-            return Err(io::Error::other("交接输入框当前未就绪"));
+            return Err(io::Error::other("Agent 输入框当前未就绪"));
         }
         let submitted = bytes == b"\r";
         let process = self
@@ -441,6 +442,7 @@ enum LaunchTarget {
 struct SessionHandoverMeta {
     from: u64,
     generation: u32,
+    workflow: SessionWorkflow,
     doc: PathBuf,
 }
 
@@ -921,7 +923,8 @@ impl State {
             process: None,
             handover_from: None,
             handover_generation: None,
-            handover_doc: None,
+            review_from: None,
+            workflow_doc: None,
             codex_home: None,
             last_output_at: None,
             pty_pending: false,
@@ -1658,10 +1661,6 @@ impl State {
                 }
                 process.watch_processes();
                 let index = self.sessions.partition_point(|session| session.id < id);
-                let (handover_from, handover_generation, handover_doc) = handover
-                    .map_or((None, None, None), |meta| {
-                        (Some(meta.from), Some(meta.generation), Some(meta.doc))
-                    });
                 let mut session = Session {
                     id,
                     project,
@@ -1669,9 +1668,10 @@ impl State {
                     custom_name: None,
                     display: TerminalDisplay::new(size.0, size.1),
                     process: Some(process),
-                    handover_from,
-                    handover_generation,
-                    handover_doc,
+                    handover_from: None,
+                    handover_generation: None,
+                    review_from: None,
+                    workflow_doc: None,
                     codex_home,
                     last_output_at: None,
                     pty_pending: false,
@@ -1688,6 +1688,16 @@ impl State {
                     saw_work: false,
                     seen_shell_prompt: 0,
                 };
+                if let Some(meta) = handover {
+                    match meta.workflow {
+                        SessionWorkflow::Handover => {
+                            session.handover_from = Some(meta.from);
+                            session.handover_generation = Some(meta.generation);
+                        }
+                        SessionWorkflow::Review => session.review_from = Some(meta.from),
+                    }
+                    session.workflow_doc = Some((meta.workflow, meta.doc));
+                }
                 if let Some(project_entry) = self.catalog.projects.get(project) {
                     session.refresh_external_root(project_entry);
                 }
@@ -1744,14 +1754,55 @@ impl State {
         id: u64,
         accounts: impl FnOnce() -> Vec<AgentAccount>,
     ) {
+        self.open_session_workflow_dialog(
+            id,
+            SessionWorkflow::Handover,
+            || Agent::ALL.to_vec(),
+            accounts,
+        );
+    }
+
+    pub fn open_review_dialog(&mut self, id: u64) {
+        self.open_session_workflow_dialog(
+            id,
+            SessionWorkflow::Review,
+            detect_installed_agents,
+            || agent_accounts(Agent::Codex),
+        );
+    }
+
+    pub(crate) fn open_session_workflow_dialog(
+        &mut self,
+        id: u64,
+        workflow: SessionWorkflow,
+        discover_targets: impl FnOnce() -> Vec<Agent>,
+        accounts: impl FnOnce() -> Vec<AgentAccount>,
+    ) {
         if self.can_handover_session(id)
             && let Some(session) = self.sessions.iter().find(|session| session.id == id)
             && let Some((source_agent, _)) = session.agent
         {
-            let source_codex_home = (source_agent == Agent::Codex)
+            let mut targets = discover_targets();
+            let target_agent = match workflow {
+                SessionWorkflow::Handover => source_agent,
+                SessionWorkflow::Review => {
+                    targets.retain(|&agent| agent != source_agent);
+                    let Some(&agent) = targets.first() else {
+                        self.notice = Some("发起审查需要安装另一种 Agent CLI。".into());
+                        return;
+                    };
+                    agent
+                }
+            };
+            let source_codex_home = (workflow == SessionWorkflow::Handover
+                && source_agent == Agent::Codex)
                 .then(|| session.codex_home.clone())
                 .flatten();
-            let mut codex_accounts = accounts();
+            let mut codex_accounts = if targets.contains(&Agent::Codex) {
+                accounts()
+            } else {
+                Vec::new()
+            };
             if let Some(home) = &source_codex_home
                 && codex_accounts.len() > 1
                 && !codex_accounts
@@ -1772,11 +1823,13 @@ impl State {
                 );
             }
             self.handover_dialog = Some(HandoverDialog {
+                workflow,
                 source_session_id: id,
                 source_agent,
                 target_codex_home: source_codex_home.clone(),
                 source_codex_home,
-                target_agent: source_agent,
+                target_agent,
+                targets,
                 codex_accounts,
                 next_goal: TextEdit::default(),
             });
@@ -1784,7 +1837,9 @@ impl State {
     }
 
     pub fn set_handover_target(&mut self, agent: Agent) {
-        if let Some(dialog) = self.handover_dialog.as_mut() {
+        if let Some(dialog) = self.handover_dialog.as_mut()
+            && dialog.targets.contains(&agent)
+        {
             dialog.target_agent = agent;
         }
     }
@@ -1799,8 +1854,15 @@ impl State {
         let Some(dialog) = self.handover_dialog.take() else {
             return;
         };
+        let action = dialog.workflow.label();
+        if dialog.workflow == SessionWorkflow::Review && dialog.source_agent == dialog.target_agent
+        {
+            self.handover_dialog = Some(dialog);
+            self.notice = Some("请选择另一种 Agent 进行审查。".into());
+            return;
+        }
         if !self.can_handover_session(dialog.source_session_id) {
-            self.notice = Some("原会话当前无法交接，请等 Agent 就绪后重试。".into());
+            self.notice = Some(format!("原会话当前无法{action}，请等 Agent 就绪后重试。"));
             return;
         }
         let Some(session) = self.sessions.iter().find(|session| {
@@ -1809,12 +1871,13 @@ impl State {
                     .agent
                     .is_some_and(|(agent, _)| agent == dialog.source_agent)
         }) else {
-            self.notice = Some("原会话中的 Agent 已切换，请重新发起交接。".into());
+            self.notice = Some(format!("原会话中的 Agent 已切换，请重新发起{action}。"));
             return;
         };
         let id = self.next_handover_job;
         self.next_handover_job += 1;
         let job = HandoverJob {
+            workflow: dialog.workflow,
             id,
             source_session_id: session.id,
             source_agent: dialog.source_agent,
@@ -1861,7 +1924,8 @@ impl State {
     pub fn cancel_handover(&mut self, job_id: u64) {
         if let Some(index) = self.handovers.iter().position(|job| job.id == job_id) {
             let job = self.handovers.remove(index);
-            self.fail_handover(job, "交接已取消。".into());
+            let reason = format!("{}已取消。", job.workflow.label());
+            self.fail_handover(job, reason);
         }
     }
 
@@ -1885,18 +1949,23 @@ impl State {
         )
     }
 
-    pub fn open_handover_doc(&mut self, id: u64) {
-        let Some(path) = self
+    pub fn open_workflow_doc(&mut self, id: u64) {
+        let Some((workflow, path)) = self
             .sessions
             .iter()
             .find(|session| session.id == id)
-            .and_then(|session| session.handover_doc.clone())
+            .and_then(|session| session.workflow_doc.clone())
         else {
             return;
         };
-        match self.run_handover_task(HandoverTask::ReadDoc { path: path.clone() }) {
+        match self.run_handover_task(HandoverTask::ReadDoc {
+            workflow,
+            path: path.clone(),
+        }) {
             Ok(()) => self.handover_doc_request = Some((id, path)),
-            Err(error) => self.notice = Some(format!("无法打开交接文档：{error}")),
+            Err(error) => {
+                self.notice = Some(format!("无法打开{}：{error}", workflow.document_label()))
+            }
         }
     }
 
@@ -1904,7 +1973,7 @@ impl State {
         if let Some(fallback) = &self.handover_fallback {
             self.handover_doc_request = None;
             self.handover_doc_viewer = Some(HandoverDocViewer {
-                title: "阶段交接摘要".into(),
+                title: fallback.workflow.summary_label().into(),
                 path: fallback
                     .document
                     .as_ref()
@@ -1938,11 +2007,13 @@ impl State {
             if let Some(session) = self.session_mut(id) {
                 session.handover_from = None;
                 session.handover_generation = None;
+                session.review_from = None;
             }
         }
         self.notice = Some(reason.clone());
         if let Some(summary) = job.summary {
             self.handover_fallback = Some(HandoverFallback {
+                workflow: job.workflow,
                 source_session_id: job.source_session_id,
                 project_root: job.project_root,
                 reason,
@@ -1973,7 +2044,8 @@ impl State {
             .position(|job| job.source_session_id == id || job.target_session_id == Some(id))
         {
             let job = self.handovers.remove(index);
-            self.fail_handover(job, "交接终端已关闭或退出。".into());
+            let reason = format!("{}终端已关闭或退出。", job.workflow.label());
+            self.fail_handover(job, reason);
         }
     }
 
@@ -2003,10 +2075,16 @@ impl State {
                     return false;
                 }
                 self.handover_doc_request = None;
-                if let HandoverWorkerResult::DocRead { result, .. } = result {
+                if let HandoverWorkerResult::DocRead {
+                    workflow, result, ..
+                } = result
+                {
                     match result {
                         Ok(doc) => self.handover_doc_viewer = Some(doc),
-                        Err(error) => self.notice = Some(format!("无法打开交接文档：{error}")),
+                        Err(error) => {
+                            self.notice =
+                                Some(format!("无法打开{}：{error}", workflow.document_label()))
+                        }
                     }
                 }
                 return true;
@@ -2042,7 +2120,10 @@ impl State {
                     job.document = Some(doc);
                     None
                 }
-                Err(error) => Some(format!("无法保存交接文档：{error}")),
+                Err(error) => Some(format!(
+                    "无法保存{}：{error}",
+                    job.workflow.document_label()
+                )),
             },
             HandoverWorkerResult::DocRead { .. } => unreachable!("document handled above"),
         };
@@ -2076,7 +2157,8 @@ impl State {
     }
 
     fn build_handover_document(&self, job: &mut HandoverJob) -> io::Result<()> {
-        self.run_handover_task(HandoverTask::BuildDoc {
+        self.run_handover_task(HandoverTask::BuildDoc(SessionDocumentRequest {
+            workflow: job.workflow,
             id: job.id,
             project_root: job.project_root.clone(),
             cwd: job.cwd.clone(),
@@ -2085,7 +2167,7 @@ impl State {
             target_agent: job.target_agent,
             next_goal: job.next_goal.clone(),
             summary: job.summary.clone().expect("handover summary ready"),
-        })?;
+        }))?;
         job.stage = HandoverStage::BuildingHandoverDoc;
         job.deadline = None;
         Ok(())
@@ -2184,21 +2266,22 @@ impl State {
             }
         }
         let timed_out = job.deadline.is_some_and(|deadline| now >= deadline);
-        let input_error = |error| format!("无法向交接终端写入：{error}");
+        let action = job.workflow.label();
+        let input_error = |error| format!("无法向{action}终端写入：{error}");
 
         match job.stage {
             HandoverStage::PreparingSource => {
                 if timed_out {
-                    return Err("原会话准备交接超时。".into());
+                    return Err(format!("原会话准备{action}超时。"));
                 }
                 if source.manual_input != job.source_manual_input {
-                    return Err("原会话在交接开始前收到了其他输入。".into());
+                    return Err(format!("原会话在{action}开始前收到了其他输入。"));
                 }
                 if job.baseline_seq.is_some() && source.handover_can_stage(job.source_agent) {
                     self.sessions[source_index]
                         .write_handover(
                             job.source_agent,
-                            build_handover_prompt(&job.nonce).into_bytes(),
+                            build_handover_prompt(job.workflow, &job.nonce).into_bytes(),
                         )
                         .map_err(input_error)?;
                     job.stage = HandoverStage::SendingSourcePrompt {
@@ -2210,12 +2293,12 @@ impl State {
             }
             HandoverStage::SendingSourcePrompt { send_enter_at } => {
                 if timed_out {
-                    return Err("原会话输入框未就绪，交接提示词未提交。".into());
+                    return Err(format!("原会话输入框未就绪，{action}提示词未提交。"));
                 }
                 if now >= send_enter_at && source.handover_can_submit(job.source_agent) {
                     let source = &mut self.sessions[source_index];
                     if source.manual_input != job.source_manual_input {
-                        return Err("原会话输入已变更，交接提示词未自动提交。".into());
+                        return Err(format!("原会话输入已变更，{action}提示词未自动提交。"));
                     }
                     if !agent_status::handover_composer_has(
                         job.source_agent,
@@ -2266,7 +2349,7 @@ impl State {
                         .map(|result| result.expect("screen summary supplied"));
                 }
                 if timed_out {
-                    return Err("交接提示词仍停留在原会话输入框，未能提交。".into());
+                    return Err(format!("{action}提示词仍停留在原会话输入框，未能提交。"));
                 }
                 if draft_is_staged {
                     source
@@ -2275,7 +2358,7 @@ impl State {
                     job.submit_retried = true;
                 }
                 self.probe_handover_summary(job, now)
-                    .map_err(|error| format!("无法读取交接摘要：{error}"))?;
+                    .map_err(|error| format!("无法读取{action}摘要：{error}"))?;
             }
             HandoverStage::WaitingSourceFinish | HandoverStage::ExtractingSummary { .. } => {
                 if let Some(progress) = self.try_build_handover_document(job)? {
@@ -2333,10 +2416,10 @@ impl State {
                     {
                         return Ok(HandoverProgress::Pending);
                     }
-                    return Err("等待原会话返回完整交接摘要超时。".into());
+                    return Err(format!("等待原会话返回完整{action}摘要超时。"));
                 }
                 self.probe_handover_summary(job, now)
-                    .map_err(|error| format!("无法读取交接摘要：{error}"))?;
+                    .map_err(|error| format!("无法读取{action}摘要：{error}"))?;
             }
             HandoverStage::BuildingHandoverDoc => {
                 if let Some(doc) = &job.document {
@@ -2359,6 +2442,7 @@ impl State {
                             Some(SessionHandoverMeta {
                                 from: job.source_session_id,
                                 generation: job.generation,
+                                workflow: job.workflow,
                                 doc: doc.path.clone(),
                             }),
                         )
@@ -2394,9 +2478,10 @@ impl State {
                     let since = *ready_since.get_or_insert(now);
                     if now.duration_since(since) >= Duration::from_millis(500) {
                         if target.manual_input != job.target_manual_input {
-                            return Err("新会话已有其他输入，交接引导未自动发送。".into());
+                            return Err(format!("新会话已有其他输入，{action}引导未自动发送。"));
                         }
                         let line = build_target_delivery_line(
+                            job.workflow,
                             &job.document.as_ref().expect("handover document ready").path,
                             &job.next_goal,
                         );
@@ -2414,7 +2499,7 @@ impl State {
             }
             HandoverStage::SubmittingTarget { send_enter_at } => {
                 if timed_out {
-                    return Err("新会话输入框未就绪，交接引导未自动提交。".into());
+                    return Err(format!("新会话输入框未就绪，{action}引导未自动提交。"));
                 }
                 if now >= send_enter_at
                     && let Some(index) = target_index
@@ -2422,7 +2507,7 @@ impl State {
                     let target = &mut self.sessions[index];
                     if target.handover_can_submit(job.target_agent) {
                         if target.manual_input != job.target_manual_input {
-                            return Err("新会话输入已变更，交接引导未自动提交。".into());
+                            return Err(format!("新会话输入已变更，{action}引导未自动提交。"));
                         }
                         let filename = job
                             .document
@@ -2458,7 +2543,7 @@ impl State {
             return Ok(None);
         }
         self.build_handover_document(job)
-            .map_err(|error| format!("无法保存交接文档：{error}"))?;
+            .map_err(|error| format!("无法保存{}：{error}", job.workflow.document_label()))?;
         Ok(Some(HandoverProgress::Changed))
     }
 
@@ -3282,6 +3367,108 @@ mod tests {
     }
 
     #[test]
+    fn review_launch_requires_a_different_agent_and_tracks_the_source() {
+        let (mut state, previous_job) = handover_fixture();
+        let id = previous_job.source_session_id;
+        let cwd = std::env::current_exe().unwrap();
+        state.session_mut(id).unwrap().cwd = cwd.clone();
+        state.open_session_workflow_dialog(
+            id,
+            SessionWorkflow::Review,
+            || vec![Agent::Codex],
+            Vec::new,
+        );
+        assert!(state.handover_dialog.is_none());
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("发起审查需要安装另一种 Agent CLI。")
+        );
+
+        state.open_session_workflow_dialog(
+            id,
+            SessionWorkflow::Review,
+            || vec![Agent::Codex, Agent::Claude],
+            Vec::new,
+        );
+        state.set_handover_target(Agent::Codex);
+        let dialog = state.handover_dialog.as_ref().unwrap();
+        assert_eq!(dialog.targets, [Agent::Claude]);
+        assert_eq!(dialog.target_agent, Agent::Claude);
+        let mut tx = Tx::default();
+        state.confirm_handover(&mut tx);
+        let mut job = state.handovers.pop().unwrap();
+        assert_eq!(job.workflow, SessionWorkflow::Review);
+        assert_eq!(job.cwd, cwd);
+        assert_eq!(job.source_session_id, id);
+        assert_eq!(job.target_agent, Agent::Claude);
+
+        let path = job.project_root.join(".agents-go/reviews/test.md");
+        job.document = Some(HandoverDocViewer {
+            title: "会话审查材料".into(),
+            path: path.clone(),
+            content: "摘要正文".into(),
+        });
+        job.stage = HandoverStage::BuildingHandoverDoc;
+        assert!(matches!(
+            state.advance_handover(&mut job, Instant::now(), &mut tx),
+            Ok(HandoverProgress::Changed)
+        ));
+        let target = job.target_session_id.unwrap();
+        let (_sender, receiver) = mpsc::channel();
+        let (process, read_input) = TerminalSession::from_test_events_with_input(receiver);
+        state.finish_launch(
+            LaunchResult {
+                id: target,
+                size: (80, 24),
+                cwd,
+                process: Ok(process),
+            },
+            &mut tx,
+        );
+        let session = state.session_mut(target).unwrap();
+        assert_eq!(session.review_from, Some(id));
+        assert_eq!(session.handover_from, None);
+        assert_eq!(session.handover_generation, None);
+        assert_eq!(
+            session.workflow_doc.as_ref(),
+            Some(&(SessionWorkflow::Review, path.clone()))
+        );
+
+        state.set_handover_agent_for_test(target, Agent::Claude, Status::Ready);
+        let now = Instant::now();
+        assert!(matches!(
+            state.advance_handover(&mut job, now, &mut tx),
+            Ok(HandoverProgress::Changed)
+        ));
+        assert!(matches!(
+            state.advance_handover(&mut job, now, &mut tx),
+            Ok(HandoverProgress::Pending)
+        ));
+        let ready = now + Duration::from_millis(500);
+        assert!(matches!(
+            state.advance_handover(&mut job, ready, &mut tx),
+            Ok(HandoverProgress::Changed)
+        ));
+        let HandoverStage::SubmittingTarget { send_enter_at } = job.stage else {
+            panic!("expected to stage the review prompt in the target composer");
+        };
+        let prompt = String::from_utf8(read_input()).unwrap();
+        assert!(prompt.contains("独立审查"));
+        assert!(prompt.contains(path.to_str().unwrap()));
+        state
+            .session_mut(target)
+            .unwrap()
+            .display
+            .process(format!("\x1b[2J\x1b[H❯ {prompt}\r\n? for shortcuts").as_bytes());
+        assert!(matches!(
+            state.advance_handover(&mut job, send_enter_at, &mut tx),
+            Ok(HandoverProgress::Complete)
+        ));
+        assert_eq!(read_input(), b"\r");
+        assert_eq!(state.selected_session().unwrap().id, target);
+    }
+
+    #[test]
     fn handover_launch_uses_the_confirmed_codex_account() {
         let account_a = PathBuf::from(r"C:\profiles\.codex-account-a");
         let account_b = PathBuf::from(r"C:\profiles\.codex-account-b");
@@ -3769,7 +3956,8 @@ mod tests {
                 process: None,
                 handover_from: None,
                 handover_generation: None,
-                handover_doc: None,
+                review_from: None,
+                workflow_doc: None,
                 codex_home: None,
                 last_output_at: None,
                 pty_pending: false,
@@ -3825,7 +4013,8 @@ mod tests {
                 process: None,
                 handover_from: None,
                 handover_generation: None,
-                handover_doc: None,
+                review_from: None,
+                workflow_doc: None,
                 codex_home: None,
                 last_output_at: None,
                 pty_pending: false,
@@ -3987,7 +4176,8 @@ mod tests {
             process: None,
             handover_from: None,
             handover_generation: None,
-            handover_doc: None,
+            review_from: None,
+            workflow_doc: None,
             codex_home: None,
             last_output_at: None,
             pty_pending: false,

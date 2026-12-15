@@ -15,7 +15,9 @@ use crate::app::{
     CloseTarget, ExternalProjectTarget, History, LauncherHover, RecordingStatus, Section, Session,
     State, TerminalLauncher, TerminalRename,
 };
-use crate::handover::{HandoverDialog, HandoverDocViewer, HandoverFallback, same_codex_home};
+use crate::handover::{
+    HandoverDialog, HandoverDocViewer, HandoverFallback, SessionWorkflow, same_codex_home,
+};
 use crate::launch::{AgentAccount, SessionAccount};
 use crate::projects::{Conversation, HistorySnapshot, Message, Project};
 use crate::terminal_view::terminal_view_with_outline;
@@ -704,6 +706,7 @@ struct ProjectAgent {
     status: Option<Status>,
     from: Option<u64>,
     generation: Option<u32>,
+    review_from: Option<u64>,
     account: Option<SessionAccount>,
 }
 
@@ -999,6 +1002,7 @@ fn sidebar(
             status: session_status(session),
             from: session.handover_from.filter(|_| delivered),
             generation: session.handover_generation.filter(|_| delivered),
+            review_from: session.review_from.filter(|_| delivered),
             account: session.account(),
         });
     }
@@ -1598,10 +1602,11 @@ fn project_handover_links(project: usize, agents: &[ProjectAgent]) -> Option<El>
     )
 }
 
-fn agent_menu(can_handover: bool, can_rename: bool) -> PopupMenu {
+fn agent_menu(can_start_workflow: bool, can_rename: bool) -> PopupMenu {
     PopupMenu::new()
         .items(can_rename.then(|| PopupItem::new("rename-agent", "重命名…")))
-        .item(PopupItem::new("handover-agent", "交接至新会话").enabled(can_handover))
+        .item(PopupItem::new("review-agent", "发起审查…").enabled(can_start_workflow))
+        .item(PopupItem::new("handover-agent", "交接至新会话").enabled(can_start_workflow))
         .separator()
         .item(PopupItem::new("close-agent", "关闭"))
 }
@@ -1650,6 +1655,7 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
         status,
         from,
         generation,
+        review_from,
         ref account,
     } = *node;
     let name = node.title();
@@ -1663,12 +1669,17 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
     if let Some(acct) = account {
         detail.push(acct.label.clone());
     }
-    if let Some(parent) = from {
-        let source = branch
+    let source_title = |parent: u64| {
+        branch
             .iter()
             .find(|node| node.id == parent)
-            .map_or_else(|| parent.to_string(), ProjectAgent::title);
-        detail.push(format!("承接自 {source}"));
+            .map_or_else(|| format!("会话 {parent}"), ProjectAgent::title)
+    };
+    if let Some(parent) = from {
+        detail.push(format!("承接自 {}", source_title(parent)));
+    }
+    if let Some(source) = review_from {
+        detail.push(format!("审查来源：{}", source_title(source)));
     }
     if !successors.is_empty() {
         detail.push(format!("已交接给 {}", successors.join("、")));
@@ -1677,7 +1688,8 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
         .map(|n| (format!("接棒 #{n}"), true))
         .or_else(|| (!successors.is_empty()).then(|| ("已交接".into(), false)));
     let linked = badge.is_some();
-    let has_meta_row = account.is_some() || badge.is_some();
+    let review_badge = review_from.is_some() && badge.is_none();
+    let has_meta_row = account.is_some() || badge.is_some() || review_badge;
     let (background, border, hover_fill) = match (selected, status) {
         (true, _) => (
             Color::TRANSPARENT,
@@ -1804,6 +1816,20 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
                                         550.0,
                                     )
                                 }))
+                                .children(review_badge.then(|| {
+                                    row()
+                                        .key(format!("review-badge-{id}"))
+                                        .label("审查")
+                                        .help(detail.join(" · "))
+                                        .self_start()
+                                        .h(16.0)
+                                        .px(5.0)
+                                        .center()
+                                        .radius(4.0)
+                                        .fill(color_alpha(ACCENT, 0.12))
+                                        .border(1.0, color_alpha(ACCENT, 0.30))
+                                        .child(label("审查", 10.0, 550.0, ACCENT_BRIGHT))
+                                }))
                                 .children(badge.map(|(text, incoming)| {
                                     let (tone, fill, border) = if incoming {
                                         (
@@ -1842,6 +1868,7 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
                 press,
                 move |state: &mut State, picked, tx| match picked {
                     Some("rename-agent") => state.open_terminal_rename(id, tx),
+                    Some("review-agent") => state.open_review_dialog(id),
                     Some("handover-agent") => state.open_handover_dialog(id),
                     Some("close-agent") => {
                         state.ask_close(id);
@@ -3289,45 +3316,121 @@ fn terminal_rename_dialog(rename: &TerminalRename, agent: Option<Agent>) -> El {
 }
 
 fn handover_dialog(state: &State, dialog: &HandoverDialog) -> El {
+    let (key, title, description, target_label, goal_label, goal_placeholder) = match dialog
+        .workflow
+    {
+        SessionWorkflow::Handover => (
+            "handover",
+            "交接至新会话",
+            "自动向当前会话提炼「目标 / 已验证决策 / 精确路径」并叠加客观 Git 变更生成交接文档，完成后自动打开新会话并仅投递 1 行读取引导（终端不刷屏，顶部可随时打开交接文档）。",
+            "目标 Agent（默认沿用当前，也可跨 Agent 接棒）",
+            "下一阶段目标",
+            "例如：进入编码阶段，或补齐跨平台回归测试",
+        ),
+        SessionWorkflow::Review => (
+            "review",
+            "发起审查",
+            "由另一种 Agent 在原工作目录独立核对产物，报告问题和验证缺口。",
+            "审查 Agent",
+            "审查重点",
+            "核对验收要求或检查边界条件",
+        ),
+    };
     let source = format!(
         "来源「{} · {}」",
         dialog.source_agent.label(),
         dialog.source_session_id
     );
     let content = col()
-        .child(col().gap(4.0)
-            .child(label("交接至新会话", 16.0, 640.0, FOREGROUND))
-            .child(label(source.clone(), 12.0, 400.0, MUTED).truncate().help_when_truncated(source)))
-        .child(col().w_full().padding(11.0).radius(8.0)
-            .fill(color_alpha(ACCENT, 0.025)).border(1.0, color_alpha(ACCENT, 0.18))
-            .child(label(
-                "自动向当前会话提炼「目标 / 已验证决策 / 精确路径」并叠加客观 Git 变更生成交接文档，完成后自动打开新会话并仅投递 1 行读取引导（终端不刷屏，顶部可随时打开交接文档）。",
-                12.0, 400.0, MUTED,
-            ).wrap()))
-        .child(col().gap(7.0)
-            .child(label("目标 Agent（默认沿用当前，也可跨 Agent 接棒）", 12.0, 400.0, MUTED).wrap())
-            .child(row().w_full().gap(4.0).children(Agent::ALL.map(|agent| {
-                handover_target_button(state, agent, dialog.target_agent == agent)
-            }))))
+        .child(
+            col()
+                .gap(4.0)
+                .child(label(title, 16.0, 640.0, FOREGROUND))
+                .child(
+                    label(source.clone(), 12.0, 400.0, MUTED)
+                        .truncate()
+                        .help_when_truncated(source),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .padding(11.0)
+                .radius(8.0)
+                .fill(color_alpha(ACCENT, 0.025))
+                .border(1.0, color_alpha(ACCENT, 0.18))
+                .child(label(description, 12.0, 400.0, MUTED).wrap()),
+        )
+        .child(
+            col()
+                .gap(7.0)
+                .child(label(target_label, 12.0, 400.0, MUTED).wrap())
+                .child(
+                    row()
+                        .w_full()
+                        .gap(4.0)
+                        .children(dialog.targets.iter().copied().map(|agent| {
+                            handover_target_button(state, agent, dialog.target_agent == agent)
+                        })),
+                ),
+        )
         .children(
             (dialog.target_agent == Agent::Codex && dialog.codex_accounts.len() > 1)
                 .then(|| handover_codex_accounts(dialog)),
         )
-        .child(col().gap(7.0)
-            .child(label("下一阶段目标（选填）", 12.0, 400.0, MUTED))
-            .child(row().w_full().h(34.0).px(10.0).center_y()
-                .radius(7.0).fill(color(CANVAS)).border(1.0, color(LINE_STRONG))
-                .child(text_input(&dialog.next_goal, TextStyle::new(12.5, 400.0))
-                    .key("handover-next-goal").label("下一阶段目标").grow(1.0).min_w(0.0)
-                    .py(4.0).color(color(FOREGROUND))
-                    .placeholder("例如：进入编码阶段，或补齐跨平台回归测试", color(SUBTLE))
-                    .on_edit(|state: &mut State| &mut state.handover_dialog.as_mut().expect("handover dialog is open").next_goal))))
-        .child(row().w_full().justify_end().gap(8.0)
-            .child(button("handover-dialog-cancel", "取消", false, dismiss_handover_dialog))
-            .child(button("handover-confirm", "交接至新会话", true, State::confirm_handover)));
+        .child(
+            col()
+                .gap(7.0)
+                .child(label(format!("{goal_label}（选填）"), 12.0, 400.0, MUTED))
+                .child(
+                    row()
+                        .w_full()
+                        .h(34.0)
+                        .px(10.0)
+                        .center_y()
+                        .radius(7.0)
+                        .fill(color(CANVAS))
+                        .border(1.0, color(LINE_STRONG))
+                        .child(
+                            text_input(&dialog.next_goal, TextStyle::new(12.5, 400.0))
+                                .key(format!("{key}-next-goal"))
+                                .label(goal_label)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .py(4.0)
+                                .color(color(FOREGROUND))
+                                .placeholder(goal_placeholder, color(SUBTLE))
+                                .on_edit(|state: &mut State| {
+                                    &mut state
+                                        .handover_dialog
+                                        .as_mut()
+                                        .expect("handover dialog is open")
+                                        .next_goal
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(button(
+                    format!("{key}-dialog-cancel"),
+                    "取消",
+                    false,
+                    dismiss_handover_dialog,
+                ))
+                .child(button(
+                    format!("{key}-confirm"),
+                    title,
+                    true,
+                    State::confirm_handover,
+                )),
+        );
     dialog_overlay(
-        "handover",
-        "交接至新会话",
+        key,
+        title,
         (state.window_width - 32.0).clamp(0.0, 520.0),
         dismiss_handover_dialog,
         content,
@@ -3613,7 +3716,11 @@ fn handover_fallback_banner(fallback: &HandoverFallback) -> El {
             button("handover-recover", "查看摘要", false, |state, _| {
                 state.open_handover_fallback()
             })
-            .help(format!("{} 的交接摘要", fallback.project_root.display())),
+            .help(format!(
+                "{} 的{}",
+                fallback.project_root.display(),
+                fallback.workflow.summary_label()
+            )),
             button("handover-dismiss-fallback", "关闭", false, |state, _| {
                 if let Some(fallback) = state.handover_fallback.take()
                     && state.notice.as_ref() == Some(&fallback.reason)
@@ -3669,12 +3776,12 @@ fn terminals(state: &State) -> El {
                 .pt(4.0)
                 .gap(6.0)
                 .center_y()
-                .children(selected.handover_doc.as_ref().map(|_| {
+                .children(selected.workflow_doc.as_ref().map(|(workflow, _)| {
                     button(
                         "handover-open-document",
-                        "交接文档",
+                        workflow.document_label(),
                         false,
-                        move |state, _| state.open_handover_doc(id),
+                        move |state, _| state.open_workflow_doc(id),
                     )
                     .h(26.0)
                     .px(9.0)
@@ -4703,6 +4810,7 @@ mod tests {
             status: Some(status),
             from: None,
             generation: None,
+            review_from: None,
             account: None,
         }
     }
@@ -4795,7 +4903,10 @@ mod tests {
             rt.secondary_up(x + w * 0.5, y + h * 0.5);
             rt.frame(1.0 / 60.0);
             let item = rt.popup_menu().unwrap().find("handover-agent").unwrap();
+            let review = rt.popup_menu().unwrap().find("review-agent").unwrap();
             assert_eq!(item.title(), "交接至新会话");
+            assert_eq!(review.title(), "发起审查…");
+            assert_eq!(review.is_enabled(), item.is_enabled());
             item.is_enabled()
         };
         for status in [Status::Working, Status::Blocked] {
@@ -6090,7 +6201,10 @@ mod tests {
             state.set_handover_agent_for_test(s4, Agent::Kimi, Status::Blocked);
             state.sessions[2].handover_from = Some(s2);
             state.sessions[2].handover_generation = Some(2);
-            state.sessions[2].handover_doc = Some(p0.join(".agents-go/handovers/demo.md"));
+            state.sessions[2].workflow_doc = Some((
+                SessionWorkflow::Handover,
+                p0.join(".agents-go/handovers/demo.md"),
+            ));
             if let Some(display) = state.terminal_display_mut(s1) {
                 display.process(
                     concat!(
@@ -6220,6 +6334,32 @@ mod tests {
         let mut dialog_state = build_rich_state(Section::Terminal);
         dialog_state.open_handover_dialog_with_accounts(2, Vec::new);
         render_shot("rune-handover-1240.png", dialog_state, (1240.0, 780.0));
+        let mut review_state = build_rich_state(Section::Terminal);
+        review_state.open_session_workflow_dialog(
+            2,
+            SessionWorkflow::Review,
+            || Agent::ALL.to_vec(),
+            Vec::new,
+        );
+        render_shot("rune-review-dialog-900.png", review_state, (900.0, 560.0));
+        let mut review_terminal = build_rich_state(Section::Terminal);
+        let cwd = review_terminal.catalog.projects[0].path.clone();
+        let reviewer = review_terminal.add_session_for_test(0, cwd.clone(), None);
+        review_terminal.set_handover_agent_for_test(reviewer, Agent::Codex, Status::Done);
+        let session = review_terminal.sessions.last_mut().unwrap();
+        session.review_from = Some(2);
+        session.workflow_doc = Some((
+            SessionWorkflow::Review,
+            cwd.join(".agents-go/reviews/demo.md"),
+        ));
+        session.display.process(
+            "› 请读取审查材料并独立审查上一会话已完成的工作。\r\n\r\n审查发现\r\n1. [P2] 变更涉及的边界条件缺少回归测试。\r\n\r\n已验证：核对了任务要求与改动文件。\r\n待验证：运行真实终端的跨 Agent 流程。".as_bytes(),
+        );
+        render_shot(
+            "rune-review-terminal-900.png",
+            review_terminal,
+            (900.0, 560.0),
+        );
         let mut handover_account_state = build_rich_state(Section::Terminal);
         handover_account_state.set_handover_agent_for_test(1, Agent::Codex, Status::Ready);
         let accounts = handover_accounts_fixture(&["a", "b", "c", "d", "long-workspace-profile"]);

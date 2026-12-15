@@ -127,11 +127,19 @@ fn input_queue_full() -> io::Error {
 impl TerminalSession {
     #[cfg(test)]
     pub fn from_test_events(events: Receiver<TerminalEvent>) -> Self {
+        Self::from_test_events_with_input(events).0
+    }
+
+    #[cfg(test)]
+    pub fn from_test_events_with_input(
+        events: Receiver<TerminalEvent>,
+    ) -> (Self, impl Fn() -> Vec<u8>) {
         // SAFETY: INVALID_HANDLE_VALUE creates a standalone port for the drop signal.
         let port = owned(unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) })
             .unwrap();
-        Self {
-            input: InputQueue::new().0,
+        let (input, queued) = InputQueue::new();
+        let session = Self {
+            input,
             events,
             control: Arc::new(Control {
                 port,
@@ -141,7 +149,8 @@ impl TerminalSession {
             waker: Arc::new(Mutex::new(None)),
             codex_home: CodexHome::Inherit,
             prompt_endpoint: None,
-        }
+        };
+        (session, move || queued.try_recv().unwrap().bytes.to_vec())
     }
 
     pub fn spawn(
