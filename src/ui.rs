@@ -294,7 +294,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             destructive_confirmation(
                 "history-delete",
                 "删除对话记录？".into(),
-                format!("「{}」将从本机工作台的对话记录中移除。", deletion.title),
+                format!("「{}」将从本机 AWB 的对话记录中移除。", deletion.title),
                 "删除",
                 |state, tx| {
                     state.history_deletion = None;
@@ -423,12 +423,7 @@ fn topbar(
             .gap(9.0)
             .center_y()
             .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
-            .child(label(
-                "Agent Workbench",
-                13.5,
-                TITLEBAR_TEXT_WEIGHT,
-                FOREGROUND,
-            )),
+            .child(label("AWB", 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)),
     };
     let mut left = row()
         .w(0.0)
@@ -3072,10 +3067,10 @@ fn quit_workbench_confirmation(state: &State) -> El {
     let active = state.active_session_count();
     let detail = if active > 0 {
         format!(
-            "当前仍有 {active} 个运行中的终端。最小化到托盘可保持后台运行，完全退出将结束工作台及所有终端。"
+            "当前仍有 {active} 个运行中的终端。最小化到托盘可保持后台运行，完全退出将关闭 AWB 及所有终端。"
         )
     } else {
-        "最小化到托盘可随时从系统托盘图标唤回，完全退出将关闭工作台。".to_owned()
+        "最小化到托盘可随时从系统托盘图标唤回，完全退出将关闭 AWB。".to_owned()
     };
     let dismiss = |state: &mut State, tx: &mut Tx| {
         state.quit_dialog = false;
@@ -3092,7 +3087,7 @@ fn quit_workbench_confirmation(state: &State) -> El {
             col()
                 .key("quit-workbench-dialog")
                 .role("alertdialog")
-                .label("退出 Agent Workbench？")
+                .label("退出 AWB？")
                 .modal_tx(false, dismiss)
                 .w(420.0)
                 .padding(20.0)
@@ -3107,7 +3102,7 @@ fn quit_workbench_confirmation(state: &State) -> El {
                     color_alpha(LINE_STRONG, 0.50),
                 )
                 .shadow(14.0, 36.0, color_alpha(0x000000, 0.65))
-                .child(label("退出 Agent Workbench？", 16.0, 640.0, FOREGROUND).wrap())
+                .child(label("退出 AWB？", 16.0, 640.0, FOREGROUND).wrap())
                 .child(label(detail, 13.0, 400.0, MUTED).wrap_anywhere())
                 .child(
                     row()
@@ -5581,7 +5576,7 @@ mod tests {
             .expect("switch external project button");
         assert!(btn_w > 60.0 && btn_h >= 24.0);
 
-        // Clicking the button migrates the terminal into AgentWorkbench and dismisses the banner.
+        // Clicking the button migrates the terminal into AWB and dismisses the banner.
         runtime.pointer_down(bx + btn_w * 0.5, by + btn_h * 0.5);
         runtime.pointer_up(bx + btn_w * 0.5, by + btn_h * 0.5);
         for _ in 0..5 {

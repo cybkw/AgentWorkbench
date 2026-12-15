@@ -24,12 +24,7 @@ fn main() {
         min_size: Some((900.0, 560.0)),
         setup: Some(app::State::setup),
         poll: Some(app::State::poll),
-        ..rune::AppSpec::new(
-            "Agent Workbench",
-            (1240.0, 780.0),
-            app::State::open,
-            ui::view,
-        )
+        ..rune::AppSpec::new("AWB", (1240.0, 780.0), app::State::open, ui::view)
     };
     let app = rune::App::new(spec).on_ime(app::State::ime);
     #[cfg(windows)]

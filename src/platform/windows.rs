@@ -262,7 +262,7 @@ unsafe fn build_notify_data(hwnd: HWND, with_icon_and_tip: bool) -> NOTIFYICONDA
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_AWB_TRAY_EVENT;
         nid.hIcon = unsafe { tray_icon_handle(hwnd) };
-        let tip: Vec<u16> = "Agent Workbench".encode_utf16().collect();
+        let tip: Vec<u16> = "AWB".encode_utf16().collect();
         let len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..len].copy_from_slice(&tip[..len]);
     }
@@ -307,7 +307,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
             menu,
             MF_STRING,
             MENU_SHOW_WINDOW,
-            windows_sys::w!("显示工作台"),
+            windows_sys::w!("显示 AWB"),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT_APP, windows_sys::w!("完全退出"));

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use agent_workbench::prompt_trail::Submission;
+use awb::prompt_trail::Submission;
 
 use crate::agent_status::{antigravity_divider, antigravity_ready_footer};
 

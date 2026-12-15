@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_workbench::prompt_trail::{ENDPOINT_ENV, Endpoint, Inbox};
+use awb::prompt_trail::{ENDPOINT_ENV, Endpoint, Inbox};
 use serde_json::{Value, json};
 
 struct TestDir(PathBuf);
@@ -36,7 +36,7 @@ impl Drop for TestDir {
 }
 
 fn cli_exe() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_agent-workbench-cli"))
+    PathBuf::from(env!("CARGO_BIN_EXE_awb-cli"))
 }
 
 fn run_encoded_powershell_hook(

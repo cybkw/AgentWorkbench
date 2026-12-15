@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Agent Workbench · Obsidian Craft 视觉改版交互原型</title>
+  <title>AWB · Obsidian Craft 视觉改版交互原型</title>
   <!-- Tailwind CSS Play CDN & Lucide Icons (Pinned) - 需要联网加载；下方内嵌了完整降级基础样式确保离线可预览 -->
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
@@ -1476,13 +1476,13 @@
       <!-- 紧凑单行顶栏 42px -->
       <header class="topbar">
         <div class="topbar-left">
-          <div class="brand-mark" title="Agent Workbench">
+          <div class="brand-mark" title="AWB">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
               <path d="M3 4.5L6.5 8L3 11.5" stroke="#6ED6D3" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
               <path d="M8.5 11.5H13" stroke="#6EA8FE" stroke-width="1.6" stroke-linecap="round"/>
             </svg>
           </div>
-          <span class="project-crumb-name" id="topProjectName">AgentWorkbench</span>
+          <span class="project-crumb-name" id="topProjectName">AWB</span>
           <span class="v-sep"></span>
           <span class="path-crumb" id="topProjectPath" title="点击复制当前工作目录" onclick="copyCurrentPath()">F:\AgentWorkbench</span>
         </div>
@@ -1725,7 +1725,7 @@
       handoverTargetAgent: 'claude',
       nextSessionId: 16,
       projects: [
-        { id: 'awb', name: 'AgentWorkbench', path: 'F:\\AgentWorkbench', pinned: true, expanded: true },
+        { id: 'awb', name: 'AWB', path: 'F:\\AgentWorkbench', pinned: true, expanded: true },
         { id: 'wx', name: 'wx-writer-studio', path: 'F:\\wx-writer-studio', pinned: true, expanded: true },
         { id: 'relay', name: 'PromptRelay', path: 'D:\\Projects\\PromptRelay', pinned: false, expanded: false },
         { id: 'notes', name: 'KnowledgeVault', path: 'E:\\Vault\\KnowledgeVault', pinned: false, expanded: false }
@@ -1756,7 +1756,7 @@
             { id: 't4', num: 4, time: '11:18', summary: '运行 cargo test --locked 检查布局回归', lines: [
               { cls: 't-user-turn', text: '› 运行 cargo test --locked 检查布局回归' },
               { cls: 't-prompt', text: 'PS F:\\AgentWorkbench> cargo test --locked' },
-              { cls: 't-dim', text: '   Compiling agent-workbench v0.4.0 (F:\\AgentWorkbench)' },
+              { cls: 't-dim', text: '   Compiling awb v0.4.0 (F:\\AgentWorkbench)' },
               { cls: 't-ok', text: '   running 128 tests ... ok (128 passed; 0 failed)' },
               { cls: 't-blue', text: '⠋ 正在等待下一轮视觉验收指标输出...' }
             ]}
@@ -1776,7 +1776,7 @@
               { cls: 't-dim', text: '已加载交接引导：.agents-go/handovers/20261203-1102-handover-11.md' },
               { cls: 't-user-turn', text: '› 按交接文档验证终端滚动条与目录抽屉交互' },
               { cls: 't-cmd', text: '准备执行 powershell 截图验证脚本，将渲染窗口并写入 .tmp/ui-check.png。' },
-              { cls: 't-warn', text: '◆ [待人工确认] 是否允许运行命令：.\\target\\release\\agent-workbench.exe --verify-layout ?' },
+              { cls: 't-warn', text: '◆ [待人工确认] 是否允许运行命令：.\\target\\release\\awb.exe --verify-layout ?' },
               { cls: 't-dim', text: '  [Y] 允许一次   [A] 本会话允许   [N] 拒绝' }
             ]}
           ]
@@ -1903,7 +1903,7 @@
     function renderTopbar() {
       const proj = getProject(state.selectedProjectId);
       const sess = getSession(state.selectedSessionId);
-      document.getElementById('topProjectName').textContent = proj ? proj.name : 'Agent Workbench';
+      document.getElementById('topProjectName').textContent = proj ? proj.name : 'AWB';
       document.getElementById('topProjectPath').textContent =
         (state.section === 'terminal' && sess && sess.externalTarget) ? sess.externalTarget.path : (proj ? proj.path : '');
 

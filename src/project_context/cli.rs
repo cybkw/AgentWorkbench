@@ -178,7 +178,7 @@ fn execute(cmd: ContextCmd) -> Result<Option<String>, String> {
             let cli_name = std::env::current_exe()
                 .ok()
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .unwrap_or_else(|| "agent-workbench-cli".to_owned());
+                .unwrap_or_else(|| "awb-cli".to_owned());
             Ok(Some(super::resume_text(
                 &root, &records, max_chars, &cli_name,
             )))
@@ -202,7 +202,7 @@ fn parse_top_level(args: &[String]) -> Result<ParseOutcome<ContextCmd>, String> 
     match first {
         "-h" | "--help" | "help" => Ok(ParseOutcome::Help(top_help())),
         "-V" | "--version" => Ok(ParseOutcome::Version(format!(
-            "agent-workbench-cli {}\n",
+            "awb-cli {}\n",
             env!("CARGO_PKG_VERSION")
         ))),
         "context" => parse_context(&args[1..]),
@@ -424,15 +424,15 @@ fn parse_positive_usize(value: &str, flag: &str) -> Result<usize, String> {
 }
 
 fn top_help() -> String {
-    "Agent Workbench CLI — project conversation capture and manual resume\n\n\
-     Usage:\n  agent-workbench-cli context <enable|capture|history|resume> [OPTIONS]\n\n\
+    "AWB CLI — project conversation capture and manual resume\n\n\
+     Usage:\n  awb-cli context <enable|capture|history|resume> [OPTIONS]\n\n\
      Options:\n  -h, --help       Print help\n  -V, --version    Print version\n"
         .to_owned()
 }
 
 fn context_help() -> String {
     "Manage project-local conversation history and hooks\n\n\
-     Usage:\n  agent-workbench-cli context <COMMAND>\n\n\
+     Usage:\n  awb-cli context <COMMAND>\n\n\
      Commands:\n  enable   Install project-local hooks and recovery skills\n  \
      capture  Record a single hook event from stdin\n  \
      history  Print numbered conversation history\n  \
@@ -442,7 +442,7 @@ fn context_help() -> String {
 
 fn enable_help() -> String {
     "Enable project-local conversation recording\n\n\
-     Usage:\n  agent-workbench-cli context enable [OPTIONS]\n\n\
+     Usage:\n  awb-cli context enable [OPTIONS]\n\n\
      Options:\n  --project <PATH>  Project root (default: cwd)\n  \
      --agent <AGENT>   Agent to configure: codex, claude, agy (repeatable; default: all)\n"
         .to_owned()
@@ -450,19 +450,19 @@ fn enable_help() -> String {
 
 fn capture_help() -> String {
     "Capture one hook payload from stdin\n\n\
-     Usage:\n  agent-workbench-cli context capture --agent <AGENT> [--project <PATH> | --if-enabled]\n"
+     Usage:\n  awb-cli context capture --agent <AGENT> [--project <PATH> | --if-enabled]\n"
         .to_owned()
 }
 
 fn history_help() -> String {
     "Read project conversation history\n\n\
-     Usage:\n  agent-workbench-cli context history [--project <PATH>] [--from N] [--through N] [--limit N] [--json]\n"
+     Usage:\n  awb-cli context history [--project <PATH>] [--from N] [--through N] [--limit N] [--json]\n"
         .to_owned()
 }
 
 fn resume_help() -> String {
     "Render bounded recent project context for manual resume\n\n\
-     Usage:\n  agent-workbench-cli context resume [--project <PATH>] [--from N] [--through N] [--limit N] [--max-chars N]\n"
+     Usage:\n  awb-cli context resume [--project <PATH>] [--from N] [--through N] [--limit N] [--max-chars N]\n"
         .to_owned()
 }
 

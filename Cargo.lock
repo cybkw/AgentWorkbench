@@ -85,19 +85,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "agent-workbench"
-version = "0.1.0"
-dependencies = [
- "base64",
- "embed-resource",
- "rune",
- "serde",
- "serde_json",
- "vt100",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -387,6 +374,19 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "awb"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "embed-resource",
+ "rune",
+ "serde",
+ "serde_json",
+ "vt100",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "base64"

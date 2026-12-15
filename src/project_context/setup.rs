@@ -93,7 +93,7 @@ fn prepare(
             .is_some_and(|bytes| !String::from_utf8_lossy(bytes).contains(GENERATED_SKILL))
         {
             return Err(format!(
-                "existing skill is not managed by Agent Workbench; left unchanged: {}",
+                "existing skill is not managed by AWB; left unchanged: {}",
                 skill_path.display()
             ));
         }
@@ -133,7 +133,7 @@ fn prepare(
                     .unwrap_or(true)
             }) {
                 return Err(format!(
-                    "existing skill policy differs from Agent Workbench; left unchanged: {}",
+                    "existing skill policy differs from AWB; left unchanged: {}",
                     path.display()
                 ));
             }
@@ -733,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn enables_all_three_agents_upgrades_legacy_herdr_and_preserves_custom_hooks() {
+    fn enables_all_three_agents_upgrades_legacy_hooks_and_preserves_custom_hooks() {
         let dir = TestDir::new();
         let project = dir.0.join("proj");
         fs::create_dir_all(project.join(".codex")).unwrap();
@@ -742,7 +742,9 @@ mod tests {
         fs::create_dir_all(project.join(".agents-go")).unwrap();
 
         let old_exe = dummy_exe(&dir.0, "herdr.exe");
-        let new_exe = dummy_exe(&dir.0, "agent-workbench-cli.exe");
+        let previous_cli = dummy_exe(&dir.0, "agent-workbench-cli.exe");
+        let new_exe = dummy_exe(&dir.0, "awb-cli.exe");
+        enable(&project, &previous_cli, &["claude".into(), "agy".into()]).unwrap();
 
         // Pre-populate legacy herdr hooks + user custom hooks + existing history.
         fs::write(
@@ -787,33 +789,47 @@ mod tests {
             submit[1]["hooks"][0]["command"]
                 .as_str()
                 .unwrap()
-                .contains("agent-workbench-cli.exe")
+                .contains("awb-cli.exe")
         );
         assert_eq!(submit[1]["hooks"][0]["extraField"], "keep");
 
         let claude: Value =
             serde_json::from_slice(&fs::read(project.join(".claude/settings.local.json")).unwrap())
                 .unwrap();
+        let claude_stop = claude["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(claude_stop.len(), 1);
         assert!(
-            claude["hooks"]["Stop"][0]["hooks"][0]["command"]
+            claude_stop[0]["hooks"][0]["command"]
                 .as_str()
                 .unwrap()
-                .ends_with("agent-workbench-cli.exe")
+                .ends_with("awb-cli.exe")
         );
 
         let agy: Value =
             serde_json::from_slice(&fs::read(project.join(".agents/hooks.json")).unwrap()).unwrap();
         assert_eq!(agy["agents-go-project-history"]["enabled"], true);
-        assert!(
-            agy["agents-go-project-history"]["PreInvocation"][0]["command"]
-                .as_str()
-                .unwrap()
-                .contains("powershell.exe")
+        let agy_command = agy["agents-go-project-history"]["PreInvocation"][0]["command"]
+            .as_str()
+            .unwrap();
+        let root = super::super::process_compatible_path(project.canonicalize().unwrap());
+        assert_eq!(
+            agy_command,
+            windows_command(
+                new_exe.to_str().unwrap(),
+                &[
+                    "context",
+                    "capture",
+                    "--agent",
+                    "agy",
+                    "--project",
+                    root.to_str().unwrap()
+                ],
+            )
         );
 
         let skill =
             fs::read_to_string(project.join(".agents/skills/project-resume/SKILL.md")).unwrap();
-        assert!(skill.contains("agent-workbench-cli.exe"));
+        assert!(skill.contains("awb-cli.exe"));
         assert!(skill.contains("context resume"));
 
         let claude_skill =
@@ -837,7 +853,7 @@ mod tests {
             "# custom user skill\n",
         )
         .unwrap();
-        let exe = dummy_exe(&dir.0, "agent-workbench-cli.exe");
+        let exe = dummy_exe(&dir.0, "awb-cli.exe");
         let err = enable(&project, &exe, &["codex".into()]).unwrap_err();
         assert!(err.contains("not managed"));
         assert!(!project.join(".agents-go/project.json").exists());
@@ -862,7 +878,7 @@ mod tests {
         )
         .unwrap();
 
-        let exe = dummy_exe(&dir.0, "agent-workbench-cli.exe");
+        let exe = dummy_exe(&dir.0, "awb-cli.exe");
         enable(&wt, &exe, &["codex".into(), "agy".into()]).unwrap();
 
         assert!(main.join(".codex/hooks.json").is_file());
@@ -896,7 +912,7 @@ mod tests {
             "policy:\r\n  allow_implicit_invocation: false\r\n",
         )
         .unwrap();
-        let exe = dummy_exe(&dir.0, "agent-workbench-cli.exe");
+        let exe = dummy_exe(&dir.0, "awb-cli.exe");
         enable(&project, &exe, &["codex".into(), "claude".into()]).unwrap();
         let claude_skill =
             fs::read_to_string(project.join(".claude/skills/project-resume/SKILL.md")).unwrap();

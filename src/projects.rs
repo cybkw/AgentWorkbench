@@ -648,8 +648,8 @@ fn load_history_with_agy_root(
     agy_root: Option<&Path>,
     deletions: Option<&Path>,
 ) -> io::Result<HistorySnapshot> {
-    let ledger_root = agent_workbench::project_context::project_root(project)
-        .unwrap_or_else(|_| project.to_path_buf());
+    let ledger_root =
+        awb::project_context::project_root(project).unwrap_or_else(|_| project.to_path_buf());
     let path = ledger_root.join(".agents-go").join("history.jsonl");
     let deleted = match deletions {
         Some(path) => read_deleted_conversations(path)?

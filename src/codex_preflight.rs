@@ -270,7 +270,7 @@ fn request(
         &json!({
             "id": 1,
             "method": "initialize",
-            "params": {"clientInfo": {"name": "agent-workbench", "version": env!("CARGO_PKG_VERSION")}}
+            "params": {"clientInfo": {"name": "awb", "version": env!("CARGO_PKG_VERSION")}}
         }),
     )?;
     if reply(lines, deadline, 1)?.get("result").is_none() {

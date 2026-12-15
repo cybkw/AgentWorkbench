@@ -1,6 +1,6 @@
-Agent Workbench
+AWB
 
-Agent Workbench was developed in Agents Go (https://github.com/cybkw/agents-go-cy)
+AWB was developed in Agents Go (https://github.com/cybkw/agents-go-cy)
 before moving to this standalone repository. Agents Go is a modified version
 of Herdr (https://github.com/herdrdev/herdr), based on upstream commit 331775c.
 The Apache License, Version 2.0, is included in LICENSE.
