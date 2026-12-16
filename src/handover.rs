@@ -385,7 +385,7 @@ pub fn build_target_delivery_line(
             )
         }
         SessionWorkflow::Handover if goal.is_empty() => format!(
-            "请先读取交接文档 \"{path}\" 完整承接上一会话上下文，用 2-3 句话确认已接手并等待我的下一步指令，暂不要修改代码或执行命令。"
+            "请先读取交接文档 \"{path}\"，完整承接上一会话上下文。允许自动执行必要的只读命令，包括读取文件、检索代码和检查 Git 状态，无需额外确认。禁止修改文件或执行任何写入操作。完成后用 2-3 句话确认已接手，并等待我的下一步指令。"
         ),
         SessionWorkflow::Handover => format!(
             "请先读取交接文档 \"{path}\" 完整承接上一会话上下文，本阶段目标：{goal}。请先简短确认已接手并说明接下来的执行思路。"
@@ -742,6 +742,10 @@ mod tests {
     fn target_delivery_uses_one_line_and_preserves_the_document_path() {
         let path = Path::new(r"F:\项目  两个空格\.agents-go\handovers\handover-32-1.md");
         let no_goal = build_target_delivery_line(SessionWorkflow::Handover, path, "");
+        assert!(no_goal.contains("允许自动执行必要的只读命令"));
+        assert!(no_goal.contains("无需额外确认"));
+        assert!(no_goal.contains("禁止修改文件或执行任何写入操作"));
+        assert!(!no_goal.contains("暂不要修改代码或执行命令"));
         assert!(no_goal.contains("等待我的下一步指令"));
         assert!(!no_goal.contains("本阶段目标"));
         let with_goal = build_target_delivery_line(
