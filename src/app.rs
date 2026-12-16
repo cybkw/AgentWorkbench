@@ -2651,7 +2651,7 @@ impl State {
 
     pub fn dismiss_terminal_rename(&mut self, tx: &mut Tx) {
         if let Some(rename) = self.terminal_rename.take() {
-            tx.focus_when_shown(format!("select-agent-{}", rename.id), true);
+            tx.focus_when_shown(format!("select-agent-{}", rename.id), false);
             tx.instant();
         }
     }

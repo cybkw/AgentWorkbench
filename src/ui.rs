@@ -5023,6 +5023,18 @@ mod tests {
         assert_eq!(runtime.state.selected_session().unwrap().id, selected);
         assert!(runtime.state.sessions[1].custom_name.is_none());
 
+        let source_key = format!("select-agent-{source}");
+        let assert_focus_restored_without_ring = |runtime: &rune::Runtime<State>| {
+            let row = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(&source_key))
+                .unwrap();
+            assert!(row.focused, "the renamed row should regain focus");
+            assert!(!row.focus_visible, "restoring focus should not show a ring");
+        };
+        assert_focus_restored_without_ring(&runtime);
+
         open(&mut runtime);
         assert_eq!(
             runtime
@@ -5041,6 +5053,7 @@ mod tests {
             runtime.state.sessions[0].custom_name.as_deref(),
             Some("发布检查")
         );
+        assert_focus_restored_without_ring(&runtime);
 
         open(&mut runtime);
         key(&mut runtime, rune::Key::Backspace);
