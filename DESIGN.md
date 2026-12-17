@@ -1,4 +1,4 @@
-# AWB Design System (`DESIGN.md`)
+# AWok Design System (`DESIGN.md`)
 
 > 状态：已批准（Obsidian Craft · 精密暗曜 V2）
 > 目标平台：Windows x64 原生桌面应用（Rust + Rune + Windows ConPTY）

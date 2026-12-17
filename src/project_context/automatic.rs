@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::APP_NAME;
+
 /// Install project-local capture for all supported agents without ever treating
 /// a home directory or volume root as a project.
 pub fn auto_enable(cwd: &Path, executable: &Path) -> Result<PathBuf, String> {
@@ -28,21 +30,22 @@ pub fn detect_project_root(cwd: &Path) -> Option<PathBuf> {
 }
 
 pub fn resolve_cli_executable() -> Result<PathBuf, String> {
-    let current = std::env::current_exe().map_err(|error| format!("无法定位 AWB 程序：{error}"))?;
+    let current =
+        std::env::current_exe().map_err(|error| format!("无法定位 {APP_NAME} 程序：{error}"))?;
     let dir = current
         .parent()
-        .ok_or_else(|| "无法定位 AWB 程序目录".to_owned())?;
+        .ok_or_else(|| format!("无法定位 {APP_NAME} 程序目录"))?;
     let cli_name = if cfg!(windows) {
-        "awb-cli.exe"
+        "AWok-cli.exe"
     } else {
-        "awb-cli"
+        "AWok-cli"
     };
     let candidate = dir.join(cli_name);
     if candidate.is_file() {
         Ok(candidate)
     } else {
         Err(format!(
-            "未在 AWB 同目录找到配套 CLI（{}），请将两个程序放在同一目录后重试。",
+            "未在 {APP_NAME} 同目录找到配套 CLI（{}），请将两个程序放在同一目录后重试。",
             candidate.display()
         ))
     }
@@ -102,7 +105,7 @@ mod tests {
         let dir = TestDir::new();
         let project = dir.0.join("proj");
         fs::create_dir_all(&project).unwrap();
-        let exe = dir.0.join("awb-cli.exe");
+        let exe = dir.0.join("AWok-cli.exe");
         fs::write(&exe, b"exe").unwrap();
 
         let root = auto_enable(&project, &exe).unwrap();
@@ -126,7 +129,7 @@ mod tests {
     #[test]
     fn auto_enable_refuses_volume_root_and_user_home() {
         let dir = TestDir::new();
-        let exe = dir.0.join("awb-cli.exe");
+        let exe = dir.0.join("AWok-cli.exe");
         fs::write(&exe, b"exe").unwrap();
 
         let volume = dir.0.ancestors().last().unwrap();

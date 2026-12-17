@@ -6,7 +6,7 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use awb::prompt_trail::Submission;
+use awok::prompt_trail::Submission;
 use rune::{
     Color, Cursor, Drag, El, GridRow, GrowthSpec, Key, KeyEvent, Mods, Phase, PopupItem, PopupMenu,
     ScrollSpec, Span, TextStyle, Tx, WheelEvent, col, el, grid, row, text,

@@ -93,7 +93,8 @@ fn prepare(
             .is_some_and(|bytes| !String::from_utf8_lossy(bytes).contains(GENERATED_SKILL))
         {
             return Err(format!(
-                "existing skill is not managed by AWB; left unchanged: {}",
+                "existing skill is not managed by {}; left unchanged: {}",
+                crate::APP_NAME,
                 skill_path.display()
             ));
         }
@@ -133,7 +134,8 @@ fn prepare(
                     .unwrap_or(true)
             }) {
                 return Err(format!(
-                    "existing skill policy differs from AWB; left unchanged: {}",
+                    "existing skill policy differs from {}; left unchanged: {}",
+                    crate::APP_NAME,
                     path.display()
                 ));
             }
@@ -742,8 +744,8 @@ mod tests {
         fs::create_dir_all(project.join(".agents-go")).unwrap();
 
         let old_exe = dummy_exe(&dir.0, "herdr.exe");
-        let previous_cli = dummy_exe(&dir.0, "agent-workbench-cli.exe");
-        let new_exe = dummy_exe(&dir.0, "awb-cli.exe");
+        let previous_cli = dummy_exe(&dir.0, "awb-cli.exe");
+        let new_exe = dummy_exe(&dir.0, "AWok-cli.exe");
         enable(&project, &previous_cli, &["claude".into(), "agy".into()]).unwrap();
 
         // Pre-populate legacy herdr hooks + user custom hooks + existing history.
@@ -789,7 +791,7 @@ mod tests {
             submit[1]["hooks"][0]["command"]
                 .as_str()
                 .unwrap()
-                .contains("awb-cli.exe")
+                .contains("AWok-cli.exe")
         );
         assert_eq!(submit[1]["hooks"][0]["extraField"], "keep");
 
@@ -802,7 +804,7 @@ mod tests {
             claude_stop[0]["hooks"][0]["command"]
                 .as_str()
                 .unwrap()
-                .ends_with("awb-cli.exe")
+                .ends_with("AWok-cli.exe")
         );
 
         let agy: Value =
@@ -829,7 +831,7 @@ mod tests {
 
         let skill =
             fs::read_to_string(project.join(".agents/skills/project-resume/SKILL.md")).unwrap();
-        assert!(skill.contains("awb-cli.exe"));
+        assert!(skill.contains("AWok-cli.exe"));
         assert!(skill.contains("context resume"));
 
         let claude_skill =
@@ -853,7 +855,7 @@ mod tests {
             "# custom user skill\n",
         )
         .unwrap();
-        let exe = dummy_exe(&dir.0, "awb-cli.exe");
+        let exe = dummy_exe(&dir.0, "AWok-cli.exe");
         let err = enable(&project, &exe, &["codex".into()]).unwrap_err();
         assert!(err.contains("not managed"));
         assert!(!project.join(".agents-go/project.json").exists());
@@ -878,7 +880,7 @@ mod tests {
         )
         .unwrap();
 
-        let exe = dummy_exe(&dir.0, "awb-cli.exe");
+        let exe = dummy_exe(&dir.0, "AWok-cli.exe");
         enable(&wt, &exe, &["codex".into(), "agy".into()]).unwrap();
 
         assert!(main.join(".codex/hooks.json").is_file());
@@ -912,7 +914,7 @@ mod tests {
             "policy:\r\n  allow_implicit_invocation: false\r\n",
         )
         .unwrap();
-        let exe = dummy_exe(&dir.0, "awb-cli.exe");
+        let exe = dummy_exe(&dir.0, "AWok-cli.exe");
         enable(&project, &exe, &["codex".into(), "claude".into()]).unwrap();
         let claude_skill =
             fs::read_to_string(project.join(".claude/skills/project-resume/SKILL.md")).unwrap();

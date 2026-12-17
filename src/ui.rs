@@ -21,6 +21,7 @@ use crate::handover::{
 use crate::launch::{AgentAccount, SessionAccount};
 use crate::projects::{Conversation, HistorySnapshot, Message, Project};
 use crate::terminal_view::terminal_view_with_outline;
+use awok::APP_NAME;
 
 const CANVAS: u32 = 0x07080a;
 const INK: u32 = 0x0c0d10;
@@ -296,7 +297,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             destructive_confirmation(
                 "history-delete",
                 "删除对话记录？".into(),
-                format!("「{}」将从本机 AWB 的对话记录中移除。", deletion.title),
+                format!(
+                    "「{}」将从本机 {APP_NAME} 的对话记录中移除。",
+                    deletion.title
+                ),
                 "删除",
                 |state, tx| {
                     state.history_deletion = None;
@@ -376,13 +380,14 @@ fn topbar(
         History::Ready(snapshot) => Some(snapshot.conversations.len()),
         _ => None,
     };
-    let project_name_max = if current.is_some() && state.window_width < 1040.0 {
-        100.0
+    let project_title_max = if current.is_some() && state.window_width < 1040.0 {
+        170.0
     } else {
-        260.0
+        300.0
     };
     let left = match project_info {
         Some((name, directory)) => {
+            let title = format!("{APP_NAME}· {name}");
             let copy_dir = directory.clone();
             row()
                 .min_w(0.0)
@@ -390,10 +395,10 @@ fn topbar(
                 .center_y()
                 .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
                 .child(
-                    row().max_w(project_name_max).child(
-                        label(name.clone(), 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)
+                    row().max_w(project_title_max).child(
+                        label(title.clone(), 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)
                             .truncate()
-                            .help_when_truncated(name),
+                            .help_when_truncated(title),
                     ),
                 )
                 .child(
@@ -425,7 +430,7 @@ fn topbar(
             .gap(9.0)
             .center_y()
             .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
-            .child(label("AWB", 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)),
+            .child(label(APP_NAME, 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)),
     };
     let mut left = row()
         .w(0.0)
@@ -3094,11 +3099,12 @@ fn quit_workbench_confirmation(state: &State) -> El {
     let active = state.active_session_count();
     let detail = if active > 0 {
         format!(
-            "当前仍有 {active} 个运行中的终端。最小化到托盘可保持后台运行，完全退出将关闭 AWB 及所有终端。"
+            "当前仍有 {active} 个运行中的终端。最小化到托盘可保持后台运行，完全退出将关闭 {APP_NAME} 及所有终端。"
         )
     } else {
-        "最小化到托盘可随时从系统托盘图标唤回，完全退出将关闭 AWB。".to_owned()
+        format!("最小化到托盘可随时从系统托盘图标唤回，完全退出将关闭 {APP_NAME}。")
     };
+    let title = format!("退出 {APP_NAME}？");
     let dismiss = |state: &mut State, tx: &mut Tx| {
         state.quit_dialog = false;
         tx.instant();
@@ -3114,7 +3120,7 @@ fn quit_workbench_confirmation(state: &State) -> El {
             col()
                 .key("quit-workbench-dialog")
                 .role("alertdialog")
-                .label("退出 AWB？")
+                .label(title.clone())
                 .modal_tx(false, dismiss)
                 .w(420.0)
                 .padding(20.0)
@@ -3129,7 +3135,7 @@ fn quit_workbench_confirmation(state: &State) -> El {
                     color_alpha(LINE_STRONG, 0.50),
                 )
                 .shadow(14.0, 36.0, color_alpha(0x000000, 0.65))
-                .child(label("退出 AWB？", 16.0, 640.0, FOREGROUND).wrap())
+                .child(label(title, 16.0, 640.0, FOREGROUND).wrap())
                 .child(label(detail, 13.0, 400.0, MUTED).wrap_anywhere())
                 .child(
                     row()
@@ -5700,7 +5706,7 @@ mod tests {
             .expect("switch external project button");
         assert!(btn_w > 60.0 && btn_h >= 24.0);
 
-        // Clicking the button migrates the terminal into AWB and dismisses the banner.
+        // Clicking the button migrates the terminal into AWok and dismisses the banner.
         runtime.pointer_down(bx + btn_w * 0.5, by + btn_h * 0.5);
         runtime.pointer_up(bx + btn_w * 0.5, by + btn_h * 0.5);
         for _ in 0..5 {
@@ -5811,6 +5817,7 @@ mod tests {
     fn compact_chrome_merges_topbar_and_maximizes_terminal_space() {
         let mut state = State::open();
         let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        let terminal_dir = project_path.join("src");
         state.catalog.projects = vec![Project {
             path: project_path.clone(),
             pinned: false,
@@ -5819,13 +5826,26 @@ mod tests {
         state.project = Some(0);
         state.section = Section::Terminal;
         state.sidebar_width = Some(SIDEBAR_MIN_WIDTH);
-        state.add_session_for_test(0, project_path.clone(), Some(project_path));
+        state.add_session_for_test(0, terminal_dir.clone(), Some(project_path.clone()));
 
         let mut runtime =
             rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        let clipboard = rune::clipboard::memory();
+        runtime.use_clipboard(&clipboard);
+        let copy_path = |runtime: &mut rune::Runtime<State>| {
+            let ([x, y, w, h], _) = runtime.presented("topbar-path").expect("topbar-path");
+            runtime.pointer_down(x + w * 0.5, y + h * 0.5);
+            runtime.pointer_up(x + w * 0.5, y + h * 0.5);
+            runtime.frame(1.0 / 60.0);
+        };
         for _ in 0..5 {
             runtime.frame(1.0 / 60.0);
         }
+        copy_path(&mut runtime);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            terminal_dir.to_str()
+        );
 
         // The project navigation fits inside the titlebar.
         let ([top_x, top_y, top_w, top_h], _) = runtime.presented("topbar").expect("topbar");
@@ -5877,6 +5897,11 @@ mod tests {
         assert!(runtime.state.section == Section::History);
         assert!(runtime.presented("history").is_some());
         assert!(runtime.find("current-terminal-title").is_none());
+        copy_path(&mut runtime);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            project_path.to_str()
+        );
     }
 
     #[test]

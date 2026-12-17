@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use awok::APP_NAME;
 use rune::{Tx, Waker, WindowHandle, raw_window_handle::RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::UI::Shell::{
@@ -262,7 +263,7 @@ unsafe fn build_notify_data(hwnd: HWND, with_icon_and_tip: bool) -> NOTIFYICONDA
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_AWB_TRAY_EVENT;
         nid.hIcon = unsafe { tray_icon_handle(hwnd) };
-        let tip: Vec<u16> = "AWB".encode_utf16().collect();
+        let tip: Vec<u16> = APP_NAME.encode_utf16().collect();
         let len = tip.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..len].copy_from_slice(&tip[..len]);
     }
@@ -303,12 +304,11 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
         if menu.is_null() {
             return;
         }
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_SHOW_WINDOW,
-            windows_sys::w!("显示 AWB"),
-        );
+        let show_label: Vec<u16> = format!("显示 {APP_NAME}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        AppendMenuW(menu, MF_STRING, MENU_SHOW_WINDOW, show_label.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, MENU_QUIT_APP, windows_sys::w!("完全退出"));
 

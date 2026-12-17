@@ -277,7 +277,7 @@ impl HandoverTask {
 }
 
 fn ledger_root(project_root: &Path, cwd: &Path) -> PathBuf {
-    awb::project_context::project_root(cwd).unwrap_or_else(|_| project_root.to_owned())
+    awok::project_context::project_root(cwd).unwrap_or_else(|_| project_root.to_owned())
 }
 
 fn native_reply(project_root: &Path, cwd: &Path, nonce: &str) -> Option<String> {

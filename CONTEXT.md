@@ -1,6 +1,6 @@
-# AWB 工作台
+# AWok 工作台
 
-AWB 在同一项目中管理多个 Agent 会话。
+AWok 在同一项目中管理多个 Agent 会话。
 
 ## 术语
 

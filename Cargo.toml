@@ -1,9 +1,18 @@
 [package]
-name = "awb"
-version = "0.1.0"
+name = "awok"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.99.1"
 publish = false
+autobins = false
+
+[[bin]]
+name = "AWok"
+path = "src/main.rs"
+
+[[bin]]
+name = "AWok-cli"
+path = "src/bin/awok-cli.rs"
 
 [workspace]
 resolver = "3"

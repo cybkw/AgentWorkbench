@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use awb::project_context;
-use awb::prompt_trail::Inbox;
+use awok::prompt_trail::Inbox;
+use awok::{APP_NAME, project_context};
 use rune::{FileDialogOptions, Ime, Latest, TextEdit, Tx, Waker};
 
 use crate::agent_icons::AgentIcons;
@@ -750,7 +750,7 @@ impl State {
             return;
         }
         if self.catalog_path.is_none() {
-            self.notice = Some("请先修复项目列表存储，再重新打开 AWB。".into());
+            self.notice = Some(format!("请先修复项目列表存储，再重新打开 {APP_NAME}。"));
             return;
         }
         let options = FileDialogOptions {
@@ -1013,7 +1013,7 @@ impl State {
             return;
         }
         let Some(catalog_path) = self.catalog_path.clone() else {
-            self.notice = Some("请先修复项目列表存储，再重新打开 AWB。".into());
+            self.notice = Some(format!("请先修复项目列表存储，再重新打开 {APP_NAME}。"));
             return;
         };
         self.catalog_busy = true;
@@ -4221,7 +4221,7 @@ mod tests {
         assert_eq!(
             session.external_root.as_deref(),
             Some(other.canonicalize().unwrap().as_path())
-                .map(|p| awb::project_context::detect_project_root(p).unwrap())
+                .map(|p| awok::project_context::detect_project_root(p).unwrap())
                 .as_deref()
         );
 
@@ -4285,7 +4285,7 @@ mod tests {
 
         // Now session 2 cd's into a brand-new Git repo Gamma/src -> detects root Gamma, imports & migrates.
         let gamma_root =
-            awb::project_context::detect_project_root(&proj_c_sub).expect("gamma root");
+            awok::project_context::detect_project_root(&proj_c_sub).expect("gamma root");
         {
             let project = &mut state.catalog.projects[1];
             let session = state
@@ -4340,7 +4340,7 @@ mod tests {
         // Guard: if a session exits while async import is in flight, it is not migrated and stays exited.
         let proj_d = temp.join("Delta");
         std::fs::create_dir_all(&proj_d).unwrap();
-        let delta_root = awb::project_context::detect_project_root(&proj_d).expect("delta root");
+        let delta_root = awok::project_context::detect_project_root(&proj_d).expect("delta root");
         let s4 = state.add_session_for_test(0, delta_root.clone(), Some(delta_root));
         state.switch_session_to_external_project(s4, &mut tx);
         assert!(state.catalog_busy);
@@ -4434,7 +4434,7 @@ mod tests {
         ));
         let project = temp.join("proj");
         std::fs::create_dir_all(project.join(".codex")).unwrap();
-        let cli = temp.join("awb-cli.exe");
+        let cli = temp.join("AWok-cli.exe");
         std::fs::write(&cli, b"exe").unwrap();
 
         // Missing CLI reports error without touching project files.

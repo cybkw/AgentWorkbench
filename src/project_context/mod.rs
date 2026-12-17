@@ -27,7 +27,7 @@ fn resolve_root(cwd: &Path, automatic: bool) -> Result<PathBuf, String> {
 }
 
 fn not_enabled() -> String {
-    "project context is not enabled here; run awb-cli context enable --project <PATH>".into()
+    "project context is not enabled here; run AWok-cli context enable --project <PATH>".into()
 }
 
 fn find_root(cwd: &Path, automatic: bool) -> Result<Option<PathBuf>, String> {
