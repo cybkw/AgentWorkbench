@@ -135,7 +135,16 @@ fn capture_inner(
         }
         return antigravity::capture(&root, cwd, payload);
     }
-    journal::capture(&root, agent, payload)
+    let record = journal::capture(&root, agent, payload)?;
+    if let Some(record) = record.as_ref().filter(|record| record.role == "user") {
+        crate::prompt_trail::publish(
+            agent,
+            &record.session_id,
+            record.turn_id.as_deref().unwrap_or_default(),
+            &record.text,
+        );
+    }
+    Ok(record)
 }
 
 /// Keep the loaded context bounded; the durable original is never shortened.

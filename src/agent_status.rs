@@ -173,18 +173,54 @@ pub fn handover_composer_empty(agent: Agent, live_screen: &str) -> bool {
     let Some((&first, rest)) = lines[range].split_first() else {
         return false;
     };
-    let first = strip_edges(first);
-    let draft = match agent {
-        Agent::Codex => first.strip_prefix('›'),
-        Agent::Claude => first.strip_prefix('❯'),
-        Agent::Antigravity => first.strip_prefix('>'),
-        Agent::OpenCode => Some(first),
-        Agent::Kimi => first.strip_prefix(['>', '✨', '💫', '📋']),
-    };
-    let Some(draft) = draft.map(str::trim) else {
+    let Some(draft) = composer_first_line(agent, first) else {
         return false;
     };
-    let empty = draft.is_empty()
+    composer_placeholder(agent, draft)
+        && rest
+            .iter()
+            .copied()
+            .take_while(|line| !composer_footer(agent, line))
+            .all(|line| {
+                let line = strip_edges(line);
+                line.is_empty()
+                    || composer_divider(line)
+                    || (agent == Agent::OpenCode && has_any(&[line], &["Build ·", "Plan ·"]))
+            })
+}
+
+/// Read a draft from the current input box. Transcript lines and approval
+/// menus cannot stand in for an active composer.
+pub fn composer_title(agent: Agent, live_screen: &str) -> Option<String> {
+    if handover_composer_status(agent, live_screen) != Some(Status::Ready) {
+        return None;
+    }
+    let mut tail = [""; LIVE_LINE_LIMIT];
+    let lines = live_lines(live_screen, &mut tail);
+    let range = handover_composer_range(agent, lines)?;
+    let draft = composer_first_line(agent, lines.get(range.start)?)?;
+    if composer_placeholder(agent, draft)
+        || (agent == Agent::OpenCode && has_any(&[draft], &["Build ·", "Plan ·"]))
+    {
+        return None;
+    }
+    crate::projects::prompt_title(draft)
+}
+
+fn composer_first_line(agent: Agent, line: &str) -> Option<&str> {
+    let line = strip_edges(line);
+    match agent {
+        Agent::Codex => line.strip_prefix('›'),
+        Agent::Claude => line.strip_prefix('❯'),
+        Agent::Antigravity => line.strip_prefix('>'),
+        Agent::OpenCode => Some(line),
+        Agent::Kimi => line.strip_prefix(['>', '✨', '💫', '📋']),
+    }
+    .map(str::trim)
+}
+
+fn composer_placeholder(agent: Agent, draft: &str) -> bool {
+    draft.is_empty()
         || match agent {
             Agent::Codex => draft == "Ask Codex to do anything",
             Agent::Claude => draft.starts_with("Try \"") && draft.ends_with('"'),
@@ -203,18 +239,7 @@ pub fn handover_composer_empty(agent: Agent, live_screen: &str) -> bool {
                 })
             }
             Agent::Kimi => false,
-        };
-    empty
-        && rest
-            .iter()
-            .copied()
-            .take_while(|line| !composer_footer(agent, line))
-            .all(|line| {
-                let line = strip_edges(line);
-                line.is_empty()
-                    || composer_divider(line)
-                    || (agent == Agent::OpenCode && has_any(&[line], &["Build ·", "Plan ·"]))
-            })
+        }
 }
 
 fn composer_divider(line: &str) -> bool {
@@ -992,6 +1017,8 @@ mod tests {
             ),
         ] {
             assert!(handover_composer_has(agent, &ready, draft), "{agent:?}");
+            assert_eq!(composer_title(agent, &ready).as_deref(), Some(draft));
+            assert_ne!(composer_title(agent, &old_draft).as_deref(), Some(draft));
             assert!(
                 !handover_composer_has(agent, &old_draft, draft),
                 "{agent:?}"

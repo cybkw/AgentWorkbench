@@ -320,7 +320,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .sessions
                 .iter()
                 .find(|session| session.id == rename.id)?;
-            Some(terminal_rename_dialog(rename, session_agent(session)))
+            Some(terminal_rename_dialog(rename, session))
         }))
         .children(
             state
@@ -479,46 +479,47 @@ fn topbar(
 fn current_terminal_title(state: &State, session: &Session) -> El {
     let account = session.account();
     let agent = session_agent(session);
-    let title = match (agent, state.quota_label(session)) {
-        (Some(agent), Some(quota)) => row()
-            .gap(6.0)
-            .center_y()
-            .child(label(agent.label(), 12.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND))
-            .child(
-                row()
-                    .key("topbar-agent-quota")
-                    .gap(4.0)
-                    .center_y()
-                    .help(quota.help)
-                    .child(label(
-                        quota.short,
-                        11.5,
-                        TITLEBAR_TEXT_WEIGHT,
-                        if quota.week.is_some() {
-                            ACCENT_BRIGHT
-                        } else {
-                            MUTED
-                        },
-                    ))
-                    .children(
-                        quota
-                            .week
-                            .map(|week| label(week, 11.5, TITLEBAR_TEXT_WEIGHT, ACCOUNT_TONE)),
-                    ),
-            )
-            .child(label(
-                format!("· {}", session.id),
-                12.5,
-                TITLEBAR_TEXT_WEIGHT,
-                FOREGROUND,
-            )),
-        _ => label(
-            session_title(agent, session.id, None),
+    let name = session
+        .title()
+        .unwrap_or_else(|| agent.map_or("PowerShell", Agent::label));
+    let title = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            label(name, 12.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)
+                .min_w(0.0)
+                .max_w((state.window_width * 0.22).clamp(100.0, 260.0))
+                .truncate()
+                .help_when_truncated(name),
+        )
+        .children(state.quota_label(session).map(|quota| {
+            row()
+                .key("topbar-agent-quota")
+                .gap(4.0)
+                .center_y()
+                .help(quota.help)
+                .child(label(
+                    quota.short,
+                    11.5,
+                    TITLEBAR_TEXT_WEIGHT,
+                    if quota.week.is_some() {
+                        ACCENT_BRIGHT
+                    } else {
+                        MUTED
+                    },
+                ))
+                .children(
+                    quota
+                        .week
+                        .map(|week| label(week, 11.5, TITLEBAR_TEXT_WEIGHT, ACCOUNT_TONE)),
+                )
+        }))
+        .child(label(
+            format!("· {}", session.id),
             12.5,
             TITLEBAR_TEXT_WEIGHT,
             FOREGROUND,
-        ),
-    };
+        ));
     row()
         .key("current-terminal-title")
         .gap(8.0)
@@ -707,7 +708,8 @@ fn sidebar_group_header_before(
 struct ProjectAgent {
     id: u64,
     agent: Option<Agent>,
-    custom_name: Option<String>,
+    name: Option<String>,
+    can_rename: bool,
     status: Option<Status>,
     from: Option<u64>,
     generation: Option<u32>,
@@ -717,7 +719,7 @@ struct ProjectAgent {
 
 impl ProjectAgent {
     fn title(&self) -> String {
-        session_title(self.agent, self.id, self.custom_name.as_deref())
+        session_title(self.agent, self.id, self.name.as_deref())
     }
 }
 
@@ -1003,7 +1005,8 @@ fn sidebar(
         agents[session.project].push(ProjectAgent {
             id: session.id,
             agent: session_agent(session),
-            custom_name: session.custom_name.clone(),
+            name: session.title().map(str::to_owned),
+            can_rename: session.agent.is_some() || session.custom_name.is_some(),
             status: session_status(session),
             from: session.handover_from.filter(|_| delivered),
             generation: session.handover_generation.filter(|_| delivered),
@@ -1656,15 +1659,15 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
     let ProjectAgent {
         id,
         agent,
-        ref custom_name,
+        can_rename,
         status,
         from,
         generation,
         review_from,
         ref account,
+        ..
     } = *node;
     let name = node.title();
-    let can_rename = agent.is_some() || custom_name.is_some();
     let successors = branch
         .iter()
         .filter(|node| node.from == Some(id))
@@ -1970,7 +1973,7 @@ fn attention(state: &State, pending: usize, pending_index: usize, session: &Sess
     let project = state.catalog.projects[project_index].name();
     let title = format!("{pending} 项待人工确认");
     let queue_tag = format!("{}/{pending} →", pending_index + 1);
-    let name = session_title(session_agent(session), id, session.custom_name.as_deref());
+    let name = session_title(session_agent(session), id, session.title());
     let target = format!("{project} / {name}");
     row()
         .key("pending-session")
@@ -2306,11 +2309,7 @@ fn project_close_confirmation(state: &State, index: usize) -> El {
 fn terminal_close_popover(session: &Session) -> El {
     let title = format!(
         "关闭 {}？",
-        session_title(
-            session_agent(session),
-            session.id,
-            session.custom_name.as_deref()
-        )
+        session_title(session_agent(session), session.id, session.title())
     );
     let anchor = format!("close-terminal-{}", session.id);
     let dismiss = |state: &mut State, tx: &mut Tx| {
@@ -3254,9 +3253,13 @@ fn dialog_overlay(
         )
 }
 
-fn terminal_rename_dialog(rename: &TerminalRename, agent: Option<Agent>) -> El {
+fn terminal_rename_dialog(rename: &TerminalRename, session: &Session) -> El {
     let title = "重命名终端";
-    let default_name = session_title(agent, rename.id, None);
+    let default_name = session_title(
+        session_agent(session),
+        rename.id,
+        session.auto_name.as_deref(),
+    );
     let content = col()
         .child(label(title, 16.0, 640.0, FOREGROUND))
         .child(
@@ -4812,7 +4815,8 @@ mod tests {
         ProjectAgent {
             id,
             agent: Some(agent),
-            custom_name: None,
+            name: None,
+            can_rename: true,
             status: Some(status),
             from: None,
             generation: None,
@@ -4990,6 +4994,7 @@ mod tests {
         state.project = Some(0);
         let source = state.add_session_for_test(0, cwd.clone(), None);
         state.set_handover_agent_for_test(source, Agent::Codex, Status::Ready);
+        state.sessions[0].auto_name = Some("检查打包结果".into());
         let selected = state.add_session_for_test(0, cwd, None);
         state.set_handover_agent_for_test(selected, Agent::Claude, Status::Ready);
         state.select_session(selected, &mut Tx::default());
@@ -5066,6 +5071,7 @@ mod tests {
         key(&mut runtime, rune::Key::Enter);
         assert!(runtime.state.terminal_rename.is_none());
         assert!(runtime.state.sessions[0].custom_name.is_none());
+        assert_eq!(runtime.state.sessions[0].title(), Some("检查打包结果"));
     }
 
     fn handover_accounts_fixture(names: &[&str]) -> Vec<AgentAccount> {
@@ -6300,6 +6306,13 @@ mod tests {
         let mut tx = Tx::default();
         term_state.select_session(1, &mut tx);
         render_shot("rune-terminal-1240.png", term_state, (1240.0, 780.0));
+
+        let mut named_state = build_rich_state(Section::Terminal);
+        named_state.window_width = 800.0;
+        named_state.sessions[0].auto_name =
+            Some("验证自动会话命名在窄窗口中的省略效果，并保留会话编号、工作状态和右侧导航".into());
+        named_state.select_session(1, &mut tx);
+        render_shot("rune-session-title-800.png", named_state, (800.0, 560.0));
 
         // Additional visual verification shot covering reverse creation order, grouped chain,
         // and multi-branch handover rail links without overlapping intermediate cards.

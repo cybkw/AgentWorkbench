@@ -39,6 +39,66 @@ fn cli_exe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_AWok-cli"))
 }
 
+#[test]
+fn claude_prompt_hook_delivers_the_title_to_its_terminal() {
+    let project = TestDir::new("claude-title");
+    assert!(
+        Command::new(cli_exe())
+            .args(["context", "enable", "--project"])
+            .arg(&project.0)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let config: Value =
+        serde_json::from_slice(&fs::read(project.0.join(".claude/settings.local.json")).unwrap())
+            .unwrap();
+    let handler = &config["hooks"]["UserPromptSubmit"][0]["hooks"][0];
+    let (wake, events) = std::sync::mpsc::channel();
+    let inbox = Inbox::open(move || {
+        let _ = wake.send(());
+    })
+    .unwrap();
+    let endpoint = Endpoint::new(inbox.port()).unwrap();
+    let mut child = Command::new(handler["command"].as_str().unwrap())
+        .args(
+            handler["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap()),
+        )
+        .env(ENDPOINT_ENV, endpoint.environment_value())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "22222222-2222-2222-2222-222222222222",
+            "prompt_id": "p-1",
+            "cwd": project.0,
+            "prompt": "核对 Claude 会话命名",
+        }),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    let event = inbox.try_recv().unwrap();
+    assert_eq!(event.terminal, endpoint.token());
+    assert_eq!(event.agent, "claude");
+    assert_eq!(event.submission.text, "核对 Claude 会话命名");
+}
+
 fn run_encoded_powershell_hook(
     command: &str,
     stdin_json: &Value,

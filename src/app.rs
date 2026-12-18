@@ -25,7 +25,7 @@ use crate::launch::{
 };
 use crate::projects::{
     Catalog, ConversationMessages, HistorySnapshot, Project, canonical_compatible_path,
-    delete_conversation, load_history, normalized_path_len, same_path,
+    delete_conversation, load_history, normalized_path_len, prompt_title, same_path,
 };
 use crate::quota::{QuotaAccount, QuotaLabel, QuotaRefresh};
 use crate::terminal_links::{LinkTarget, resolve_local};
@@ -118,6 +118,7 @@ pub struct HistoryResume {
     project_path: PathBuf,
     cwd: PathBuf,
     session: ResumeSession,
+    title: String,
 }
 
 pub struct HistoryDeletion {
@@ -137,6 +138,8 @@ pub struct Session {
     pub project: usize,
     pub agent: Option<(Agent, Status)>,
     pub custom_name: Option<String>,
+    pub auto_name: Option<String>,
+    submitted_title: Option<(Agent, String)>,
     pub display: TerminalDisplay,
     pub process: Option<TerminalSession>,
     pub handover_from: Option<u64>,
@@ -166,6 +169,7 @@ struct TerminalUpdate {
     exited: bool,
     agent_changed: bool,
     commands_changed: bool,
+    title_changed: bool,
 }
 
 impl Session {
@@ -180,6 +184,21 @@ impl Session {
         self.codex_home
             .as_deref()
             .map(SessionAccount::from_codex_home)
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.custom_name.as_deref().or(self.auto_name.as_deref())
+    }
+
+    fn name_from_prompt(&mut self, prompt: &str) -> bool {
+        if self.auto_name.is_some()
+            || prompt.trim_start().starts_with('/')
+            || prompt.contains("<<<AWB_HANDOVER_BEGIN:")
+        {
+            return false;
+        }
+        self.auto_name = prompt_title(prompt);
+        self.auto_name.is_some()
     }
 
     fn quota_account(&self) -> Option<QuotaAccount> {
@@ -372,6 +391,17 @@ impl Session {
         if !update.exited && (processes_changed || (update.output && self.detected.is_some())) {
             update.agent_changed = self.observe_agent();
         }
+        if update.output
+            && let Some((agent, _)) = &self.submitted_title
+        {
+            let observed = self.handover_observed;
+            if self.detected != Some(*agent) || self.auto_name.is_some() {
+                self.submitted_title = None;
+            } else if matches!(observed, Some(Status::Working)) || self.handover_empty {
+                let (_, title) = self.submitted_title.take().unwrap();
+                update.title_changed = self.name_from_prompt(&title);
+            }
+        }
         if update.output || update.exited || processes_changed {
             update.commands_changed = self
                 .display
@@ -432,7 +462,7 @@ impl LauncherDiscovery {
 
 enum LaunchTarget {
     Shell,
-    Resume(ResumeSession),
+    Resume(ResumeSession, String),
     Agent {
         agent: Agent,
         codex_home: Option<PathBuf>,
@@ -450,6 +480,7 @@ struct PendingLaunch {
     project: usize,
     codex_home: Option<PathBuf>,
     handover: Option<SessionHandoverMeta>,
+    auto_name: Option<String>,
 }
 
 enum HandoverProgress {
@@ -919,6 +950,8 @@ impl State {
             project,
             agent: None,
             custom_name: None,
+            auto_name: None,
+            submitted_title: None,
             display: TerminalDisplay::new(80, 24),
             process: None,
             handover_from: None,
@@ -1312,6 +1345,7 @@ impl State {
             project_path: project.path.clone(),
             cwd: cwd.clone(),
             session: ResumeSession::from_history(&conversation.agent, &conversation.session_id)?,
+            title: conversation.title(),
         })
     }
 
@@ -1324,7 +1358,7 @@ impl State {
         self.start_terminal(
             index,
             resume.cwd,
-            LaunchTarget::Resume(resume.session),
+            LaunchTarget::Resume(resume.session, resume.title),
             None,
         );
     }
@@ -1529,9 +1563,15 @@ impl State {
         let wake = self.waker.clone();
         let prompt_port = self.prompt_inbox.as_ref().map(Inbox::port);
         let codex_home = match &target {
-            LaunchTarget::Resume(session) => session.fork_target().map(|(path, _)| path.to_owned()),
+            LaunchTarget::Resume(session, _) => {
+                session.fork_target().map(|(path, _)| path.to_owned())
+            }
             LaunchTarget::Agent { codex_home, .. } => codex_home.clone(),
             LaunchTarget::Shell => None,
+        };
+        let auto_name = match &target {
+            LaunchTarget::Resume(_, title) => Some(title.clone()),
+            _ => None,
         };
         if matches!(target, LaunchTarget::Shell)
             && self.starting_prepared_shell.is_none()
@@ -1552,6 +1592,7 @@ impl State {
                     project,
                     codex_home,
                     handover,
+                    auto_name,
                 },
             );
             self.focus_on_launch = Some(id);
@@ -1567,12 +1608,12 @@ impl State {
             .spawn(move || {
                 let direct = match &target {
                     LaunchTarget::Shell => None,
-                    LaunchTarget::Resume(session) => session.direct_command(),
+                    LaunchTarget::Resume(session, _) => session.direct_command(),
                     LaunchTarget::Agent { agent, .. } => agent_direct_command(*agent),
                 };
                 let launch = match target {
                     LaunchTarget::Shell => powershell(None),
-                    LaunchTarget::Resume(session) => powershell(Some(session)),
+                    LaunchTarget::Resume(session, _) => powershell(Some(session)),
                     LaunchTarget::Agent { agent, codex_home } => {
                         powershell_for_agent(agent, codex_home)
                     }
@@ -1622,6 +1663,7 @@ impl State {
                         project,
                         codex_home,
                         handover,
+                        auto_name,
                     },
                 );
                 self.focus_on_launch = Some(id);
@@ -1646,6 +1688,7 @@ impl State {
             project,
             codex_home,
             handover,
+            auto_name,
         }) = self.pending_launches.remove(&id)
         else {
             return;
@@ -1666,6 +1709,8 @@ impl State {
                     project,
                     agent: None,
                     custom_name: None,
+                    auto_name,
+                    submitted_title: None,
                     display: TerminalDisplay::new(size.0, size.1),
                     process: Some(process),
                     handover_from: None,
@@ -2525,6 +2570,11 @@ impl State {
                         target
                             .write_handover(job.target_agent, b"\r".to_vec())
                             .map_err(input_error)?;
+                        let title = prompt_title(&job.next_goal).map_or_else(
+                            || format!("读取{}", job.workflow.document_label()),
+                            |goal| format!("{} · {goal}", job.workflow.label()),
+                        );
+                        target.name_from_prompt(&title);
                         let id = target.id;
                         self.select_session(id, tx);
                         return Ok(HandoverProgress::Complete);
@@ -2851,18 +2901,33 @@ impl State {
         if session.display.showing_command_context() {
             return;
         }
-        let Some(process) = session.process.as_ref() else {
+        if session.process.is_none() {
             return;
-        };
+        }
         session.display.clear_selection();
-        let submitted = matches!(session.agent, Some((Agent::Codex, status)) if status != Status::Blocked)
-            && matches!(bytes.as_slice(), b"\r" | b"\n");
+        let enter = matches!(bytes.as_slice(), b"\r" | b"\n");
+        let agent = session
+            .agent
+            .filter(|(_, status)| matches!(status, Status::Ready | Status::Done))
+            .map(|(agent, _)| agent);
+        let submitted_title = if enter && session.auto_name.is_none() {
+            agent.and_then(|agent| {
+                agent_status::composer_title(agent, &session.display.live_screen())
+                    .map(|title| (agent, title))
+            })
+        } else {
+            None
+        };
+        let process = session.process.as_ref().expect("live terminal");
         if let Err(error) = process.write(bytes) {
             self.notice = Some(format!("终端输入失败：{error}"));
         } else {
             session.manual_input = session.manual_input.wrapping_add(1);
             session.handover_empty = false;
-            if submitted {
+            session.submitted_title = submitted_title;
+            if enter
+                && matches!(session.agent, Some((Agent::Codex, status)) if status != Status::Blocked)
+            {
                 session.display.note_codex_submit();
             }
         }
@@ -3171,9 +3236,12 @@ impl State {
                     .and_then(TerminalSession::prompt_token)
                     == Some(event.terminal)
             }) {
-                changed |= session
-                    .display
-                    .record_antigravity_submission(event.submission);
+                changed |= session.name_from_prompt(&event.submission.text);
+                if event.agent == Agent::Antigravity.history_key() {
+                    changed |= session
+                        .display
+                        .record_antigravity_submission(event.submission);
+                }
             }
         }
         tx.wake_after(Duration::from_millis(1));
@@ -3221,8 +3289,9 @@ impl State {
             }
             let update = session.drain_terminal(&mut remaining, deadline);
             needs_poll |= session.pty_pending;
-            changed |=
-                update.agent_changed || (update.commands_changed && visible == Some(session.id));
+            changed |= update.title_changed
+                || update.agent_changed
+                || (update.commands_changed && visible == Some(session.id));
             if update.output {
                 if session.handover_from.is_some() && session.agent.is_none() {
                     session.handover_launch_failed =
@@ -3269,6 +3338,20 @@ impl State {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn automatic_name_is_set_even_when_a_manual_name_is_active() {
+        let mut state = State::open();
+        state.add_session_for_test(0, PathBuf::new(), None);
+        let session = &mut state.sessions[0];
+        session.custom_name = Some("手动命名".into());
+        assert!(!session.name_from_prompt("/status"));
+        assert!(session.name_from_prompt("  修复中文标题 🚀\n补充细节"));
+        assert!(!session.name_from_prompt("后续请求"));
+        assert_eq!(session.title(), Some("手动命名"));
+        session.custom_name = None;
+        assert_eq!(session.title(), Some("修复中文标题 🚀"));
+    }
 
     #[test]
     fn terminal_poll_yields_under_load_and_reaches_every_session() {
@@ -3772,6 +3855,7 @@ mod tests {
                 project: 0,
                 codex_home: None,
                 handover: None,
+                auto_name: None,
             },
         );
         state.focus_on_launch = Some(target);
@@ -3952,6 +4036,8 @@ mod tests {
                 project: 0,
                 agent: None,
                 custom_name: None,
+                auto_name: None,
+                submitted_title: None,
                 display: TerminalDisplay::new(80, 24),
                 process: None,
                 handover_from: None,
@@ -4009,6 +4095,8 @@ mod tests {
                 project: 0,
                 agent: None,
                 custom_name: None,
+                auto_name: None,
+                submitted_title: None,
                 display: TerminalDisplay::new(80, 24),
                 process: None,
                 handover_from: None,
@@ -4172,6 +4260,8 @@ mod tests {
             project: 0,
             agent: None,
             custom_name: None,
+            auto_name: None,
+            submitted_title: None,
             display: TerminalDisplay::new(80, 24),
             process: None,
             handover_from: None,
@@ -4384,6 +4474,7 @@ mod tests {
                         project,
                         codex_home: None,
                         handover: None,
+                        auto_name: None,
                     },
                 )
             })

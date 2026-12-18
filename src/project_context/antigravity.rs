@@ -120,7 +120,7 @@ pub(super) fn capture(
     };
 
     let turn = user.id();
-    crate::prompt_trail::publish(session, &turn, prompt);
+    crate::prompt_trail::publish("agy", session, &turn, prompt);
     let captured = journal::capture(
         root,
         "agy",

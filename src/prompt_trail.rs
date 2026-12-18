@@ -71,6 +71,7 @@ pub struct Submission {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Event {
     pub terminal: [u8; 16],
+    pub agent: String,
     pub submission: Submission,
 }
 
@@ -142,7 +143,7 @@ fn receive(stream: TcpStream) -> io::Result<Event> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub(crate) fn publish(conversation: &str, turn: &str, text: &str) {
+pub(crate) fn publish(agent: &str, conversation: &str, turn: &str, text: &str) {
     let Some(endpoint) = std::env::var(ENDPOINT_ENV)
         .ok()
         .as_deref()
@@ -154,6 +155,7 @@ pub(crate) fn publish(conversation: &str, turn: &str, text: &str) {
     let end = text.floor_char_boundary(text.len().min(TEXT_LIMIT));
     let event = Event {
         terminal: endpoint.token,
+        agent: agent.to_owned(),
         submission: Submission {
             conversation: conversation.to_owned(),
             turn: turn.to_owned(),
