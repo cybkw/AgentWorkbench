@@ -103,12 +103,6 @@ const LAUNCHER_PETAL_SPRINGS: SpringPair =
     SpringPair::new(Spring::new(0.36, 0.66), Spring::new(0.18, 0.94));
 const LAUNCHER_LEAVE_DELAY: Duration = Duration::from_millis(120);
 
-static SPINNER_ARC: Icon = Icon {
-    name: "agent-task-spinner-arc",
-    view: 16.0,
-    body: r#"<path d="M8 1.6 A6.4 6.4 0 0 1 13.54 11.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
 static PROJECT_DISCLOSURE_CHEVRON: Icon = Icon {
     name: "project-disclosure-chevron",
     view: 16.0,
@@ -1951,20 +1945,59 @@ fn agent_indicator(status: Status) -> El {
         .key("task-blocked")
         .size(9.0, 9.0)
         .a11y_hidden(),
-        Status::Working => el()
-            .key("task-working")
-            .size(11.0, 11.0)
-            .radius(5.5)
-            .border(1.2, color_alpha(WORKING, 0.28))
-            .a11y_hidden()
-            .child(
-                icon(&SPINNER_ARC, 11.0)
-                    .key("spinner-arc")
-                    .absolute(0.0, 0.0)
-                    .color(color(WORKING))
-                    .looping(LoopSpec::rotation(0.85)),
-            ),
+        Status::Working => working_indicator(),
     }
+}
+
+fn working_indicator() -> El {
+    const PERIOD: f32 = 1.6;
+    const CENTER: &[(f32, f32)] = &[(0.0, 0.64), (0.5, 1.0), (1.0, 0.64)];
+    // Corners flash briefly, while the adjacent edges linger to form a new cluster.
+    const CORNER: &[(f32, f32)] = &[(0.0, 1.0), (0.11, 0.04), (0.89, 0.04), (1.0, 1.0)];
+    const EDGE: &[(f32, f32)] = &[
+        (0.0, 1.0),
+        (0.15, 0.92),
+        (0.25, 0.72),
+        (0.35, 0.04),
+        (0.65, 0.04),
+        (0.75, 0.72),
+        (0.85, 0.92),
+        (1.0, 1.0),
+    ];
+    const PHASES: [[u8; 3]; 3] = [[0, 1, 2], [7, 8, 3], [6, 5, 4]];
+    let mut grid = el().key("task-working").size(11.0, 11.0).a11y_hidden();
+    for (row, phases) in PHASES.iter().enumerate() {
+        for (col, &step) in phases.iter().enumerate() {
+            let (x, y) = (col as f32 * 4.0, row as f32 * 4.0);
+            let (period, stops, still) = match step {
+                8 => (PERIOD / 4.0, CENTER, 1.0),
+                0 | 2 | 4 | 6 => (PERIOD, CORNER, 0.04),
+                _ => (PERIOD, EDGE, 0.85),
+            };
+            // A one-pixel core stays visible as the outer square fades back into it.
+            grid = grid
+                .child(
+                    el().absolute(x + 1.0, y + 1.0)
+                        .size(1.0, 1.0)
+                        .fill(color_alpha(WORKING, 0.32))
+                        .a11y_hidden(),
+                )
+                .child(
+                    el().absolute(x, y)
+                        .size(3.0, 3.0)
+                        .fill(color(WORKING))
+                        .cycle(rune::Cycle {
+                            period,
+                            phase: step as f32 / 8.0,
+                            stops,
+                            still,
+                            fps: 24.0,
+                        })
+                        .a11y_hidden(),
+                );
+        }
+    }
+    grid
 }
 
 fn attention(state: &State, pending: usize, pending_index: usize, session: &Session) -> El {
@@ -4811,6 +4844,36 @@ fn history_agent(id: &str) -> (&str, Option<Agent>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn working_pixels_keep_layout_and_respect_reduced_motion() {
+        let mut runtime = rune::Runtime::new(
+            false,
+            |reduced, cx| {
+                cx.reduced_motion(*reduced);
+                el().center().child(agent_indicator(Status::Working))
+            },
+            (21.0, 21.0),
+            rune::Env::new(true, 1.0),
+        );
+        let pose = |rt: &mut rune::Runtime<bool>| {
+            rt.frame(0.2);
+            let (rect, _) = rt.presented("task-working").unwrap();
+            assert_eq!(rect, [5.0, 5.0, 11.0, 11.0]);
+            let pixels: Vec<_> = rt
+                .instances
+                .iter()
+                .filter(|p| p.rect[2..] == [3.0, 3.0])
+                .map(|p| p.fill[3] > 0.5)
+                .collect();
+            assert_eq!(pixels.len(), 9);
+            assert!(pixels.contains(&true) && pixels.contains(&false));
+            pixels
+        };
+        assert_ne!(pose(&mut runtime), pose(&mut runtime));
+        runtime.update(|reduced, _| *reduced = true);
+        assert_eq!(pose(&mut runtime), pose(&mut runtime));
+    }
+
     fn project_agent(id: u64, agent: Agent, status: Status) -> ProjectAgent {
         ProjectAgent {
             id,
@@ -6258,7 +6321,7 @@ mod tests {
                         "已更新 DESIGN.md、src/ui.rs 与 src/terminal_view.rs。\r\n",
                         "\x1b[32m✓ 126 tests passed; 0 failed\x1b[0m\r\n\r\n",
                         "\x1b[2m›\x1b[22m 验证紧凑顶栏高度与暗面微折射玻璃胶囊\r\n",
-                        "\x1b[34m• 执行态旋转环与焦点冷青彻底分离\x1b[0m\r\n",
+                        "\x1b[34m• 执行态像素方块与焦点冷青彻底分离\x1b[0m\r\n",
                     )
                     .as_bytes(),
                 );
