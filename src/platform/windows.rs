@@ -97,35 +97,8 @@ pub(crate) fn open_local_path(path: &Path) -> io::Result<()> {
     let path = crate::projects::canonical_compatible_path(path);
     let extension = path.extension().map(|ext| ext.to_ascii_lowercase());
     let extension = extension.as_deref().and_then(|ext| ext.to_str());
-    if path.metadata()?.is_file() {
-        if matches!(
-            extension,
-            Some(
-                "appinstaller"
-                    | "application"
-                    | "appref-ms"
-                    | "com"
-                    | "cpl"
-                    | "dll"
-                    | "exe"
-                    | "jar"
-                    | "lnk"
-                    | "msc"
-                    | "msi"
-                    | "msp"
-                    | "mst"
-                    | "pif"
-                    | "scr"
-                    | "url"
-                    | "website"
-            )
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "此路径指向程序、安装包或快捷方式",
-            ));
-        }
-        if matches!(
+    if path.metadata()?.is_file()
+        && matches!(
             extension,
             Some(
                 "ahk"
@@ -154,9 +127,9 @@ pub(crate) fn open_local_path(path: &Path) -> io::Result<()> {
                     | "wsf"
                     | "wsh"
             )
-        ) {
-            return open_as_text(&path);
-        }
+        )
+    {
+        return open_as_text(&path);
     }
 
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -393,5 +366,21 @@ unsafe extern "system" fn subclass(
             RemoveWindowSubclass(hwnd, Some(subclass), id);
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_executable_path_from_terminal() {
+        let system_root = std::env::var("SystemRoot").unwrap();
+        // where.exe exits immediately when launched without arguments.
+        let path = format!("{system_root}/System32/where.exe").replace('\\', "/");
+        let resolved =
+            crate::terminal_links::resolve_local(Path::new(&path), Path::new("."), None).unwrap();
+
+        open_local_path(&resolved).unwrap();
     }
 }

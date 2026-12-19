@@ -1794,8 +1794,8 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
                                     label(
                                         name.clone(),
                                         12.5,
-                                        if selected { 600.0 } else { 480.0 },
-                                        if selected { FOREGROUND } else { SECONDARY },
+                                        480.0,
+                                        if selected { ACCENT_BRIGHT } else { SECONDARY },
                                     )
                                     .grow(1.0)
                                     .min_w(0.0)
