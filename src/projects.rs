@@ -505,6 +505,72 @@ pub struct HistorySnapshot {
     pub limited: bool,
 }
 
+/// Use the same offsets and native fallback as the detail view. The worker
+/// keeps only the matching indices, never an additional cache of transcripts.
+pub struct SearchDocument {
+    agent: String,
+    session_id: String,
+    title: String,
+    source: Option<ConversationSource>,
+    inline: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct HistoryMatches {
+    pub indices: HashSet<usize>,
+    pub unreadable: usize,
+}
+
+impl HistorySnapshot {
+    pub fn search_documents(&self) -> Arc<[SearchDocument]> {
+        self.conversations
+            .iter()
+            .map(|conv| SearchDocument {
+                agent: conv.agent.clone(),
+                session_id: conv.session_id.clone(),
+                title: conv.title(),
+                source: conv.body.as_ref().map(|body| body.source.clone()),
+                inline: if conv.body.is_none() {
+                    conv.messages
+                        .iter()
+                        .map(|message| message.text.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect()
+    }
+}
+
+pub fn search_history(
+    documents: &[SearchDocument],
+    query: &str,
+    cancelled: impl Fn() -> bool,
+) -> Option<HistoryMatches> {
+    let mut hits = HistoryMatches::default();
+    let needle = query.to_lowercase();
+    let matches = |s: &str| s.contains(&needle) || s.to_lowercase().contains(&needle);
+    for (index, doc) in documents.iter().enumerate() {
+        if cancelled() {
+            return None;
+        }
+        if matches(&doc.title) || matches(&doc.session_id) || doc.inline.iter().any(|s| matches(s))
+        {
+            hits.indices.insert(index);
+        } else if let Some(source) = &doc.source {
+            match source.clone().read(&doc.agent, &doc.session_id) {
+                Ok(contents) if contents.messages.iter().any(|m| matches(&m.text)) => {
+                    hits.indices.insert(index);
+                }
+                Err(_) => hits.unreadable += 1,
+                _ => {}
+            }
+        }
+    }
+    Some(hits)
+}
+
 #[derive(Default)]
 struct GroupedConversation {
     messages: Vec<LedgerMessage>,
@@ -1319,6 +1385,35 @@ mod tests {
             writer.unlock().unwrap();
             assert_eq!(read.join().unwrap().conversations[0].title(), "完成");
         });
+    }
+
+    #[test]
+    fn history_search_reads_lazy_bodies_without_materializing_the_snapshot() {
+        let temp = TestDirectory::new();
+        let project = temp.project("search");
+        let records = [
+            record(1, "codex", "c1", "user", "第一个标题"),
+            record(2, "codex", "c1", "assistant", "具体结果 Delta"),
+            record(3, "claude", "c2", "user", "第二个标题"),
+        ]
+        .join("\n");
+        write_history(&project, records);
+        let snapshot = load_history_with_agy_root(&project, None, None).unwrap();
+        let docs = snapshot.search_documents();
+        for (term, idx) in [("DELTA", 1), ("标题", 0), ("c2", 0), ("具体结果", 1)] {
+            let hits = search_history(&docs, term, || false).unwrap();
+            assert_eq!(hits.unreadable, 0);
+            assert!(hits.indices.contains(&idx));
+            assert_eq!(hits.indices.len(), if term == "标题" { 2 } else { 1 });
+        }
+        assert!(
+            search_history(&docs, "no-match", || false)
+                .unwrap()
+                .indices
+                .is_empty()
+        );
+        assert!(search_history(&docs, "标题", || true).is_none());
+        assert!(snapshot.conversations.iter().all(|c| !c.messages_loaded()));
     }
 
     #[test]

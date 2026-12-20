@@ -12,15 +12,15 @@ use rune::{
 
 use crate::agent_status::{Agent, Status};
 use crate::app::{
-    CloseTarget, ExternalProjectTarget, History, LauncherHover, RecordingStatus, Section, Session,
-    State, TerminalLauncher, TerminalRename,
+    CloseTarget, ExternalProjectTarget, HISTORY_PAGE, History, LauncherHover, RecordingStatus,
+    Section, Session, State, TerminalLauncher, TerminalRename,
 };
 use crate::handover::{
     HandoverDialog, HandoverDocViewer, HandoverFallback, SessionWorkflow, same_codex_home,
 };
 use crate::launch::{AgentAccount, SessionAccount};
 use crate::projects::{Conversation, HistorySnapshot, Message, Project};
-use crate::terminal_view::terminal_view_with_outline;
+use crate::terminal_view::{TrailLayout, terminal_view_with_trail_layout};
 use awok::APP_NAME;
 
 const CANVAS: u32 = 0x07080a;
@@ -50,14 +50,13 @@ const CONFIRM_LINE: u32 = 0x6f5133;
 const ACCOUNT_TONE: u32 = 0xd2a8e8;
 const ACCOUNT_BG: u32 = 0x261d2e;
 const MODAL_BG: u32 = 0x13151b;
-const HISTORY_PAGE: usize = 30;
 const MESSAGE_PAGE: usize = 20;
 const MESSAGE_PREVIEW_BYTES: usize = 2 * 1024;
 const MESSAGE_DETAIL_BYTES: usize = 8 * 1024;
 pub const TITLEBAR_HEIGHT: f32 = 42.0;
 const TITLEBAR_TEXT_WEIGHT: f32 = 400.0;
-const TERMINAL_TAB_WIDTH: f32 = 76.0;
-const HISTORY_TAB_WIDTH: f32 = 96.0;
+const TERMINAL_TAB_WIDTH: f32 = 90.0;
+const HISTORY_TAB_WIDTH: f32 = 112.0;
 const SECTION_SWITCH_GAP: f32 = 2.0;
 const SECTION_SWITCH_PAD: f32 = 3.0;
 const SECTION_SWITCH_WIDTH: f32 =
@@ -66,8 +65,13 @@ const TOPBAR_PULSE_PERIOD_SECS: f64 = 2.8;
 const TOPBAR_PULSE_LENGTH: f32 = 56.0;
 const SIDEBAR_MIN_WIDTH: f32 = 236.0;
 const SIDEBAR_MAX_WIDTH: f32 = 600.0;
+const SIDEBAR_RAIL_WIDTH: f32 = 58.0;
+const SIDEBAR_COMPACT_STATUS_WIDTH: f32 = 228.0;
 const WORKSPACE_MIN_WIDTH: f32 = 440.0;
 const DIVIDER_WIDTH: f32 = 5.0;
+const WATCH_INLINE_MIN: f32 = 836.0;
+const PARALLEL_WATCH_GAP: f32 = 8.0;
+const TRAIL_SIDE_MIN_WORKSPACE: f32 = 1060.0;
 const GROUP_HEADER_HEIGHT: f32 = 22.0;
 const GROUP_SECTION_GAP: f32 = 8.0;
 const PROJECT_ROW_HEIGHT: f32 = 40.0;
@@ -102,6 +106,12 @@ const LAUNCHER_WHEEL_SPRINGS: SpringPair =
 const LAUNCHER_PETAL_SPRINGS: SpringPair =
     SpringPair::new(Spring::new(0.36, 0.66), Spring::new(0.18, 0.94));
 const LAUNCHER_LEAVE_DELAY: Duration = Duration::from_millis(120);
+
+static SETTINGS: Icon = Icon {
+    name: "workbench-settings",
+    view: 24.0,
+    body: r#"<path d="M10.4 2 H13.6 L14.3 4.5 L15.7 5.1 L18 3.8 L20.2 6 L18.9 8.3 L19.5 9.7 L22 10.4 V13.6 L19.5 14.3 L18.9 15.7 L20.2 18 L18 20.2 L15.7 18.9 L14.3 19.5 L13.6 22 H10.4 L9.7 19.5 L8.3 18.9 L6 20.2 L3.8 18 L5.1 15.7 L4.5 14.3 L2 13.6 V10.4 L4.5 9.7 L5.1 8.3 L3.8 6 L6 3.8 L8.3 5.1 L9.7 4.5 Z M15.4 12 A3.4 3.4 0 1 1 8.6 12 A3.4 3.4 0 1 1 15.4 12 Z" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"/>"#,
+};
 
 static PROJECT_DISCLOSURE_CHEVRON: Icon = Icon {
     name: "project-disclosure-chevron",
@@ -145,6 +155,60 @@ static LAUNCHER_BACK_ICON: Icon = Icon {
     body: r#"<path d="M9.5 3.75 L5.25 8 L9.5 12.25 M6.0 8 H12.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+static PANEL_LEFT_CLOSE_ICON: Icon = Icon {
+    name: "panel-left-close",
+    view: 20.0,
+    body: r#"<rect x="2.5" y="3.25" width="15" height="13.5" rx="2.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7.5 3.5 V16.5 M13.75 7.5 L11.25 10 L13.75 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static PANEL_LEFT_OPEN_ICON: Icon = Icon {
+    name: "panel-left-open",
+    view: 20.0,
+    body: r#"<rect x="2.5" y="3.25" width="15" height="13.5" rx="2.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7.5 3.5 V16.5 M11.5 7.5 L14 10 L11.5 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static PENDING_INBOX_ICON: Icon = Icon {
+    name: "pending-inbox",
+    view: 20.0,
+    body: r#"<path d="M3.25 11.25 L5.2 4.75 A1.5 1.5 0 0 1 6.64 3.75 H13.36 A1.5 1.5 0 0 1 14.8 4.75 L16.75 11.25 V14.75 A1.5 1.5 0 0 1 15.25 16.25 H4.75 A1.5 1.5 0 0 1 3.25 14.75 Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M3.5 11.25 H7.2 L8.3 13 H11.7 L12.8 11.25 H16.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static PARALLEL_WATCH_ICON: Icon = Icon {
+    name: "parallel-watch",
+    view: 20.0,
+    body: r#"<rect x="2.5" y="3.25" width="15" height="13.5" rx="2.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M11.5 3.5 V16.5 M11.5 10 H17.25" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+static ARROW_RIGHT_ICON: Icon = Icon {
+    name: "arrow-right",
+    view: 16.0,
+    body: r#"<path d="M3.5 8 H12.25 M8.75 4.5 L12.25 8 L8.75 11.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static LOCATE_ICON: Icon = Icon {
+    name: "locate-session",
+    view: 20.0,
+    body: r#"<path d="M3 7V4Q3 3 4 3H7 M13 3H16Q17 3 17 4V7 M3 13V16Q3 17 4 17H7 M13 17H16Q17 17 17 16V13 M12 12L14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="9.5" cy="9.5" r="3" stroke="currentColor" stroke-width="1.5" fill="none"/>"#,
+};
+
+static MESSAGES_ICON: Icon = Icon {
+    name: "history-messages",
+    view: 20.0,
+    body: r#"<path d="M2 4Q2 2 4 2H11Q13 2 13 4V9Q13 11 11 11H6L2 14Z M16 7Q18 7 18 9V18L14 15H9Q7 15 7 13" stroke="currentColor" fill="none" stroke-linejoin="round" stroke-width="1.5"/>"#,
+};
+
+static TRAIL_ICON: Icon = Icon {
+    name: "prompt-trail",
+    view: 20.0,
+    body: r#"<path d="M3 3V15Q3 16 4 16H7M3 9H7M10 9H17M10 16H17M7 3H17" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+static COPY_ICON: Icon = Icon {
+    name: "copy-action",
+    view: 20.0,
+    body: r#"<rect x="7" y="7" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4 13Q2.5 13 2.5 11.5V4Q2.5 2.5 4 2.5H11.5Q13 2.5 13 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
 fn color(hex: u32) -> Color {
     color_alpha(hex, 1.0)
 }
@@ -180,6 +244,17 @@ fn button(
     active: bool,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let weight = if active { 560.0 } else { 460.0 };
+    button_with_weight(key, title, active, weight, action)
+}
+
+fn button_with_weight(
+    key: impl Into<String>,
+    title: &str,
+    active: bool,
+    weight: f32,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
     let base = row()
         .key(key)
         .role("button")
@@ -204,7 +279,7 @@ fn button(
         .child(label(
             title,
             12.0,
-            if active { 560.0 } else { 460.0 },
+            weight,
             if active { ACCENT_BRIGHT } else { SECONDARY },
         ))
         .on_press_tx(action)
@@ -234,12 +309,26 @@ fn count_chip(count: impl Into<String>, active: bool, weight: f32) -> El {
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(color(SECONDARY));
+    let current = state
+        .selected_session()
+        .filter(|_| state.section == Section::Terminal);
     let maximum = (state.window_width - WORKSPACE_MIN_WIDTH - DIVIDER_WIDTH)
         .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
     let width = state
         .sidebar_width
-        .unwrap_or((state.window_width * 0.23).clamp(256.0, 320.0))
+        .unwrap_or(if state.window_width < 1010.0 {
+            SIDEBAR_MIN_WIDTH
+        } else {
+            268.0
+        })
         .clamp(SIDEBAR_MIN_WIDTH, maximum);
+    let sidebar_effective = if state.sidebar_collapsed {
+        SIDEBAR_RAIL_WIDTH
+    } else {
+        width + DIVIDER_WIDTH
+    };
+    let workspace_pad = 16.0;
+    let workspace_avail = (state.window_width - sidebar_effective - workspace_pad).max(0.0);
     let mut counts = [0; 3];
     let mut waiting = Vec::new();
     for session in state.sessions.iter().rev().filter(|s| s.process.is_some()) {
@@ -253,38 +342,118 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             _ => {}
         }
     }
-    let current = state
-        .selected_session()
-        .filter(|_| state.section == Section::Terminal);
     let next = state
         .pending_session_reveal
         .or_else(|| current.map(|session| session.id))
         .and_then(|id| waiting.iter().position(|session| session.id == id))
         .map_or(0, |index| (index + 1) % waiting.len());
     let blocked = waiting.get(next).copied();
+    let main_row = if state.sidebar_collapsed {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(sidebar_rail(state, counts[0]))
+            .child(workspace(state, workspace_avail))
+    } else {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(sidebar(state, width, counts[0], next, blocked, &waiting))
+            .child(sidebar_divider(width, maximum))
+            .child(workspace(state, workspace_avail))
+    };
     col()
         .key("workbench")
+        .on_key(|s: &mut State, event, tx| {
+            if event.mods.ctrl && !event.mods.alt && event.is_command('k') {
+                s.sidebar_collapsed = false;
+                tx.focus_when_shown("project-search", true);
+                tx.instant();
+                return true;
+            }
+            false
+        })
         .w_full()
         .h_full()
         .fill(color(INK))
         .on_layout(|state: &mut State, [_, _, width, _]| state.window_width = width)
         .child(topbar(state, current, counts[1] > 0, cx.chrome_insets()))
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(sidebar(state, width, counts[0], next, blocked))
-                .child(sidebar_divider(width, maximum))
-                .child(workspace(state)),
-        )
+        .child(main_row)
         .child(statusbar(state, counts, blocked))
+        .children(state.resume_dialog.as_ref().map(|resume| {
+            let dismiss = |s: &mut State, tx: &mut Tx| {
+                s.resume_dialog = None;
+                tx.focus_when_shown("resume-history", false);
+                tx.instant();
+            };
+            let cwd = resume.cwd.display().to_string();
+            dialog_overlay(
+                "history-resume",
+                "续接历史会话",
+                460.0,
+                dismiss,
+                col()
+                    .child(label("续接历史会话", 16.0, 650.0, FOREGROUND))
+                    .child(label(
+                        format!(
+                            "将在新终端中启动 {}，保留已有终端。",
+                            history_agent(&resume.agent).0
+                        ),
+                        12.5,
+                        430.0,
+                        SECONDARY,
+                    ))
+                    .child(
+                        col()
+                            .padding(12.0)
+                            .radius(8.0)
+                            .fill(color(CANVAS))
+                            .gap(6.0)
+                            .child(
+                                label(&resume.title, 13.0, 550.0, FOREGROUND)
+                                    .w_full()
+                                    .truncate()
+                                    .help_when_truncated(resume.title.clone()),
+                            )
+                            .child(path_label(cwd).w_full())
+                            .child(
+                                text(resume.session_id.clone())
+                                    .font(TextStyle::new(11.5, 400.0).mono())
+                                    .color(color(MUTED)),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .gap(8.0)
+                            .child(button("cancel-resume", "取消", false, dismiss).autofocus())
+                            .child(button(
+                                "confirm-resume",
+                                "在新终端续接",
+                                true,
+                                |s, tx| {
+                                    if let Some(resume) = s.resume_dialog.take() {
+                                        s.resume_history(resume, tx)
+                                    }
+                                },
+                            )),
+                    ),
+            )
+        }))
+        .children(
+            state
+                .pending_queue_open
+                .then(|| pending_queue_dialog(state, &waiting)),
+        )
         .children(match state.closing {
             Some(CloseTarget::Terminal(id)) => state
                 .sessions
                 .iter()
                 .find(|session| session.id == id)
-                .map(terminal_close_popover),
+                .map(|session| terminal_close_popover(session, state.sidebar_collapsed)),
             _ => None,
         })
         .children(state.history_deletion.as_ref().map(|deletion| {
@@ -328,6 +497,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .as_ref()
                 .map(|launcher| terminal_launcher_overlay(state, launcher)),
         )
+        .children(state.settings_open.then(|| settings_dialog(state)))
         .children(
             state
                 .quit_dialog
@@ -381,7 +551,7 @@ fn topbar(
     };
     let left = match project_info {
         Some((name, directory)) => {
-            let title = format!("{APP_NAME}· {name}");
+            let title = format!("{APP_NAME} / {name}");
             let copy_dir = directory.clone();
             row()
                 .min_w(0.0)
@@ -415,7 +585,13 @@ fn topbar(
                         .center_y()
                         .radius(5.0)
                         .hover(color_alpha(0xffffff, 0.04))
-                        .child(path_label(directory))
+                        .gap(6.0)
+                        .children(
+                            (state.window_width >= 1010.0)
+                                .then(|| path_label(directory.clone()).shrink()),
+                        )
+                        .child(icon(&COPY_ICON, 13.0).color(color(MUTED)).a11y_hidden())
+                        .help(format!("复制工作目录 · {directory}"))
                         .on_press_tx(move |_: &mut State, tx| tx.copy(copy_dir.clone())),
                 )
         }
@@ -552,61 +728,67 @@ fn topbar_pulse(leftward: bool) -> El {
     let direction = if leftward { -1.0 } else { 1.0 };
     let angle = direction * FRAC_PI_2;
     let (left_edge, right_edge) = if leftward { (80.0, 12.0) } else { (12.0, 80.0) };
-    let (left, right) = if leftward {
-        (Some(0.0), None)
+    let (left, right, keys) = if leftward {
+        (
+            Some(0.0),
+            None,
+            ["topbar-pulse-left", "topbar-pulse-left-2"],
+        )
     } else {
-        (None, Some(0.0))
+        (
+            None,
+            Some(0.0),
+            ["topbar-pulse-right", "topbar-pulse-right-2"],
+        )
     };
+    // Start at the center and overshoot so the tail clears the outer edge before wrapping.
+    let slide = LoopSpec::slide(
+        TOPBAR_PULSE_PERIOD_SECS,
+        [-direction, 0.0],
+        [0.15 * direction, 0.0],
+    )
+    .easing(Easing::LINEAR);
     el().w_frac(0.5)
         .h_full()
         .clip_fade(left_edge, 0.0, right_edge, 0.0)
-        .child(
-            // Sliding by the half-width starts at the center. Overshoot lets the tail clear
-            // the outer edge before the next pulse starts.
-            el().w_full()
+        .children(keys.into_iter().enumerate().map(|(index, key)| {
+            el().absolute(0.0, 0.0)
+                .w_full()
                 .h_full()
-                .looping(
-                    LoopSpec::slide(
-                        TOPBAR_PULSE_PERIOD_SECS,
-                        [-direction, 0.0],
-                        [0.15 * direction, 0.0],
-                    )
-                    .easing(Easing::LINEAR),
-                )
+                .looping(LoopSpec {
+                    delay: index as f64 * slide.period / keys.len() as f64,
+                    ..slide
+                })
                 .child(
-                    el().key(if leftward {
-                        "topbar-pulse-left"
-                    } else {
-                        "topbar-pulse-right"
-                    })
-                    .pin(left, None, right, Some(0.0))
-                    .size(TOPBAR_PULSE_LENGTH, 3.0)
-                    .radius(1.5)
-                    .linear_gradient(
-                        angle,
-                        [
-                            (0.0, Color::TRANSPARENT),
-                            (0.70, color_alpha(WORKING, 0.16)),
-                            (0.92, color_alpha(WORKING, 0.45)),
-                            (1.0, Color::TRANSPARENT),
-                        ],
-                    )
-                    .child(
-                        el().pin(Some(0.0), None, Some(0.0), Some(0.0))
-                            .h(1.0)
-                            .linear_gradient(
-                                angle,
-                                [
-                                    (0.0, Color::TRANSPARENT),
-                                    (0.52, color_alpha(WORKING, 0.40)),
-                                    (0.84, color(WORKING)),
-                                    (0.93, color(0xdceaff)),
-                                    (1.0, Color::TRANSPARENT),
-                                ],
-                            ),
-                    ),
-                ),
-        )
+                    el().key(key)
+                        .pin(left, None, right, Some(0.0))
+                        .size(TOPBAR_PULSE_LENGTH, 3.0)
+                        .radius(1.5)
+                        .linear_gradient(
+                            angle,
+                            [
+                                (0.0, Color::TRANSPARENT),
+                                (0.70, color_alpha(WORKING, 0.16)),
+                                (0.92, color_alpha(WORKING, 0.45)),
+                                (1.0, Color::TRANSPARENT),
+                            ],
+                        )
+                        .child(
+                            el().pin(Some(0.0), None, Some(0.0), Some(0.0))
+                                .h(1.0)
+                                .linear_gradient(
+                                    angle,
+                                    [
+                                        (0.0, Color::TRANSPARENT),
+                                        (0.52, color_alpha(WORKING, 0.40)),
+                                        (0.84, color(WORKING)),
+                                        (0.93, color(0xdceaff)),
+                                        (1.0, Color::TRANSPARENT),
+                                    ],
+                                ),
+                        ),
+                )
+        }))
 }
 
 fn sidebar_divider(width: f32, maximum: f32) -> El {
@@ -715,6 +897,31 @@ impl ProjectAgent {
     fn title(&self) -> String {
         session_title(self.agent, self.id, self.name.as_deref())
     }
+
+    fn matches(&self, query: &str) -> bool {
+        if let Some(id) = query.strip_prefix('#') {
+            return id.parse::<u64>() == Ok(self.id);
+        }
+        self.name
+            .as_ref()
+            .is_some_and(|name| name.to_lowercase().contains(query))
+            || self
+                .agent
+                .map_or("PowerShell", Agent::label)
+                .to_lowercase()
+                .contains(query)
+            || self.id.to_string() == query
+    }
+}
+
+// Only a session hit should reveal a collapsed branch. A project path hit
+// (including an inherited parent directory) keeps the user's disclosure state.
+fn branch_expanded(state: &State, index: usize, agents: &[ProjectAgent]) -> bool {
+    if state.project_expanded(index) {
+        return true;
+    }
+    let query = state.project_filter.text.trim().to_lowercase();
+    !query.is_empty() && agents.iter().any(|node| node.matches(&query))
 }
 
 fn order_project_agents(agents: &[ProjectAgent]) -> Vec<ProjectAgent> {
@@ -841,25 +1048,15 @@ fn compute_sidebar_layout(
 }
 
 fn sidebar_glass_pill(target: SidebarPillTarget) -> El {
-    let (tint, top_sheen, bottom_sheen, rim_top, rim_bottom, inner_glow) = if target.blocked {
-        (
-            color_alpha(CONFIRM, 0.045),
-            color_alpha(0xffe8d1, 0.032),
-            color_alpha(CONFIRM, 0.012),
-            color_alpha(CONFIRM, 0.36),
-            color_alpha(CONFIRM_LINE, 0.24),
-            color_alpha(0xffecd9, 0.05),
-        )
-    } else {
-        (
-            color_alpha(ACCENT, 0.055),
-            color_alpha(0xe6fafa, 0.035),
-            color_alpha(ACCENT, 0.014),
-            color_alpha(ACCENT_BRIGHT, 0.32),
-            color_alpha(ACCENT_LINE, 0.20),
-            color_alpha(0xffffff, 0.045),
-        )
-    };
+    let _ = target.blocked;
+    let (tint, top_sheen, bottom_sheen, rim_top, rim_bottom, inner_glow) = (
+        color_alpha(ACCENT, 0.055),
+        color_alpha(0xe6fafa, 0.035),
+        color_alpha(ACCENT, 0.014),
+        color_alpha(ACCENT_BRIGHT, 0.34),
+        color_alpha(ACCENT_LINE, 0.22),
+        color_alpha(0xffffff, 0.045),
+    );
     el().key("sidebar-glass-pill")
         .a11y_hidden()
         .paint_order(-1)
@@ -991,8 +1188,9 @@ fn sidebar(
     pending: usize,
     pending_index: usize,
     blocked: Option<&Session>,
+    waiting: &[&Session],
 ) -> El {
-    let filter = state.project_filter.text.to_lowercase();
+    let filter = state.project_filter.text.trim().to_lowercase();
     let mut agents = vec![Vec::new(); state.catalog.projects.len()];
     for session in &state.sessions {
         let delivered = !state.handover_target_pending(session.id);
@@ -1017,11 +1215,12 @@ fn sidebar(
         .selected_session()
         .filter(|_| state.section == Section::Terminal)
         .map(|session| session.id);
+    let mut first_match = None;
     let visible_projects = state
         .catalog
         .ordered()
-        .filter(|(_, project)| {
-            filter.is_empty()
+        .filter(|&(index, project)| {
+            let project_matches = filter.is_empty()
                 || project.name().to_lowercase().contains(&filter)
                 || project
                     .path
@@ -1032,19 +1231,31 @@ fn sidebar(
                     .working_dir()
                     .to_string_lossy()
                     .to_lowercase()
-                    .contains(&filter)
+                    .contains(&filter);
+            if !project_matches {
+                agents[index].retain(|node| node.matches(&filter));
+            }
+            if !filter.is_empty() && first_match.is_none() {
+                first_match = agents[index]
+                    .iter()
+                    .find(|node| node.matches(&filter))
+                    .map(|node| node.id);
+            }
+            project_matches || !agents[index].is_empty()
         })
         .collect::<Vec<_>>();
+    let first_project = visible_projects.first().map(|(index, _)| *index);
     let inset = if width < 320.0 { 11.0 } else { 14.0 };
     let list_width = state
         .sidebar_list_width
         .unwrap_or((width - inset * 2.0).max(0.0));
+    let compact_status = list_width < SIDEBAR_COMPACT_STATUS_WIDTH;
     let metrics = visible_projects
         .iter()
         .map(|&(index, project)| SidebarBranchMetrics {
             project_index: index,
             pinned: project.pinned,
-            expanded: state.project_expanded(index),
+            expanded: branch_expanded(state, index, &agents[index]),
             agents: agents[index]
                 .iter()
                 .map(|agent| (agent.id, agent.status.unwrap_or(Status::Ready)))
@@ -1058,7 +1269,7 @@ fn sidebar(
         if let Some((title, has_gap, count)) = sidebar_group_header_before(&metrics, idx) {
             projects.push(sidebar_group_header(title, count, has_gap));
         }
-        let expanded = state.project_expanded(index);
+        let expanded = metrics[idx].expanded;
         let agent_has_pill = state.project == Some(index)
             && expanded
             && active_agent
@@ -1070,13 +1281,19 @@ fn sidebar(
             &agents[index],
             active_agent,
             state.project == Some(index) && !agent_has_pill,
+            compact_status,
         ));
     }
     let list = if projects.is_empty() && !filter.is_empty() {
         col()
             .py(18.0)
             .center()
-            .child(label("没有匹配的项目", 12.0, 450.0, SUBTLE))
+            .gap(10.0)
+            .child(label("没有匹配的项目或会话", 12.0, 450.0, MUTED))
+            .child(button("clear-search", "清除搜索", false, |s, tx| {
+                s.project_filter = Default::default();
+                tx.focus("project-search", true);
+            }))
     } else {
         col()
             .key("projects-list")
@@ -1130,7 +1347,7 @@ fn sidebar(
                         .gap(5.0)
                         .center_y()
                         .child(
-                            button("new-project", "新建", true, |state, _| {
+                            button_with_weight("new-project", "新建", true, 400.0, |state, _| {
                                 state.new_project()
                             })
                             .h(25.0)
@@ -1146,6 +1363,42 @@ fn sidebar(
                                 .label("添加项目")
                                 .help("添加已有项目目录")
                                 .disabled(state.catalog_busy),
+                        )
+                        .child(
+                            el().key("open-settings")
+                                .role("button")
+                                .label("设置")
+                                .help("设置 · 功能介绍与版本信息")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(25.0, 25.0)
+                                .center()
+                                .radius(6.0)
+                                .hover(color(HOVER))
+                                .child(icon(&SETTINGS, 16.0).color(color(SECONDARY)).a11y_hidden())
+                                .on_press_tx(|state: &mut State, tx| {
+                                    state.settings_open = true;
+                                    tx.instant();
+                                }),
+                        )
+                        .child(
+                            el().key("sidebar-collapse-toggle")
+                                .role("button")
+                                .label("收起项目树")
+                                .help("收起项目树为图标窄轨")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .size(25.0, 25.0)
+                                .center()
+                                .radius(6.0)
+                                .continuous_corners()
+                                .hover(color(HOVER))
+                                .child(
+                                    icon(&PANEL_LEFT_CLOSE_ICON, 16.0)
+                                        .color(color(SECONDARY))
+                                        .a11y_hidden(),
+                                )
+                                .on_press(State::toggle_sidebar_collapsed),
                         ),
                 ),
         )
@@ -1182,16 +1435,64 @@ fn sidebar(
                 .child(
                     text_input(&state.project_filter, TextStyle::new(12.0, 400.0))
                         .key("project-search")
-                        .label("搜索项目")
+                        .label("搜索项目或会话")
                         .grow(1.0)
                         .min_w(0.0)
                         .py(3.0)
                         .color(color(FOREGROUND))
-                        .placeholder("搜索项目或目录…", color(SUBTLE))
-                        .on_edit(|state: &mut State| &mut state.project_filter),
-                ),
+                        .placeholder("搜索项目或会话", color(MUTED))
+                        .help("搜索项目、目录、Agent、会话名或 #编号。终端聚焦时用 Ctrl+Shift+K。")
+                        .on_edit(|state: &mut State| &mut state.project_filter)
+                        .on_submit(move |s: &mut State, tx| {
+                            if let Some(id) = first_match {
+                                s.select_session(id, tx);
+                            } else if let Some(project) = first_project {
+                                s.project_filter = Default::default();
+                                s.select_project(project, tx);
+                            }
+                        })
+                        .on_input_key(|s: &mut State, event, tx| {
+                            if event.key != rune::Key::Escape {
+                                return false;
+                            }
+                            s.project_filter = Default::default();
+                            if let Some(session) = s
+                                .selected_session()
+                                .filter(|_| s.section == Section::Terminal)
+                            {
+                                tx.focus_when_shown(
+                                    crate::terminal_view::terminal_key(session.id),
+                                    false,
+                                );
+                            }
+                            true
+                        }),
+                )
+                .child(if filter.is_empty() {
+                    let shortcut = if active_agent.is_some() {
+                        "Ctrl+Shift+K"
+                    } else {
+                        "Ctrl+K"
+                    };
+                    row()
+                        .h(17.0)
+                        .px(5.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(color(RAISED))
+                        .child(label(shortcut, 10.5, 430.0, MUTED))
+                        .a11y_hidden()
+                } else {
+                    button("reset-project-search", "×", false, |s, tx| {
+                        s.project_filter = Default::default();
+                        tx.focus("project-search", true);
+                    })
+                    .h(20.0)
+                    .px(5.0)
+                    .label("清除搜索")
+                }),
         )
-        .children(blocked.map(|session| attention(state, pending, pending_index, session)))
+        .children(blocked.map(|session| attention(state, pending, pending_index, session, waiting)))
         .child(
             col()
                 .key("projects")
@@ -1205,6 +1506,298 @@ fn sidebar(
         )
 }
 
+fn mini_agent_indicator(status: Option<Status>) -> El {
+    match status {
+        Some(Status::Blocked) => canvas(Shape::new().fill(
+            [[3.5, 0.5], [6.5, 3.5], [3.5, 6.5], [0.5, 3.5]],
+            color(CONFIRM),
+        ))
+        .size(7.0, 7.0)
+        .a11y_hidden(),
+        Some(Status::Working) => el()
+            .size(6.0, 6.0)
+            .radius(3.0)
+            .fill(color(WORKING))
+            .cycle(rune::Cycle {
+                period: 1.4,
+                phase: 0.0,
+                stops: &[(0.0, 0.35), (0.5, 1.0), (1.0, 0.35)],
+                still: 1.0,
+                fps: 18.0,
+            })
+            .a11y_hidden(),
+        Some(Status::Done) => el()
+            .size(6.0, 6.0)
+            .radius(3.0)
+            .fill(color(COMPLETE))
+            .a11y_hidden(),
+        Some(Status::Ready) | None => el()
+            .size(6.0, 6.0)
+            .radius(3.0)
+            .border(1.2, color(SUBTLE))
+            .a11y_hidden(),
+    }
+}
+
+fn sidebar_rail(state: &State, pending: usize) -> El {
+    let active_agent = state
+        .selected_session()
+        .filter(|_| state.section == Section::Terminal)
+        .map(|session| session.id);
+    let target_project = state
+        .project
+        .or_else(|| (!state.catalog.projects.is_empty()).then_some(0));
+    let mut grouped = vec![Vec::new(); state.catalog.projects.len()];
+    for session in &state.sessions {
+        let delivered = !state.handover_target_pending(session.id);
+        grouped[session.project].push(ProjectAgent {
+            id: session.id,
+            agent: session_agent(session),
+            name: session.title().map(str::to_owned),
+            can_rename: session.agent.is_some() || session.custom_name.is_some(),
+            status: session_status(session),
+            from: session.handover_from.filter(|_| delivered),
+            generation: session.handover_generation.filter(|_| delivered),
+            review_from: session.review_from.filter(|_| delivered),
+            account: session.account(),
+        });
+    }
+    let mut rail_items = Vec::new();
+    let mut prev_had_sessions = false;
+    for (project_idx, project) in state.catalog.ordered() {
+        let mut nodes = std::mem::take(&mut grouped[project_idx]);
+        if nodes.is_empty() {
+            continue;
+        }
+        if nodes.len() > 1 {
+            nodes = order_project_agents(&nodes);
+        }
+        if prev_had_sessions {
+            rail_items.push(
+                row()
+                    .w_full()
+                    .center()
+                    .a11y_hidden()
+                    .child(el().w(20.0).h(1.0).fill(color(LINE))),
+            );
+        }
+        prev_had_sessions = true;
+        let project_name = project.name();
+        for node in nodes {
+            let id = node.id;
+            let selected = active_agent == Some(id);
+            let title = node.title();
+            let can_rename = node.can_rename;
+            let status = node.status;
+            let tip = format!(
+                "{project_name} / {title} · {}",
+                session_status_label(status)
+            );
+            rail_items.push(
+                el().key(format!("rail-session-{id}"))
+                    .role("button")
+                    .label(tip.clone())
+                    .help(tip)
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .size(38.0, 38.0)
+                    .center()
+                    .radius(10.0)
+                    .continuous_corners()
+                    .fill(if selected {
+                        color_alpha(ACCENT, 0.14)
+                    } else {
+                        color_alpha(0xffffff, 0.03)
+                    })
+                    .hover(if selected {
+                        color_alpha(ACCENT, 0.20)
+                    } else {
+                        color(HOVER)
+                    })
+                    .border(
+                        1.0,
+                        if selected {
+                            color_alpha(ACCENT_BRIGHT, 0.48)
+                        } else {
+                            color_alpha(0xffffff, 0.06)
+                        },
+                    )
+                    .child(session_icon(state, node.agent, 20.0))
+                    .child(
+                        el().absolute(23.0, 23.0)
+                            .size(14.0, 14.0)
+                            .center()
+                            .radius(7.0)
+                            .fill(color(CANVAS))
+                            .border(1.0, color(LINE))
+                            .a11y_hidden()
+                            .child(mini_agent_indicator(status)),
+                    )
+                    .on_press_tx(move |state: &mut State, tx| state.select_session(id, tx))
+                    .on_secondary_press(move |state: &mut State, press, tx| {
+                        tx.popup_menu(
+                            agent_menu(state.can_handover_session(id), can_rename),
+                            press,
+                            move |state: &mut State, picked, tx| match picked {
+                                Some("rename-agent") => state.open_terminal_rename(id, tx),
+                                Some("review-agent") => state.open_review_dialog(id),
+                                Some("handover-agent") => state.open_handover_dialog(id),
+                                Some("close-agent") => {
+                                    state.ask_close(id);
+                                    tx.instant();
+                                }
+                                _ => {}
+                            },
+                        );
+                    }),
+            );
+        }
+    }
+    col()
+        .key("sidebar-rail")
+        .w(SIDEBAR_RAIL_WIDTH)
+        .min_w(SIDEBAR_RAIL_WIDTH)
+        .h_full()
+        .px(10.0)
+        .py(10.0)
+        .gap(8.0)
+        .fill(color(SIDEBAR))
+        .border_sides([0.0, 1.0, 0.0, 0.0], color(LINE))
+        .child(
+            el().key("sidebar-expand-toggle")
+                .role("button")
+                .label("展开项目树")
+                .help("展开项目树")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(38.0, 38.0)
+                .center()
+                .radius(10.0)
+                .continuous_corners()
+                .hover(color(HOVER))
+                .child(
+                    icon(&PANEL_LEFT_OPEN_ICON, 17.0)
+                        .color(color(SECONDARY))
+                        .a11y_hidden(),
+                )
+                .on_press(State::toggle_sidebar_collapsed),
+        )
+        .child(
+            el().key("rail-pending-queue")
+                .role("button")
+                .label(if pending > 0 {
+                    format!("待确认会话（{pending}）")
+                } else {
+                    "待确认会话".into()
+                })
+                .help("查看全部待确认会话")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(38.0, 38.0)
+                .center()
+                .radius(10.0)
+                .continuous_corners()
+                .fill(if pending > 0 {
+                    color_alpha(CONFIRM, 0.12)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(if pending > 0 {
+                    color_alpha(CONFIRM, 0.20)
+                } else {
+                    color(HOVER)
+                })
+                .border(
+                    1.0,
+                    if pending > 0 {
+                        color_alpha(CONFIRM, 0.40)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .child(
+                    icon(&PENDING_INBOX_ICON, 18.0)
+                        .color(color(if pending > 0 { CONFIRM } else { SUBTLE }))
+                        .a11y_hidden(),
+                )
+                .children((pending > 0).then(|| {
+                    el().absolute(22.0, 2.0)
+                        .min_w(14.0)
+                        .h(14.0)
+                        .px(3.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(color(CONFIRM))
+                        .a11y_hidden()
+                        .child(
+                            text(pending.to_string())
+                                .font(TextStyle::new(9.5, 700.0).mono())
+                                .color(color(0x1f1408)),
+                        )
+                }))
+                .on_press(State::open_pending_queue),
+        )
+        .child(
+            row()
+                .w_full()
+                .center()
+                .a11y_hidden()
+                .child(el().w(26.0).h(1.0).fill(color(LINE))),
+        )
+        .child(
+            col()
+                .key("rail-sessions")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(7.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .children(rail_items)
+                .child(
+                    el().key("rail-new-terminal")
+                        .role("button")
+                        .label("新建终端")
+                        .help("在当前项目新建终端")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(38.0, 38.0)
+                        .center()
+                        .radius(10.0)
+                        .continuous_corners()
+                        .fill(Color::TRANSPARENT)
+                        .hover(color(HOVER))
+                        .border(1.0, color(LINE))
+                        .disabled(state.catalog_busy || target_project.is_none())
+                        .child(label("＋", 15.0, 500.0, MUTED).a11y_hidden())
+                        .on_press(move |state: &mut State| {
+                            if let Some(project) = target_project {
+                                state.open_terminal_launcher_at(project, "rail-new-terminal");
+                            }
+                        }),
+                ),
+        )
+        .child(
+            el().key("open-settings")
+                .role("button")
+                .label("设置")
+                .help("设置 · 功能介绍与版本信息")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(38.0, 38.0)
+                .center()
+                .radius(10.0)
+                .continuous_corners()
+                .hover(color(HOVER))
+                .child(icon(&SETTINGS, 17.0).color(color(SECONDARY)).a11y_hidden())
+                .on_press_tx(|state: &mut State, tx| {
+                    state.settings_open = true;
+                    tx.instant();
+                }),
+        )
+}
+
 fn project_branch(
     state: &State,
     index: usize,
@@ -1212,9 +1805,10 @@ fn project_branch(
     agents: &[ProjectAgent],
     active_agent: Option<u64>,
     pill_on_header: bool,
+    compact_status: bool,
 ) -> El {
     let selected = state.project == Some(index);
-    let expanded = state.project_expanded(index);
+    let expanded = branch_expanded(state, index, agents);
     let show_border_beam = should_show_project_border_beam(selected, expanded, !agents.is_empty());
     let directory = project.path.display().to_string();
     let heading = row()
@@ -1270,7 +1864,14 @@ fn project_branch(
                     .motion(DISCLOSURE_SPRING)
                     .a11y_hidden(),
             )
-            .on_press(move |state: &mut State| state.toggle_project(index))
+            .on_press(move |state: &mut State| {
+                if expanded && !state.project_filter.text.trim().is_empty() {
+                    state.project_filter = Default::default();
+                }
+                if expanded == state.project_expanded(index) {
+                    state.toggle_project(index);
+                }
+            })
     };
     let folder_open = expanded && !agents.is_empty();
     let folder_color = if selected {
@@ -1297,8 +1898,8 @@ fn project_branch(
             row()
                 .w_full()
                 .h(PROJECT_ROW_HEIGHT)
-                .px(6.0)
-                .gap(6.0)
+                .px(if compact_status { 3.0 } else { 6.0 })
+                .gap(if compact_status { 3.0 } else { 6.0 })
                 .center_y()
                 .hover_group()
                 .radius(PROJECT_PILL_RADIUS)
@@ -1336,26 +1937,28 @@ fn project_branch(
                 .child(disclosure)
                 .child(folder_icon)
                 .child(heading)
-                .children((!agents.is_empty()).then(|| {
-                    let waiting = agents
-                        .iter()
-                        .filter(|agent| agent.status == Some(Status::Blocked))
-                        .count();
-                    if !expanded && waiting > 0 {
-                        row()
-                            .h(18.0)
-                            .px(5.0)
-                            .center()
-                            .radius(4.0)
-                            .fill(color_alpha(CONFIRM, 0.12))
-                            .border(1.0, color_alpha(CONFIRM, 0.28))
-                            .child(label(format!("{waiting} 待确认"), 10.5, 600.0, CONFIRM))
-                    } else {
-                        text(agents.len().to_string())
-                            .font(TextStyle::new(11.0, 450.0).mono())
-                            .color(color(SUBTLE))
-                    }
-                }))
+                .children(
+                    (!agents.is_empty() && (!compact_status || !expanded)).then(|| {
+                        let waiting = agents
+                            .iter()
+                            .filter(|agent| agent.status == Some(Status::Blocked))
+                            .count();
+                        if !expanded && waiting > 0 {
+                            row()
+                                .h(18.0)
+                                .px(5.0)
+                                .center()
+                                .radius(4.0)
+                                .fill(color_alpha(CONFIRM, 0.12))
+                                .border(1.0, color_alpha(CONFIRM, 0.28))
+                                .child(label(format!("{waiting} 待确认"), 10.5, 600.0, CONFIRM))
+                        } else {
+                            text(agents.len().to_string())
+                                .font(TextStyle::new(11.0, 450.0).mono())
+                                .color(color(SUBTLE))
+                        }
+                    }),
+                )
                 .child({
                     let pinned = project.pinned;
                     let add_btn = button(
@@ -1375,11 +1978,6 @@ fn project_branch(
                     .help("新建终端（选择 Agent CLI 或 PowerShell）")
                     .label(format!("在 {} 新建终端", project.name()))
                     .disabled(state.catalog_busy);
-                    let add_btn = if selected {
-                        add_btn
-                    } else {
-                        add_btn.group_opacity(0.0, 1.0)
-                    };
                     let pin_btn = el()
                         .key(format!("pin-project-{index}"))
                         .role("button")
@@ -1399,24 +1997,11 @@ fn project_branch(
                         .center()
                         .radius(5.0)
                         .continuous_corners()
-                        .fill(if pinned {
-                            color_alpha(ACCENT, 0.05)
-                        } else {
-                            Color::TRANSPARENT
-                        })
                         .hover(if pinned {
                             color_alpha(ACCENT, 0.10)
                         } else {
                             color_alpha(0xffffff, 0.04)
                         })
-                        .border(
-                            if pinned { 1.0 } else { 0.0 },
-                            if pinned {
-                                color_alpha(ACCENT, 0.22)
-                            } else {
-                                Color::TRANSPARENT
-                            },
-                        )
                         .disabled(state.catalog_busy)
                         .child(
                             icon(
@@ -1442,21 +2027,26 @@ fn project_branch(
                 }),
         );
     if expanded && !agents.is_empty() {
-        branch =
-            branch.child(
-                col()
-                    .key(format!("project-agents-{index}"))
-                    .ml(AGENT_TREE_ML)
-                    .pl(AGENT_TREE_PL)
-                    .pr(AGENT_TREE_PR)
-                    .pb(PROJECT_EXPANDED_PB)
-                    .gap(AGENT_ROW_GAP)
-                    .child(project_agent_tree_guides(index, agents.len(), selected))
-                    .children(project_handover_links(index, agents))
-                    .children(agents.iter().map(|agent| {
-                        agent_node(state, agent, agents, active_agent == Some(agent.id))
-                    })),
-            );
+        branch = branch.child(
+            col()
+                .key(format!("project-agents-{index}"))
+                .ml(AGENT_TREE_ML)
+                .pl(AGENT_TREE_PL)
+                .pr(AGENT_TREE_PR)
+                .pb(PROJECT_EXPANDED_PB)
+                .gap(AGENT_ROW_GAP)
+                .child(project_agent_tree_guides(index, agents.len(), selected))
+                .children(project_handover_links(index, agents))
+                .children(agents.iter().map(|agent| {
+                    agent_node(
+                        state,
+                        agent,
+                        agents,
+                        active_agent == Some(agent.id),
+                        compact_status,
+                    )
+                })),
+        );
     }
     branch
 }
@@ -1649,7 +2239,13 @@ fn account_tag_pill(
         )
 }
 
-fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selected: bool) -> El {
+fn agent_node(
+    state: &State,
+    node: &ProjectAgent,
+    branch: &[ProjectAgent],
+    selected: bool,
+    compact_status: bool,
+) -> El {
     let ProjectAgent {
         id,
         agent,
@@ -1662,6 +2258,11 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
         ..
     } = *node;
     let name = node.title();
+    let display_name = node
+        .name
+        .clone()
+        .unwrap_or_else(|| agent.map_or("PowerShell", Agent::label).to_owned());
+    let confirming = matches!(state.closing, Some(CloseTarget::Terminal(target)) if target == id);
     let successors = branch
         .iter()
         .filter(|node| node.from == Some(id))
@@ -1692,36 +2293,26 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
     let linked = badge.is_some();
     let review_badge = review_from.is_some() && badge.is_none();
     let has_meta_row = account.is_some() || badge.is_some() || review_badge;
-    let (background, border, hover_fill) = match (selected, status) {
-        (true, _) => (
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            color_alpha(0xeaf9ff, 0.03),
-        ),
-        (false, Some(Status::Blocked)) => (
-            color_alpha(CONFIRM, 0.032),
-            color_alpha(CONFIRM, 0.24),
-            color_alpha(CONFIRM, 0.06),
-        ),
-        _ => (
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            color_alpha(0xffffff, 0.045),
-        ),
+    let hover_fill = if selected {
+        color_alpha(0xeaf9ff, 0.03)
+    } else {
+        color_alpha(0xffffff, 0.045)
+    };
+    let full_tip = if !detail.is_empty() {
+        format!("{name} · {}", detail.join(" · "))
+    } else {
+        name.clone()
     };
     row()
         .key(format!("agent-node-{id}"))
         .w_full()
         .h(AGENT_ROW_HEIGHT)
-        .pr(AGENT_NODE_PADDING)
-        .gap(4.0)
         .center_y()
         .hover_group()
         .radius(AGENT_PILL_RADIUS)
         .continuous_corners()
-        .fill(background)
+        .fill(Color::TRANSPARENT)
         .hover(hover_fill)
-        .border(if selected { 0.0 } else { 1.0 }, border)
         .child(
             row()
                 .key(format!("select-agent-{id}"))
@@ -1732,7 +2323,7 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
                 .grow(1.0)
                 .min_w(0.0)
                 .h_full()
-                .pl(AGENT_NODE_PADDING)
+                .px(AGENT_NODE_PADDING)
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -1785,24 +2376,33 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
                                 .gap(6.0)
                                 .center_y()
                                 .child(
-                                    label(
-                                        name.clone(),
-                                        12.5,
-                                        480.0,
-                                        if selected { ACCENT_BRIGHT } else { SECONDARY },
-                                    )
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .truncate()
-                                    .help_when_truncated(
-                                        if !detail.is_empty() {
-                                            format!("{name} · {}", detail.join(" · "))
-                                        } else {
-                                            name.clone()
-                                        },
-                                    ),
+                                    row()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(4.0)
+                                        .center_y()
+                                        .child(
+                                            label(
+                                                display_name,
+                                                12.5,
+                                                if selected { 400.0 } else { 480.0 },
+                                                if selected { ACCENT_BRIGHT } else { FOREGROUND },
+                                            )
+                                            .min_w(0.0)
+                                            .truncate()
+                                            .help_when_truncated(full_tip),
+                                        )
+                                        .child(
+                                            text(format!("#{id}"))
+                                                .font(TextStyle::new(10.5, 450.0).mono())
+                                                .color(color(SUBTLE))
+                                                .a11y_hidden(),
+                                        ),
                                 )
-                                .child(session_status_chip(status, 450.0)),
+                                .child(
+                                    sidebar_status_chip(status, compact_status)
+                                        .group_opacity(if confirming { 0.0 } else { 1.0 }, 0.0),
+                                ),
                         )
                         .children(has_meta_row.then(|| {
                             row()
@@ -1859,11 +2459,7 @@ fn agent_node(state: &State, node: &ProjectAgent, branch: &[ProjectAgent], selec
                 )
                 .on_press_tx(move |state: &mut State, tx| state.select_session(id, tx)),
         )
-        .child(close_terminal_button(
-            id,
-            &name,
-            matches!(state.closing, Some(CloseTarget::Terminal(target)) if target == id),
-        ))
+        .child(close_terminal_button(id, &name, confirming))
         .on_secondary_press(move |state: &mut State, press, tx| {
             tx.popup_menu(
                 agent_menu(state.can_handover_session(id), can_rename),
@@ -1891,6 +2487,29 @@ fn session_status(session: &Session) -> Option<Status> {
 
 fn session_status_label(status: Option<Status>) -> &'static str {
     status.map_or("进程已退出", status_label)
+}
+
+fn sidebar_status_label(status: Status) -> &'static str {
+    match status {
+        Status::Ready => "就绪",
+        Status::Working => "执行中",
+        Status::Done => "已完成",
+        Status::Blocked => "待确认",
+    }
+}
+
+fn sidebar_status_chip(status: Option<Status>, icon_only: bool) -> El {
+    let Some(status) = status else {
+        return label("已退出", 10.5, 450.0, MUTED);
+    };
+    if icon_only {
+        return el()
+            .size(14.0, 14.0)
+            .center()
+            .help(status_label(status))
+            .child(agent_indicator(status));
+    }
+    status_chip(status, sidebar_status_label(status), 480.0)
 }
 
 fn session_status_chip(status: Option<Status>, weight: f32) -> El {
@@ -2000,60 +2619,258 @@ fn working_indicator() -> El {
     grid
 }
 
-fn attention(state: &State, pending: usize, pending_index: usize, session: &Session) -> El {
+fn attention(
+    state: &State,
+    pending: usize,
+    pending_index: usize,
+    session: &Session,
+    waiting: &[&Session],
+) -> El {
     let id = session.id;
     let project_index = session.project;
     let project = state.catalog.projects[project_index].name();
-    let title = format!("{pending} 项待人工确认");
-    let queue_tag = format!("{}/{pending} →", pending_index + 1);
+    let title = format!("{pending} 项待确认");
     let name = session_title(session_agent(session), id, session.title());
     let target = format!("{project} / {name}");
+    let icon_count = waiting.len().min(3);
+    let stack_w = if icon_count == 0 {
+        0.0
+    } else {
+        20.0 + (icon_count - 1) as f32 * 13.0
+    };
+    let icon_stack = (icon_count > 0).then(|| {
+        let mut stack = el().size(stack_w, 20.0).a11y_hidden();
+        for (i, item) in waiting.iter().take(3).enumerate() {
+            stack = stack.child(
+                el().absolute(i as f32 * 13.0, 0.0)
+                    .size(20.0, 20.0)
+                    .center()
+                    .radius(10.0)
+                    .fill(color(0x231e19))
+                    .border(1.5, color(CONFIRM_FILL))
+                    .child(session_icon(state, session_agent(item), 13.0)),
+            );
+        }
+        stack
+    });
     row()
-        .key("pending-session")
-        .role("button")
-        .label(format!("{title}，定位到 {target}"))
-        .focusable(true)
-        .cursor(Cursor::Pointer)
         .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(8.0)
-        .center_y()
+        .h(40.0)
         .radius(8.0)
         .continuous_corners()
         .fill(color(CONFIRM_FILL))
-        .hover(color(0x2d231a))
+        .gradient(color_alpha(CONFIRM, 0.055), Color::TRANSPARENT)
         .border(1.0, color(CONFIRM_LINE))
-        .child(agent_indicator(Status::Blocked))
+        .center_y()
         .child(
-            col()
+            row()
+                .key("pending-queue-open")
+                .role("button")
+                .label(format!("{title}，查看全部待确认会话"))
+                .help("展开全部待确认会话并切换终端")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(2.0)
+                .h_full()
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .hover(color_alpha(CONFIRM, 0.10))
+                .child(agent_indicator(Status::Blocked))
+                .child(label(title, 12.0, 620.0, CONFIRM).min_w(0.0).truncate())
+                .child(el().grow(1.0).min_w(0.0))
+                .children(icon_stack)
+                .on_press(State::open_pending_queue),
+        )
+        .child(
+            el().w(1.0)
+                .h(20.0)
+                .fill(color_alpha(CONFIRM, 0.28))
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("pending-session")
+                .role("button")
+                .label(format!("{pending} 项待人工确认，定位到 {target}"))
+                .help(format!(
+                    "逐个定位 ({}/{pending})：{target}",
+                    pending_index + 1
+                ))
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(34.0, 38.0)
+                .center()
+                .radius(7.0)
+                .hover(color_alpha(CONFIRM, 0.14))
+                .child(icon(&LOCATE_ICON, 16.0).color(color(CONFIRM)).a11y_hidden())
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.reveal_pending_session(project_index, id, tx)
+                }),
+        )
+}
+
+fn pending_queue_dialog(state: &State, waiting: &[&Session]) -> El {
+    let mut list = col().w_full().gap(6.0);
+    if waiting.is_empty() {
+        list = list.child(el().w_full().py(20.0).center().child(label(
+            "当前没有待确认会话",
+            12.5,
+            450.0,
+            MUTED,
+        )));
+    } else {
+        for (idx, session) in waiting.iter().enumerate() {
+            let id = session.id;
+            let project_name = state
+                .catalog
+                .projects
+                .get(session.project)
+                .map(Project::name)
+                .unwrap_or_else(|| "项目".into());
+            let agent = session_agent(session);
+            let title = session_title(agent, id, session.title());
+            let snippet = session
+                .display
+                .watch_preview()
+                .lines()
+                .last()
+                .unwrap_or("")
+                .trim();
+            let mut item = col()
+                .key(format!("pending-queue-item-{id}"))
+                .role("button")
+                .label(format!("切换到 {title} · {project_name}"))
+                .help("切换到该终端查看并处理确认")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(5.0)
+                .radius(9.0)
+                .continuous_corners()
+                .fill(color_alpha(0xffffff, 0.03))
+                .hover(color_alpha(CONFIRM, 0.11))
+                .border(1.0, color_alpha(CONFIRM, 0.24))
                 .child(
                     row()
                         .w_full()
-                        .justify_between()
+                        .gap(9.0)
                         .center_y()
-                        .gap(6.0)
-                        .child(label(title, 12.0, 600.0, CONFIRM))
                         .child(
-                            text(queue_tag)
-                                .font(TextStyle::new(10.5, 500.0).mono())
-                                .color(color_alpha(CONFIRM, 0.85)),
+                            el().size(26.0, 26.0)
+                                .center()
+                                .radius(7.0)
+                                .fill(color(CANVAS))
+                                .border(1.0, color(LINE))
+                                .a11y_hidden()
+                                .child(session_icon(state, agent, 16.0)),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(label(title, 13.0, 580.0, FOREGROUND).min_w(0.0).truncate())
+                                .child(
+                                    label(project_name, 11.0, 420.0, MUTED)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(status_chip(Status::Blocked, "待确认", 520.0))
+                        .child(
+                            icon(&ARROW_RIGHT_ICON, 13.5)
+                                .color(color(MUTED))
+                                .a11y_hidden(),
                         ),
                 )
-                .child(
-                    label(target.clone(), 11.0, 400.0, CONFIRM)
-                        .opacity(0.78)
+                .children((!snippet.is_empty()).then(|| {
+                    text(snippet.to_owned())
+                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .color(color(SECONDARY))
+                        .w_full()
                         .min_w(0.0)
                         .truncate()
-                        .help_when_truncated(target),
+                        .a11y_hidden()
+                }))
+                .on_press_tx(move |state: &mut State, tx| state.select_session(id, tx));
+            if idx == 0 {
+                item = item.autofocus();
+            }
+            list = list.child(item);
+        }
+    }
+    let content = col()
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(agent_indicator(Status::Blocked))
+                        .child(label("待确认会话", 16.0, 640.0, FOREGROUND))
+                        .child(count_chip(waiting.len().to_string(), false, 520.0)),
+                )
+                .child(
+                    el().key("pending-queue-close-x")
+                        .role("button")
+                        .label("关闭")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(26.0, 26.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(color(HOVER))
+                        .child(
+                            icon(&LAUNCHER_CLOSE_ICON, 13.0)
+                                .color(color(MUTED))
+                                .a11y_hidden(),
+                        )
+                        .on_press_tx(State::close_pending_queue),
                 ),
         )
-        .on_press_tx(move |state: &mut State, tx| {
-            state.reveal_pending_session(project_index, id, tx)
-        })
+        .child(label(
+            "选择要处理的终端。切换会话不会自动批准命令。",
+            12.5,
+            400.0,
+            MUTED,
+        ))
+        .child(
+            col()
+                .key("pending-queue-list")
+                .w_full()
+                .max_h(340.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+        .child(row().w_full().justify_end().child({
+            let close_btn = button(
+                "pending-queue-close",
+                "关闭",
+                false,
+                State::close_pending_queue,
+            );
+            if waiting.is_empty() {
+                close_btn.autofocus()
+            } else {
+                close_btn
+            }
+        }));
+    dialog_overlay(
+        "pending-queue",
+        "待确认会话",
+        460.0,
+        State::close_pending_queue,
+        content,
+    )
 }
 
 fn statusbar(state: &State, counts: [usize; 3], blocked: Option<&Session>) -> El {
@@ -2119,6 +2936,14 @@ fn statusbar(state: &State, counts: [usize; 3], blocked: Option<&Session>) -> El
                     }
                 }),
         )
+        .child(el().w(1.0).h(13.0).fill(color(LINE_STRONG)))
+        .child(terminal_mark(MUTED))
+        .child(label(
+            format!("{} 个终端", state.active_session_count()),
+            11.0,
+            420.0,
+            MUTED,
+        ))
         .child(el().grow(1.0).min_w(0.0))
         .children(
             (launching > 0)
@@ -2228,6 +3053,13 @@ fn mode_button(
         } else {
             color_alpha(0xffffff, 0.04)
         })
+        .child(if target == Section::Terminal {
+            terminal_mark(if selected { FOREGROUND } else { MUTED })
+        } else {
+            icon(&MESSAGES_ICON, 14.0)
+                .color(color(if selected { FOREGROUND } else { MUTED }))
+                .a11y_hidden()
+        })
         .child(label(
             title,
             12.0,
@@ -2238,7 +3070,7 @@ fn mode_button(
         .on_press_tx(move |state: &mut State, tx| state.set_section(target, tx))
 }
 
-fn workspace(state: &State) -> El {
+fn workspace(state: &State, workspace_avail: f32) -> El {
     let compact = state.window_width < 1080.0;
     let mut body = col()
         .key("workspace")
@@ -2246,7 +3078,7 @@ fn workspace(state: &State) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .px(if compact { 8.0 } else { 10.0 })
+        .px(8.0)
         .py(if compact { 6.0 } else { 8.0 })
         .gap(8.0);
     if let Some(CloseTarget::Project(index)) = state.closing {
@@ -2285,7 +3117,7 @@ fn workspace(state: &State) -> El {
                 }),
         );
         body = body.child(match state.section {
-            Section::Terminal => terminals(state),
+            Section::Terminal => terminals(state, workspace_avail),
             Section::History => history(state),
         });
     } else {
@@ -2339,12 +3171,16 @@ fn project_close_confirmation(state: &State, index: usize) -> El {
         }))
 }
 
-fn terminal_close_popover(session: &Session) -> El {
+fn terminal_close_popover(session: &Session, sidebar_collapsed: bool) -> El {
     let title = format!(
         "关闭 {}？",
         session_title(session_agent(session), session.id, session.title())
     );
-    let anchor = format!("close-terminal-{}", session.id);
+    let anchor = if sidebar_collapsed {
+        format!("rail-session-{}", session.id)
+    } else {
+        format!("close-terminal-{}", session.id)
+    };
     let dismiss = |state: &mut State, tx: &mut Tx| {
         state.closing = None;
         tx.instant();
@@ -2448,14 +3284,19 @@ fn terminal_launcher_overlay(state: &State, launcher: &TerminalLauncher) -> El {
         .get(launcher.project)
         .map(Project::name)
         .unwrap_or_else(|| "当前项目".into());
-    let anchor_key = format!("new-terminal-{}", launcher.project);
+    let anchor_key = launcher.anchor_key.clone();
     let label = match launcher.selected_agent {
         Some(agent) => format!("选择 {} 启动账号", agent.label()),
         None => format!("在 {project_name} 新建终端"),
     };
-    let anchor_gap = match launcher.selected_agent {
-        None => -(LAUNCHER_WHEEL_SIZE * 0.5 + PROJECT_ADD_BTN_HEIGHT * 0.5),
-        Some(_) => -(120.0 + PROJECT_ADD_BTN_HEIGHT * 0.5),
+    let (anchor_side, anchor_gap) = if anchor_key == "rail-new-terminal" {
+        (Side::Right, 10.0)
+    } else {
+        let gap = match launcher.selected_agent {
+            None => -(LAUNCHER_WHEEL_SIZE * 0.5 + PROJECT_ADD_BTN_HEIGHT * 0.5),
+            Some(_) => -(120.0 + PROJECT_ADD_BTN_HEIGHT * 0.5),
+        };
+        (Side::Bottom, gap)
     };
     let body = match launcher.selected_agent {
         Some(agent) => terminal_launcher_account_card(state, launcher, agent, &project_name),
@@ -2465,7 +3306,7 @@ fn terminal_launcher_overlay(state: &State, launcher: &TerminalLauncher) -> El {
         .key("terminal-launcher-overlay")
         .role("dialog")
         .label(label)
-        .anchored(anchor_key, Side::Bottom, Align::Center, anchor_gap)
+        .anchored(anchor_key, anchor_side, Align::Center, anchor_gap)
         .anchored_round()
         .raise()
         .modal_tx(true, State::close_terminal_launcher)
@@ -3286,6 +4127,98 @@ fn dialog_overlay(
         )
 }
 
+fn settings_dialog(state: &State) -> El {
+    let close = |state: &mut State, tx: &mut Tx| {
+        state.settings_open = false;
+        if state.section == Section::Terminal
+            && let Some(session) = state.selected_session()
+        {
+            tx.focus_when_shown(crate::terminal_view::terminal_key(session.id), false);
+        } else {
+            tx.focus_when_shown("open-settings", false);
+        }
+        tx.instant();
+    };
+    let features = [
+        (
+            "项目与终端",
+            "点击项目旁的「＋」，启动 Agent 或 PowerShell 终端。",
+        ),
+        (
+            "任务状态",
+            "点击底栏的「待人工确认」，逐个定位需要处理的会话。",
+        ),
+        ("提示词足迹", "点击终端右侧的提示词摘要，回看当时的输出。"),
+        (
+            "交接与审查",
+            "右键空闲的 Agent 会话，将任务交给新会话或发起审查。",
+        ),
+        (
+            "对话记录",
+            "从顶栏打开「对话记录」，按 Agent 筛选并续接历史会话。",
+        ),
+    ];
+    let content = col()
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .children(
+                    state
+                        .agent_icons
+                        .as_ref()
+                        .map(|icons| icons.workbench().size(38.0, 38.0)),
+                )
+                .child(
+                    col()
+                        .gap(3.0)
+                        .grow(1.0)
+                        .child(label(APP_NAME, 18.0, 660.0, FOREGROUND))
+                        .child(label("Windows x64 多 Agent 工作台", 12.0, 400.0, MUTED)),
+                )
+                .child(label("当前版本", 12.0, 400.0, MUTED))
+                .child(
+                    text(concat!("v", env!("CARGO_PKG_VERSION")))
+                        .key("settings-version")
+                        .font(TextStyle::new(12.0, 560.0).mono())
+                        .color(color(ACCENT_BRIGHT))
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(color_alpha(ACCENT, 0.10)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(color(LINE)))
+        .child(label("功能介绍", 14.0, 600.0, FOREGROUND))
+        .children(features.into_iter().map(|(name, detail)| {
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(label(name, 12.5, 500.0, FOREGROUND).w(76.0))
+                .child(
+                    label(detail, 12.5, 400.0, SECONDARY)
+                        .w(0.0)
+                        .grow(1.0)
+                        .wrap(),
+                )
+        }))
+        .child(el().w_full().h(1.0).fill(color(LINE)))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(14.0)
+                .children(
+                    [Status::Working, Status::Done, Status::Blocked]
+                        .map(|status| status_chip(status, status_label(status), 450.0)),
+                )
+                .child(el().grow(1.0))
+                .child(button("settings-close", "关闭", true, close).autofocus()),
+        );
+    dialog_overlay("settings", "工作台设置", 520.0, close, content)
+}
+
 fn terminal_rename_dialog(rename: &TerminalRename, session: &Session) -> El {
     let title = "重命名终端";
     let default_name = session_title(
@@ -3794,7 +4727,32 @@ fn empty_panel(title: &str, subtitle: &str) -> El {
         .children((!subtitle.is_empty()).then(|| label(subtitle, 14.0, 400.0, MUTED).wrap()))
 }
 
-fn terminals(state: &State) -> El {
+fn watch_priority(status: Option<Status>) -> u8 {
+    match status {
+        Some(Status::Blocked) => 0,
+        Some(Status::Working) => 1,
+        Some(Status::Done) => 2,
+        Some(Status::Ready) => 3,
+        None => 4,
+    }
+}
+
+fn collect_watch_sessions(state: &State, current_id: u64, current_project: usize) -> Vec<&Session> {
+    let mut others = state
+        .sessions
+        .iter()
+        .filter(|session| session.id != current_id && session.process.is_some())
+        .collect::<Vec<_>>();
+    others.sort_by(|a, b| {
+        watch_priority(session_status(a))
+            .cmp(&watch_priority(session_status(b)))
+            .then_with(|| (b.project == current_project).cmp(&(a.project == current_project)))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    others
+}
+
+fn terminals(state: &State, workspace_avail: f32) -> El {
     let body = col().key("terminals").grow(1.0).w_full().min_h(0.0);
     let Some(selected) = state.selected_session() else {
         return body.child(empty_panel("暂无运行中的终端", ""));
@@ -3803,8 +4761,56 @@ fn terminals(state: &State) -> El {
     let external = state.selected_session_external_target();
     let prompt_count = selected.display.prompt_count();
     let has_outline_data = prompt_count > 0 || selected.display.is_viewing_context();
-    let show_outline = has_outline_data && state.outline_visible();
-    body.radius(10.0)
+    let other_sessions = collect_watch_sessions(state, id, selected.project);
+    let other_count = other_sessions.len();
+    let compact = workspace_avail < WATCH_INLINE_MIN;
+    let show_watch = other_count > 0
+        && if compact {
+            state.watch_popup
+        } else {
+            state.parallel_watch_open
+        };
+    let show_outline = has_outline_data
+        && state
+            .outline_open
+            .unwrap_or(!show_watch && state.outline_visible());
+    let watch_width = if compact {
+        (workspace_avail * 0.45).clamp(255.0, 318.0)
+    } else {
+        (workspace_avail * 0.26).clamp(242.0, 312.0)
+    };
+    let body = body.on_layout(move |state: &mut State, [_, _, w, _]| {
+        state.compact_workspace = w < WATCH_INLINE_MIN;
+        if !state.compact_workspace || other_count == 0 {
+            state.watch_popup = false;
+        }
+    });
+    let main_width = if show_watch && !compact {
+        workspace_avail - watch_width - PARALLEL_WATCH_GAP
+    } else {
+        workspace_avail
+    };
+    let dense = main_width < 560.0 || (selected.workflow_doc.is_some() && main_width < 665.0);
+    let previous = state
+        .previous_session
+        .filter(|&old| old != id && state.sessions.iter().any(|s| s.id == old));
+    let trail_layout = if state.sidebar_collapsed
+        || compact
+        || (show_watch && workspace_avail < TRAIL_SIDE_MIN_WORKSPACE)
+    {
+        TrailLayout::Bottom
+    } else {
+        TrailLayout::Side
+    };
+    let has_side_panel =
+        (show_watch && !compact) || (show_outline && trail_layout == TrailLayout::Side);
+    let main_terminal = col()
+        .key("terminal-main-card")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .radius(10.0)
         .continuous_corners()
         .clip_rounded(10.0)
         .fill(color(CANVAS))
@@ -3813,11 +4819,47 @@ fn terminals(state: &State) -> El {
         .child(
             row()
                 .key("terminal-actions")
-                .self_end()
-                .pr(8.0)
-                .pt(4.0)
+                .w_full()
+                .h(38.0)
+                .px(8.0)
                 .gap(6.0)
                 .center_y()
+                .fill(color(0x0e1014))
+                .border_sides([0.0, 0.0, 1.0, 0.0], color(LINE))
+                .children(previous.map(|old| {
+                    row()
+                        .key("return-session")
+                        .role("button")
+                        .focusable(true)
+                        .label(format!("返回会话 #{old}"))
+                        .help(format!("返回会话 #{old}"))
+                        .cursor(Cursor::Pointer)
+                        .h(26.0)
+                        .px(5.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .center_y()
+                        .hover(color(HOVER))
+                        .child(icon(&LAUNCHER_BACK_ICON, 14.0).color(color(MUTED)))
+                        .children(
+                            (!dense).then(|| label(format!("返回 #{old}"), 11.5, 420.0, SECONDARY)),
+                        )
+                        .on_press_tx(move |s: &mut State, tx| s.select_session(old, tx))
+                }))
+                .children(
+                    (!dense
+                        && previous.is_none()
+                        && selected.workflow_doc.is_none()
+                        && !selected.display.is_replaying())
+                    .then(|| {
+                        row()
+                            .center_y()
+                            .gap(6.0)
+                            .child(terminal_mark(MUTED))
+                            .child(label("PowerShell", 11.5, 400.0, MUTED))
+                    }),
+                )
+                .child(el().grow(1.0).min_w(0.0))
                 .children(selected.workflow_doc.as_ref().map(|(workflow, _)| {
                     button(
                         "handover-open-document",
@@ -3828,18 +4870,65 @@ fn terminals(state: &State) -> El {
                     .h(26.0)
                     .px(9.0)
                 }))
-                .children(
-                    (selected.display.is_viewing_context() && !show_outline).then(|| {
-                        button("toolbar-return-live", "返回实时", true, move |s, tx| {
-                            s.scroll(id, 0);
-                            tx.focus(crate::terminal_view::terminal_key(id), false);
-                            tx.instant();
-                        })
+                .children((selected.display.is_replaying() && !show_outline).then(|| {
+                    button("toolbar-return-live", "返回实时", true, move |s, tx| {
+                        s.scroll(id, 0);
+                        tx.focus(crate::terminal_view::terminal_key(id), false);
+                        tx.instant();
+                    })
+                    .h(26.0)
+                    .px(9.0)
+                    .help("退出回看模式并返回实时终端输出（Esc）")
+                }))
+                .children((other_count > 0 || show_watch).then(|| {
+                    row()
+                        .key("toggle-parallel-watch")
+                        .role("button")
+                        .label("切换并行监看")
+                        .help("在右侧实时监看其他活跃终端输出，点击卡片切换")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
                         .h(26.0)
-                        .px(9.0)
-                        .help("退出回看模式并返回实时终端输出")
-                    }),
-                )
+                        .px(8.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(6.0)
+                        .continuous_corners()
+                        .fill(if show_watch {
+                            color_alpha(ACCENT, 0.065)
+                        } else {
+                            color(RAISED)
+                        })
+                        .hover(if show_watch {
+                            color_alpha(ACCENT, 0.115)
+                        } else {
+                            color(HOVER)
+                        })
+                        .border(
+                            1.0,
+                            if show_watch {
+                                color_alpha(ACCENT, 0.36)
+                            } else {
+                                color(LINE)
+                            },
+                        )
+                        .child(
+                            icon(&PARALLEL_WATCH_ICON, 13.5)
+                                .color(color(if show_watch { ACCENT_BRIGHT } else { MUTED }))
+                                .a11y_hidden(),
+                        )
+                        .child(label(
+                            "并行监看",
+                            11.5,
+                            400.0,
+                            if show_watch { ACCENT_BRIGHT } else { SECONDARY },
+                        ))
+                        .children(
+                            (!dense)
+                                .then(|| count_chip(other_count.to_string(), show_watch, 500.0)),
+                        )
+                        .on_press(State::toggle_parallel_watch)
+                }))
                 .children(has_outline_data.then(|| {
                     row()
                         .key("toggle-command-outline")
@@ -3872,6 +4961,11 @@ fn terminals(state: &State) -> El {
                                 color(LINE)
                             },
                         )
+                        .children((!dense).then(|| {
+                            icon(&TRAIL_ICON, 14.0)
+                                .color(color(if show_outline { ACCENT_BRIGHT } else { MUTED }))
+                                .a11y_hidden()
+                        }))
                         .child(label(
                             "提示词足迹",
                             11.5,
@@ -3882,22 +4976,403 @@ fn terminals(state: &State) -> El {
                                 SECONDARY
                             },
                         ))
-                        .child(count_chip(prompt_count.to_string(), show_outline, 500.0))
-                        .on_press(|s: &mut State| s.toggle_outline())
+                        .children(
+                            (!dense)
+                                .then(|| count_chip(prompt_count.to_string(), show_outline, 500.0)),
+                        )
+                        .on_press(move |s: &mut State| {
+                            s.outline_open = Some(!show_outline);
+                        })
                 }))
-                .child(terminal_copy_button(selected)),
+                .child(terminal_copy_button(selected, dense)),
         )
-        .child(terminal_view_with_outline(
+        .child(terminal_view_with_trail_layout(
             &selected.display,
-            (id, show_outline),
+            (id, show_outline, trail_layout),
             move |state: &mut State, bytes| state.input(id, bytes),
-            move |state: &mut State, cols, rows| state.resize(id, cols, rows),
+            move |state: &mut State, cols, rows| {
+                // The parent's layout has the measured width before the next view pass.
+                // Never shrink the PTY for a side panel that is about to disappear.
+                if !has_side_panel || !state.compact_workspace {
+                    state.resize(id, cols, rows);
+                }
+            },
             move |state: &mut State, lines| state.scroll(id, lines),
             move |state: &mut State| state.terminal_display_mut(id),
             move |state: &mut State, link, tx| state.open_terminal_link(id, link, tx),
-        ))
+        ));
+    let strip = compact
+        && workspace_avail >= 505.0
+        && !state.pending_strip_hidden
+        && !selected.display.is_replaying()
+        && other_sessions
+            .iter()
+            .any(|s| session_status(s) == Some(Status::Blocked));
+    let main_terminal =
+        main_terminal.children(strip.then(|| pending_strip(state, &other_sessions)));
+    if show_watch && compact {
+        body.child(main_terminal).child(
+            col().absolute(0.0, 0.0).w_full().h_full().pt(39.0).child(
+                parallel_watch_panel(state, &other_sessions, watch_width)
+                    .self_end()
+                    .shadow(12.0, 30.0, color_alpha(0, 0.65))
+                    .modal_tx(true, |s: &mut State, tx| {
+                        s.watch_popup = false;
+                        tx.focus_when_shown("toggle-parallel-watch", false);
+                    }),
+            ),
+        )
+    } else if show_watch {
+        body.child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(PARALLEL_WATCH_GAP)
+                .child(main_terminal)
+                .child(parallel_watch_panel(state, &other_sessions, watch_width)),
+        )
+    } else {
+        body.child(main_terminal)
+    }
 }
 
+fn approval_summary(line: &str) -> &str {
+    let prompt = line.trim_start_matches(['◆', '◇', '›', ' ']);
+    [
+        "是否允许执行 ",
+        "是否允许运行 ",
+        "Allow running ",
+        "Allow executing ",
+    ]
+    .into_iter()
+    .find_map(|prefix| prompt.strip_prefix(prefix))
+    .and_then(|text| text.strip_suffix(['？', '?']))
+    .map(str::trim)
+    .filter(|command| !command.is_empty())
+    .unwrap_or(line)
+}
+
+fn latest_preview(session: &Session) -> &str {
+    let last = session
+        .display
+        .watch_preview()
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_else(|| session_status_label(session_status(session)));
+    if session_status(session) == Some(Status::Blocked) {
+        approval_summary(last)
+    } else {
+        last
+    }
+}
+
+fn pending_strip(state: &State, sessions: &[&Session]) -> El {
+    let items = sessions
+        .iter()
+        .filter(|s| session_status(s) == Some(Status::Blocked))
+        .take(2)
+        .map(|s| {
+            let id = s.id;
+            let agent = session_agent(s);
+            let name = agent.map_or("PowerShell", Agent::label);
+            let snippet = latest_preview(s);
+            let hint = format!(
+                "切换到 {} · {name} #{id}\n{}",
+                state.catalog.projects[s.project].name(),
+                s.display.watch_preview()
+            );
+            row()
+                .key(format!("pending-strip-{id}"))
+                .role("button")
+                .label(hint.clone())
+                .help(hint)
+                .cursor(Cursor::Pointer)
+                .focusable(true)
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(28.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(6.0)
+                .fill(color(CONFIRM_FILL))
+                .hover(color(0x35271c))
+                .border(1.0, color(0x513c28))
+                .child(session_icon(state, agent, 15.0))
+                .child(label(name, 11.5, 450.0, SECONDARY))
+                .child(
+                    text(snippet.to_owned())
+                        .font(TextStyle::new(11.5, 400.0).mono())
+                        .color(color(CONFIRM))
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(icon(&ARROW_RIGHT_ICON, 12.0).color(color(MUTED)))
+                .on_press_tx(move |s: &mut State, tx| s.select_session(id, tx))
+        });
+    row()
+        .key("pending-strip")
+        .w_full()
+        .h(40.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(color(SIDEBAR))
+        .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
+        .child(
+            row()
+                .key("strip-open-queue")
+                .role("button")
+                .label("查看待确认队列")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(28.0)
+                .center_y()
+                .child(sidebar_status_chip(Some(Status::Blocked), false))
+                .on_press(State::open_pending_queue),
+        )
+        .children(items)
+        .child(
+            el().key("hide-pending-strip")
+                .role("button")
+                .label("收起待确认摘要")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .size(24.0, 24.0)
+                .center()
+                .radius(5.0)
+                .hover(color(HOVER))
+                .child(icon(&LAUNCHER_CLOSE_ICON, 12.0).color(color(MUTED)))
+                .on_press(|s: &mut State| s.pending_strip_hidden = true),
+        )
+}
+
+fn parallel_watch_panel(state: &State, sessions: &[&Session], width: f32) -> El {
+    let mut cards = col().w_full().gap(6.0);
+    for group in sessions.chunk_by(|a, b| session_status(a) == session_status(b)) {
+        let status = session_status(group[0]);
+        cards = cards
+            .child(
+                row()
+                    .w_full()
+                    .h(23.0)
+                    .center_y()
+                    .justify_between()
+                    .key(format!("watch-group-{}", watch_priority(status)))
+                    .child(sidebar_status_chip(status, false))
+                    .child(
+                        text(group.len().to_string())
+                            .font(TextStyle::new(11.0, 400.0).mono())
+                            .color(color(MUTED)),
+                    ),
+            )
+            .children(group.iter().map(|s| watch_card(state, s)));
+    }
+    col()
+        .key("parallel-watch-panel")
+        .w(width)
+        .min_w(width)
+        .h_full()
+        .min_h(0.0)
+        .radius(10.0)
+        .continuous_corners()
+        .clip_rounded(10.0)
+        .fill(color(0x101217))
+        .border(1.0, color(LINE))
+        .child(
+            row()
+                .w_full()
+                .h(38.0)
+                .px(11.0)
+                .gap(7.0)
+                .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], color(LINE))
+                .child(
+                    icon(&PARALLEL_WATCH_ICON, 15.0)
+                        .color(color(SECONDARY))
+                        .a11y_hidden(),
+                )
+                .child(label("并行监看", 12.5, 600.0, FOREGROUND))
+                .child(count_chip(sessions.len().to_string(), false, 500.0))
+                .child(el().grow(1.0))
+                .child(
+                    el().key("close-parallel-watch")
+                        .role("button")
+                        .label("关闭并行监看")
+                        .help("关闭并行监看面板")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(5.0)
+                        .hover(color(HOVER))
+                        .child(
+                            icon(&LAUNCHER_CLOSE_ICON, 12.0)
+                                .color(color(MUTED))
+                                .a11y_hidden(),
+                        )
+                        .on_press_tx(|s: &mut State, tx| {
+                            s.toggle_parallel_watch();
+                            tx.focus_when_shown("toggle-parallel-watch", false);
+                        }),
+                ),
+        )
+        .child(
+            col()
+                .key("parallel-watch-list")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(10.0)
+                .py(6.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(cards),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(36.0)
+                .px(11.0)
+                .center_y()
+                .justify_between()
+                .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
+                .child(label("点击会话切换终端", 11.0, 420.0, MUTED))
+                .children(
+                    sessions
+                        .iter()
+                        .any(|s| session_status(s) == Some(Status::Blocked))
+                        .then(|| {
+                            row()
+                                .key("watch-open-queue")
+                                .role("button")
+                                .label("打开待确认队列")
+                                .cursor(Cursor::Pointer)
+                                .focusable(true)
+                                .center_y()
+                                .h(26.0)
+                                .px(6.0)
+                                .radius(5.0)
+                                .hover(color(HOVER))
+                                .child(label("待确认队列", 11.0, 450.0, CONFIRM))
+                                .on_press(State::open_pending_queue)
+                        }),
+                ),
+        )
+}
+
+fn watch_card(state: &State, session: &Session) -> El {
+    let id = session.id;
+    let agent = session_agent(session);
+    let status = session_status(session);
+    let blocked = status == Some(Status::Blocked);
+    let name = session
+        .title()
+        .unwrap_or_else(|| agent.map_or("PowerShell", Agent::label));
+    let project = state.catalog.projects[session.project].name();
+    let preview = session.display.watch_preview();
+    let last = latest_preview(session);
+    let before = preview
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .nth(1);
+    let description = format!(
+        "{project} · {name} #{id} · {}",
+        session_status_label(status)
+    );
+    col()
+        .key(format!("watch-card-{id}"))
+        .role("button")
+        .label(format!("切换到 {description}"))
+        .help(format!("{description}\n{preview}"))
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(9.0)
+        .gap(6.0)
+        .radius(8.0)
+        .continuous_corners()
+        .fill(color(if blocked { 0x221d19 } else { 0x16191f }))
+        .hover(color(if blocked { 0x32271e } else { HOVER }))
+        .border(1.0, color(if blocked { 0x573f29 } else { 0x292d36 }))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    el().size(21.0, 21.0)
+                        .center()
+                        .radius(6.0)
+                        .fill(color(CANVAS))
+                        .border(1.0, color(LINE))
+                        .child(session_icon(state, agent, 15.0)),
+                )
+                .child(
+                    label(name, 12.5, 580.0, FOREGROUND)
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    text(format!("#{id}"))
+                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .color(color(MUTED)),
+                )
+                .child(el().grow(1.0))
+                .children(
+                    session
+                        .account()
+                        .map(|a| account_tag_pill(format!("watch-account-{id}"), &a, 70.0, 450.0)),
+                ),
+        )
+        .child(
+            row().w_full().gap(5.0).center_y().child(
+                label(project, 11.0, 420.0, MUTED)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .truncate(),
+            ),
+        )
+        .children(
+            before
+                .filter(|_| blocked)
+                .map(|line| label(line, 11.5, 400.0, SECONDARY).w_full().truncate()),
+        )
+        .child(if blocked {
+            row()
+                .w_full()
+                .h(28.0)
+                .gap(5.0)
+                .px(7.0)
+                .center_y()
+                .radius(5.0)
+                .fill(color(0x121110))
+                .child(terminal_mark(MUTED))
+                .child(
+                    text(last.to_owned())
+                        .font(TextStyle::new(11.5, 400.0).mono())
+                        .color(color(0xe9c89f))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate_middle(),
+                )
+                .child(icon(&ARROW_RIGHT_ICON, 12.0).color(color(MUTED)))
+        } else {
+            label(last, 12.0, 400.0, SECONDARY).w_full().truncate()
+        })
+        .on_press_tx(move |s: &mut State, tx| s.select_session(id, tx))
+}
 fn external_project_banner(state: &State, target: ExternalProjectTarget) -> El {
     let session_id = target.session_id;
     let target_name = target.name();
@@ -3990,6 +5465,8 @@ fn close_terminal_button(id: u64, name: &str, confirming: bool) -> El {
         .help("关闭会话")
         .focusable(true)
         .cursor(Cursor::Pointer)
+        .paint_order(2)
+        .pin(None, Some(12.0), Some(6.0), None)
         .size(20.0, 20.0)
         .center()
         .radius(4.0)
@@ -3997,7 +5474,7 @@ fn close_terminal_button(id: u64, name: &str, confirming: bool) -> El {
         .fill(if confirming {
             color(CLOSE_FILL)
         } else {
-            Color::TRANSPARENT
+            color(0x232832)
         })
         .hover(color(CLOSE_HOVER))
         .group_opacity(if confirming { 1.0 } else { 0.0 }, 1.0)
@@ -4016,7 +5493,7 @@ fn close_terminal_button(id: u64, name: &str, confirming: bool) -> El {
         })
 }
 
-fn terminal_copy_button(session: &Session) -> El {
+fn terminal_copy_button(session: &Session, dense: bool) -> El {
     let id = session.id;
     let has_selection = session.display.has_selection();
     let copy_label = if has_selection {
@@ -4024,13 +5501,54 @@ fn terminal_copy_button(session: &Session) -> El {
     } else {
         "复制屏幕"
     };
-    button("copy-terminal", copy_label, has_selection, move |s, tx| {
-        if let Some(display) = s.terminal_display_mut(id) {
-            tx.copy(display.selected_text().unwrap_or_else(|| display.text()));
-        }
-    })
-    .h(26.0)
-    .px(9.0)
+    row()
+        .key("copy-terminal")
+        .role("button")
+        .label(copy_label)
+        .help(copy_label)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .w(if dense { 30.0 } else { 112.0 })
+        .h(26.0)
+        .gap(6.0)
+        .radius(6.0)
+        .center()
+        .fill(if has_selection {
+            color_alpha(ACCENT, 0.12)
+        } else {
+            color(RAISED)
+        })
+        .border(
+            1.0,
+            color(if has_selection {
+                ACCENT_LINE
+            } else {
+                LINE_STRONG
+            }),
+        )
+        .hover(color(HOVER))
+        .child(icon(&COPY_ICON, 14.0).color(color(if has_selection {
+            ACCENT_BRIGHT
+        } else {
+            MUTED
+        })))
+        .children((!dense).then(|| {
+            label(
+                copy_label,
+                11.5,
+                450.0,
+                if has_selection {
+                    ACCENT_BRIGHT
+                } else {
+                    SECONDARY
+                },
+            )
+        }))
+        .on_press_tx(move |s: &mut State, tx| {
+            if let Some(display) = s.terminal_display_mut(id) {
+                tx.copy(display.selected_text().unwrap_or_else(|| display.text()));
+            }
+        })
 }
 
 fn history_filter_pill(key: &str, title: &str, active: bool, target: Option<String>) -> El {
@@ -4071,17 +5589,7 @@ fn history_filter_pill(key: &str, title: &str, active: bool, target: Option<Stri
         ))
         .on_press(move |state: &mut State| {
             state.history_agent_filter = target.clone();
-            state.history_page = 0;
-            let first = match &state.history {
-                History::Ready(snapshot) => snapshot.conversations.iter().position(|conv| {
-                    state
-                        .history_agent_filter
-                        .as_deref()
-                        .is_none_or(|agent| conv.agent == agent)
-                }),
-                _ => None,
-            };
-            state.select_history_conversation(first);
+            state.select_history_page(0);
         })
 }
 
@@ -4091,18 +5599,16 @@ fn history(state: &State) -> El {
         "正在删除对话记录…".to_owned()
     } else if state.history_fork_busy {
         "正在核验目标 Codex 账号…".to_owned()
+    } else if state.history_search.pending() {
+        "正在搜索对话…".to_owned()
     } else {
         let base = match &state.history {
             History::Ready(snapshot) => {
                 let matched = snapshot
                     .conversations
                     .iter()
-                    .filter(|conv| {
-                        state
-                            .history_agent_filter
-                            .as_deref()
-                            .is_none_or(|agent| conv.agent == agent)
-                    })
+                    .enumerate()
+                    .filter(|(index, conv)| state.matches_history(*index, conv))
                     .count();
                 if snapshot.limited {
                     format!("近期记录 · {matched} 个会话")
@@ -4298,24 +5804,18 @@ fn pager(
 
 fn history_body(state: &State, snapshot: &HistorySnapshot) -> El {
     let conversations = &snapshot.conversations;
-    let filtered = conversations.iter().enumerate().filter(|(_, conv)| {
-        state
-            .history_agent_filter
-            .as_deref()
-            .is_none_or(|agent| conv.agent == agent)
-    });
-    let count = if state.history_agent_filter.is_some() {
-        filtered.clone().count()
-    } else {
-        conversations.len()
-    };
+    let filtered = conversations
+        .iter()
+        .enumerate()
+        .filter(|(i, conv)| state.matches_history(*i, conv));
+    let count = filtered.clone().count();
     let offset = state.history_page * HISTORY_PAGE;
     let rows = filtered
         .skip(offset)
         .take(HISTORY_PAGE)
         .map(|(index, conversation)| conversation_row(state, index, conversation));
     let list = col()
-        .w_frac(0.34)
+        .w_frac(0.30)
         .min_w(168.0)
         .max_w(300.0)
         .h_full()
@@ -4324,6 +5824,73 @@ fn history_body(state: &State, snapshot: &HistorySnapshot) -> El {
         .padding(8.0)
         .fill(color(SIDEBAR))
         .border_sides([0.0, 1.0, 0.0, 0.0], color(LINE))
+        .child(
+            row()
+                .w_full()
+                .h(31.0)
+                .px(8.0)
+                .gap(6.0)
+                .center_y()
+                .radius(7.0)
+                .fill(color(CANVAS))
+                .border(1.0, color(LINE_STRONG))
+                .child(icon(&LOCATE_ICON, 14.0).color(color(MUTED)).a11y_hidden())
+                .child(
+                    text_input(&state.history_search.query, TextStyle::new(12.0, 400.0))
+                        .key("history-search")
+                        .label("搜索对话记录")
+                        .help("搜索会话编号、标题和消息正文")
+                        .placeholder("搜索对话记录", color(MUTED))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .color(color(FOREGROUND))
+                        .on_edit(|s: &mut State| &mut s.history_search.query)
+                        .on_input_change(|s: &mut State, _| s.update_history_search())
+                        .on_input_key(|s: &mut State, e, _| {
+                            if e.key != rune::Key::Escape || s.history_search.query.text.is_empty()
+                            {
+                                return false;
+                            }
+                            s.history_search.query = Default::default();
+                            s.update_history_search();
+                            true
+                        }),
+                )
+                .children((!state.history_search.query.text.is_empty()).then(|| {
+                    button("clear-history-query", "×", false, |s, tx| {
+                        s.history_search.query = Default::default();
+                        s.update_history_search();
+                        tx.focus("history-search", true);
+                    })
+                    .h(20.0)
+                    .px(5.0)
+                    .label("清除对话搜索")
+                })),
+        )
+        .children(
+            state
+                .history_search
+                .hits
+                .as_ref()
+                .filter(|h| h.unreadable > 0)
+                .map(|hits| {
+                    label(
+                        format!("{} 个会话的正文未能读取，请刷新重试", hits.unreadable),
+                        11.0,
+                        450.0,
+                        CONFIRM,
+                    )
+                    .w_full()
+                    .wrap_anywhere()
+                }),
+        )
+        .children((count == 0 && !state.history_search.pending()).then(|| {
+            button("reset-history-filters", "清除筛选", false, |s, _| {
+                s.history_agent_filter = None;
+                s.history_search.query = Default::default();
+                s.update_history_search();
+            })
+        }))
         .child(
             col()
                 .key("conversation-list")
@@ -4339,24 +5906,7 @@ fn history_body(state: &State, snapshot: &HistorySnapshot) -> El {
             "conversations",
             state.history_page,
             count.div_ceil(HISTORY_PAGE),
-            |s, page| {
-                s.history_page = page;
-                let selected = match &s.history {
-                    History::Ready(snapshot) => snapshot
-                        .conversations
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, conv)| {
-                            s.history_agent_filter
-                                .as_deref()
-                                .is_none_or(|agent| conv.agent == agent)
-                        })
-                        .nth(page * HISTORY_PAGE)
-                        .map(|(index, _)| index),
-                    _ => None,
-                };
-                s.select_history_conversation(selected);
-            },
+            State::select_history_page,
         ));
     row().w_full().grow(1.0).min_h(0.0).child(list).child(
         match state
@@ -4376,6 +5926,8 @@ fn history_body(state: &State, snapshot: &HistorySnapshot) -> El {
                     conversation_detail(state, index, conversation, snapshot.limited)
                 }
             }
+            None if state.history_search.pending() => empty_panel("正在搜索对话…", ""),
+            None if count == 0 => empty_panel("没有匹配的对话", "可修改关键词或清除筛选"),
             None => empty_panel("选择对话", ""),
         },
     )
@@ -4528,7 +6080,7 @@ fn conversation_menu(state: &mut State, index: usize, anchor: PopupAnchor, tx: &
             return;
         };
         if picked == "resume-conversation" {
-            state.resume_history(request, tx);
+            state.resume_dialog = Some(request);
         } else if picked == "fork-account-custom" {
             let options = FileDialogOptions {
                 title: "选择 Codex 账号配置目录".into(),
@@ -4636,6 +6188,30 @@ fn conversation_detail(
                             600.0,
                             if is_user { ACCENT_BRIGHT } else { MUTED },
                         ))
+                        .child(el().grow(1.0))
+                        .child(
+                            el().key(format!("copy-message-{}", message.seq))
+                                .role("button")
+                                .label("复制消息")
+                                .help("复制完整消息")
+                                .cursor(Cursor::Pointer)
+                                .focusable(true)
+                                .size(24.0, 22.0)
+                                .center()
+                                .radius(5.0)
+                                .hover(color(HOVER))
+                                .child(icon(&COPY_ICON, 14.0).color(color(MUTED)).a11y_hidden())
+                                .on_press_tx(move |s: &mut State, tx| {
+                                    if let History::Ready(snapshot) = &s.history
+                                        && let Some(message) = snapshot
+                                            .conversations
+                                            .get(index)
+                                            .and_then(|c| c.messages.get(message_index))
+                                    {
+                                        tx.copy(message.text.clone());
+                                    }
+                                }),
+                        )
                         .children((preview.len() < message.text.len()).then(|| {
                             button(
                                 format!("message-open-{}", message.seq),
@@ -4682,18 +6258,13 @@ fn conversation_detail(
                                 .help_when_truncated(title),
                         )
                         .children(can_resume.then(|| {
-                            button(
-                                "resume-history",
-                                "续接历史会话",
-                                true,
-                                move |s, tx| {
-                                    if let Some(request) =
-                                        s.prepare_history_resume(index, &agent, &session_id)
-                                    {
-                                        s.resume_history(request, tx);
-                                    }
-                                },
-                            )
+                            button("resume-history", "续接历史会话", true, move |s, _| {
+                                if let Some(request) =
+                                    s.prepare_history_resume(index, &agent, &session_id)
+                                {
+                                    s.resume_dialog = Some(request);
+                                }
+                            })
                         })),
                 )
                 .child(
@@ -4708,7 +6279,18 @@ fn conversation_detail(
                                 .shrink()
                         }))
                         .child(
-                            meta_tag(format!("ID {}", conversation.session_id), SUBTLE)
+                            meta_tag(format!("ID {}", conversation.session_id), MUTED)
+                                .key("copy-session-id")
+                                .role("button")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .label("复制会话 ID")
+                                .help("复制会话 ID")
+                                .hover(color(HOVER))
+                                .on_press_tx({
+                                    let id = conversation.session_id.clone();
+                                    move |_: &mut State, tx| tx.copy(id.clone())
+                                })
                                 .min_w(0.0)
                                 .shrink(),
                         ),
@@ -5644,6 +7226,7 @@ mod tests {
                     &agents0,
                     Some(1),
                     false,
+                    false,
                 ))
                 .child(project_branch(
                     s,
@@ -5651,6 +7234,7 @@ mod tests {
                     &s.catalog.projects[1],
                     &agents1,
                     Some(1),
+                    false,
                     false,
                 ))
         }
@@ -5738,6 +7322,55 @@ mod tests {
         assert!(runtime.presented("resume-history").is_some());
         assert!(runtime.presented("message-1").is_some());
         assert!(runtime.presented("message-2").is_some());
+
+        let click = |rt: &mut rune::Runtime<State>, key: &str| {
+            let ([x, y, w, h], _) = rt.presented(key).expect(key);
+            rt.pointer_down(x + w / 2.0, y + h / 2.0);
+            rt.pointer_up(x + w / 2.0, y + h / 2.0);
+            rt.frame(1.0 / 60.0);
+        };
+        let key = |rt: &mut rune::Runtime<State>, key| {
+            rt.key(rune::KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        click(&mut runtime, "resume-history");
+        assert!(runtime.presented("history-resume-dialog").is_some());
+        key(&mut runtime, rune::Key::Escape);
+        assert!(runtime.state.resume_dialog.is_none());
+        assert!(runtime.state.section == Section::History && runtime.state.sessions.is_empty());
+
+        click(&mut runtime, "history-search");
+        key(&mut runtime, rune::Key::Text("已完成".into()));
+        assert!(runtime.state.history_search.pending());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while runtime.state.history_search.pending() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            runtime.update(|s, tx| {
+                s.poll(0., tx);
+            });
+        }
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.presented("message-2").is_some());
+        assert!(
+            runtime
+                .state
+                .history_search
+                .hits
+                .as_ref()
+                .unwrap()
+                .indices
+                .contains(&0)
+        );
+        key(&mut runtime, rune::Key::Text("无匹配".into()));
+        assert!(runtime.state.history_search.pending());
+        key(&mut runtime, rune::Key::Escape);
+        assert!(!runtime.state.history_search.pending());
+        assert!(runtime.state.history_search.query.text.is_empty());
+        assert_eq!(runtime.state.conversation, Some(0));
     }
 
     #[test]
@@ -5855,19 +7488,34 @@ mod tests {
         runtime.frame(0.0);
         let center = 450.0;
         let heads = |runtime: &rune::Runtime<State>| {
-            let ([left, _, _, _], _) = runtime.presented("topbar-pulse-left").unwrap();
-            let ([right, _, width, _], _) = runtime.presented("topbar-pulse-right").unwrap();
-            (left, right + width)
+            let pair = |left_key: &str, right_key: &str| {
+                let ([left, _, _, _], _) = runtime.presented(left_key).unwrap();
+                let ([right, _, width, _], _) = runtime.presented(right_key).unwrap();
+                (left, right + width)
+            };
+            [
+                pair("topbar-pulse-left", "topbar-pulse-right"),
+                pair("topbar-pulse-left-2", "topbar-pulse-right-2"),
+            ]
         };
-        let (start_left, start_right) = heads(&runtime);
+        let [(start_left, start_right), _] = heads(&runtime);
         assert!((start_left - center).abs() < 1.0);
         assert!((start_right - center).abs() < 1.0);
         for _ in 0..20 {
             runtime.frame(1.0 / 60.0);
         }
-        let (left, right) = heads(&runtime);
+        let [(left, right), waiting] = heads(&runtime);
         assert!(left < center - 20.0 && right > center + 20.0);
         assert!((left + right - 2.0 * center).abs() < 1.0);
+        assert_eq!(waiting, (start_left, start_right));
+
+        for _ in 0..(TOPBAR_PULSE_PERIOD_SECS * 0.5 * 60.0).round() as usize {
+            runtime.frame(1.0 / 60.0);
+        }
+        let [(outer_left, outer_right), (inner_left, inner_right)] = heads(&runtime);
+        assert!(outer_left < inner_left && inner_right < outer_right);
+        assert!((inner_left - left).abs() < 1.0 && (inner_right - right).abs() < 1.0);
+        assert!((outer_left + outer_right - 2.0 * center).abs() < 1.0);
 
         runtime.update(|state, tx| {
             state.sessions[1].agent = Some((Agent::Codex, Status::Done));
@@ -5931,17 +7579,38 @@ mod tests {
         assert!(runtime.find("terminal-tabs").is_none());
         assert!(runtime.find("tabbar-new-terminal").is_none());
 
-        // Sidebar header keeps New/Add buttons on a single row even at SIDEBAR_MIN_WIDTH.
-        let ([_, sh_y, sh_w, sh_h], _) =
+        // All four actions fit in order even at SIDEBAR_MIN_WIDTH.
+        let ([sh_x, sh_y, sh_w, sh_h], _) =
             runtime.presented("sidebar-header").expect("sidebar-header");
-        let ([new_x, new_y, new_w, new_h], _) =
-            runtime.presented("new-project").expect("new-project");
-        let ([add_x, add_y, add_w, _], _) = runtime.presented("add-project").expect("add-project");
         assert!(sh_h <= 32.0);
-        assert!((new_y - add_y).abs() < 0.5);
-        assert!(new_y >= sh_y && new_y + new_h <= sh_y + sh_h + 0.5);
-        assert!(add_x >= new_x + new_w);
-        assert!(add_x + add_w <= sh_w + 20.0);
+        let mut right = sh_x;
+        for key in [
+            "new-project",
+            "add-project",
+            "open-settings",
+            "sidebar-collapse-toggle",
+        ] {
+            let ([x, y, w, h], _) = runtime.presented(key).expect(key);
+            assert!(x >= right && x + w <= sh_x + sh_w + 0.5, "{key}");
+            assert!((y + h * 0.5 - (sh_y + sh_h * 0.5)).abs() < 0.5, "{key}");
+            right = x + w;
+        }
+        assert!(runtime.find("sidebar-footer").is_none());
+        assert!(runtime.find("sidebar-new-terminal").is_none());
+        assert!(runtime.presented("new-terminal-0").is_some());
+
+        let elements = runtime.elements();
+        for title in ["新建", "PowerShell"] {
+            let label = elements
+                .iter()
+                .find(|el| {
+                    el.text.as_deref() == Some(title)
+                        && el.rect[0] < sh_x + sh_w
+                        && el.rect[1] >= sh_y
+                })
+                .expect(title);
+            assert_eq!(label.text_style.as_ref().unwrap().weight, 400.0, "{title}");
+        }
 
         // Terminals card starts immediately below topbar + compact workspace padding.
         let ([term_x, term_y, term_w, term_h], _) =
@@ -5971,6 +7640,72 @@ mod tests {
             clipboard.text().as_deref().map(String::as_str),
             project_path.to_str()
         );
+    }
+
+    #[test]
+    fn settings_shows_build_version_and_returns_to_the_current_view() {
+        let mut state = State::open();
+        state.catalog.projects.clear();
+        state.project = None;
+        let mut rt = rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        let click = |rt: &mut rune::Runtime<State>, key: &str| {
+            let ([x, y, w, h], _) = rt.presented(key).expect(key);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+        };
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "open-settings");
+        let ([x, y, w, h], _) = rt.presented("settings-dialog").unwrap();
+        assert!(x >= 0.0 && y >= 0.0 && x + w <= 900.0 && y + h <= 560.0);
+        assert!(rt.elements().iter().any(|el| {
+            el.key.as_deref() == Some("settings-version")
+                && el.text.as_deref() == Some(concat!("v", env!("CARGO_PKG_VERSION")))
+        }));
+        click(&mut rt, "settings-close");
+        assert!(rt.find("settings-dialog").is_none());
+        assert!(rt.state.project.is_none());
+
+        rt.update(|state, tx| {
+            let path = std::env::current_dir().unwrap();
+            state.catalog.projects.push(Project {
+                path: path.clone(),
+                pinned: false,
+                working_dir: None,
+            });
+            state.project = Some(0);
+            let id = state.add_session_for_test(0, path, None);
+            state.select_session(id, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        let id = rt.state.selected_session().unwrap().id;
+        click(&mut rt, "open-settings");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-dialog").is_none());
+        assert_eq!(rt.state.selected_session().unwrap().id, id);
+        let key = crate::terminal_view::terminal_key(id);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.key.as_ref() == Some(&key) && el.focused)
+        );
+
+        rt.update(|state, _| state.section = Section::History);
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "open-settings");
+        click(&mut rt, "settings-close");
+        assert!(rt.state.section == Section::History);
+        assert!(rt.presented("history").is_some());
+
+        click(&mut rt, "open-settings");
+        rt.update(State::request_quit);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("settings-dialog").is_none());
+        assert!(rt.presented("quit-workbench-dialog").is_some());
     }
 
     #[test]
@@ -6096,6 +7831,73 @@ mod tests {
         assert!(runtime.state.catalog.projects[0].pinned);
 
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn session_search_reveals_matches_without_losing_expansion_or_other_sessions() {
+        let mut state = State::open();
+        let path = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        state.catalog.projects = vec![Project {
+            path: path.clone(),
+            pinned: true,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let id = state.add_session_for_test(0, path.clone(), Some(path.clone()));
+        state.set_handover_agent_for_test(id, Agent::Codex, Status::Working);
+        state.sessions[0].custom_name = Some("Monorepo 排版检查".into());
+        let other = state.add_session_for_test(0, path.clone(), Some(path));
+        state.toggle_project(0);
+        let mut rt = rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        for term in ["排版", "monorepo", "Codex", &format!("#{id}")] {
+            rt.update(|s, _| s.project_filter = rune::TextEdit::new(term.to_owned()));
+            for _ in 0..4 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(
+                rt.presented(&format!("select-agent-{id}")).is_some(),
+                "{term}"
+            );
+            assert_eq!(rt.state.selected_session().unwrap().id, other);
+        }
+        rt.update(|s, _| s.project_filter = rune::TextEdit::default());
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find(&format!("select-agent-{id}")).is_none());
+        assert_eq!(rt.state.sessions.len(), 2);
+        rt.update(|s, tx| {
+            s.sidebar_collapsed = true;
+            tx.focus_when_shown(crate::terminal_view::terminal_key(other), false);
+        });
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        for shift in [false, true] {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Command('k'),
+                mods: rune::Mods {
+                    ctrl: true,
+                    shift,
+                    ..Default::default()
+                },
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.sidebar_collapsed, !shift);
+        }
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(format!("#{id}")),
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.project_filter.text, format!("#{id}"));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_session().unwrap().id, id);
+        assert!(rt.state.project_filter.text.is_empty());
     }
 
     #[test]
@@ -6331,7 +8133,7 @@ mod tests {
                 conversations: vec![
                     Conversation {
                         agent: "codex".into(),
-                        session_id: "0195c8e2-9f4a".into(),
+                        session_id: "0195c8e2-9f4a-4b7a-8e3f-6b578ae81e72".into(),
                         cwd: Some(p0.clone()),
                         body: None,
                         messages: vec![
@@ -6369,6 +8171,11 @@ mod tests {
         let mut tx = Tx::default();
         term_state.select_session(1, &mut tx);
         render_shot("rune-terminal-1240.png", term_state, (1240.0, 780.0));
+
+        let mut settings = build_rich_state(Section::Terminal);
+        settings.sidebar_width = Some(SIDEBAR_MIN_WIDTH);
+        settings.settings_open = true;
+        render_shot("rune-settings-900.png", settings, (900.0, 560.0));
 
         let mut named_state = build_rich_state(Section::Terminal);
         named_state.window_width = 800.0;
@@ -6416,7 +8223,8 @@ mod tests {
             );
             let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
             let out = Offscreen::new(&gpu.device, 1240, 780);
-            for _ in 0..71 {
+            // One extra sidebar rotation lets both topbar pulse pairs enter the frame.
+            for _ in 0..215 {
                 runtime.frame(1.0 / 60.0);
             }
             renderer.upload_images(&gpu.device, &gpu.queue, &mut runtime.images);
@@ -6445,6 +8253,10 @@ mod tests {
             build_rich_state(Section::History),
             (1240.0, 780.0),
         );
+        let mut resume = build_rich_state(Section::History);
+        resume.resume_dialog =
+            resume.prepare_history_resume(0, "codex", "0195c8e2-9f4a-4b7a-8e3f-6b578ae81e72");
+        render_shot("rune-resume-900.png", resume, (900.0, 560.0));
         let mut dialog_state = build_rich_state(Section::Terminal);
         dialog_state.open_handover_dialog_with_accounts(2, Vec::new);
         render_shot("rune-handover-1240.png", dialog_state, (1240.0, 780.0));
@@ -6899,5 +8711,558 @@ mod tests {
             runtime.frame(1.0 / 60.0);
         }
         assert!(!runtime.state.quit_dialog);
+    }
+
+    #[test]
+    fn pending_queue_bar_opens_modal_and_switches_to_selected_session() {
+        let mut state = State::open();
+        let p0 = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        let p1 = std::path::PathBuf::from(r"F:\wx-writer-studio");
+        state.catalog.projects = vec![
+            Project {
+                path: p0.clone(),
+                pinned: true,
+                working_dir: None,
+            },
+            Project {
+                path: p1.clone(),
+                pinned: false,
+                working_dir: None,
+            },
+        ];
+        state.project = Some(0);
+        let s1 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+        let s2 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+        let s3 = state.add_session_for_test(1, p1.clone(), Some(p1.clone()));
+        state.set_handover_agent_for_test(s1, Agent::Codex, Status::Working);
+        state.set_handover_agent_for_test(s2, Agent::Claude, Status::Blocked);
+        state.set_handover_agent_for_test(s3, Agent::Kimi, Status::Blocked);
+        if let Some(display) = state.terminal_display_mut(s2) {
+            display.process(b"Waiting approval: cargo test --locked?\r\n");
+            display.refresh_watch_preview();
+        }
+        state.select_project_session_for_test(0, s1);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+
+        // Right arrow still reveals without switching active session.
+        let ([ax, ay, aw, ah], _) = runtime
+            .presented("pending-session")
+            .expect("pending arrow button");
+        runtime.pointer_down(ax + aw * 0.5, ay + ah * 0.5);
+        runtime.pointer_up(ax + aw * 0.5, ay + ah * 0.5);
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(!runtime.state.pending_queue_open);
+        assert_eq!(runtime.state.selected_session().map(|s| s.id), Some(s1));
+
+        // Left primary bar opens the pending queue modal with all waiting sessions.
+        let ([px, py, pw, ph], _) = runtime
+            .presented("pending-queue-open")
+            .expect("pending queue open button");
+        runtime.pointer_down(px + pw * 0.5, py + ph * 0.5);
+        runtime.pointer_up(px + pw * 0.5, py + ph * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.pending_queue_open);
+        assert!(runtime.presented("pending-queue-dialog").is_some());
+        assert!(
+            runtime
+                .presented(&format!("pending-queue-item-{s2}"))
+                .is_some()
+        );
+        let ([ix, iy, iw, ih], _) = runtime
+            .presented(&format!("pending-queue-item-{s3}"))
+            .expect("pending queue item");
+        runtime.pointer_down(ix + iw * 0.5, iy + ih * 0.5);
+        runtime.pointer_up(ix + iw * 0.5, iy + ih * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(!runtime.state.pending_queue_open);
+        assert_eq!(runtime.state.selected_session().map(|s| s.id), Some(s3));
+        assert_eq!(runtime.state.project, Some(1));
+    }
+
+    #[test]
+    fn sidebar_collapse_switches_to_rail_and_preserves_custom_width() {
+        let mut state = State::open();
+        let p0 = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        state.catalog.projects = vec![Project {
+            path: p0.clone(),
+            pinned: true,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        state.sidebar_width = Some(340.0);
+        let s1 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+        state.set_handover_agent_for_test(s1, Agent::Codex, Status::Working);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([_, _, sw, _], _) = runtime.presented("sidebar").expect("expanded sidebar");
+        assert!((sw - 340.0).abs() < 1.0);
+        assert!(runtime.presented("sidebar-divider").is_some());
+
+        let ([cx, cy, cw, ch], _) = runtime
+            .presented("sidebar-collapse-toggle")
+            .expect("collapse button");
+        runtime.pointer_down(cx + cw * 0.5, cy + ch * 0.5);
+        runtime.pointer_up(cx + cw * 0.5, cy + ch * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.sidebar_collapsed);
+        let ([_, _, rw, _], _) = runtime.presented("sidebar-rail").expect("collapsed rail");
+        assert!((rw - SIDEBAR_RAIL_WIDTH).abs() < 1.0);
+        assert!(runtime.find("sidebar-divider").is_none());
+        assert!(runtime.presented(&format!("rail-session-{s1}")).is_some());
+        assert!(runtime.presented("rail-new-terminal").is_some());
+
+        let ([ex, ey, ew, eh], _) = runtime
+            .presented("sidebar-expand-toggle")
+            .expect("expand button");
+        runtime.pointer_down(ex + ew * 0.5, ey + eh * 0.5);
+        runtime.pointer_up(ex + ew * 0.5, ey + eh * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(!runtime.state.sidebar_collapsed);
+        let ([_, _, sw2, _], _) = runtime.presented("sidebar").expect("re-expanded sidebar");
+        assert!((sw2 - 340.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn monitor_default_and_compact_queue_do_not_send_input() {
+        let path = std::path::PathBuf::from(r"F:\demo");
+        for (width, height) in [(900.0, 560.0), (1240.0, 780.0), (1440.0, 900.0)] {
+            let mut s = State::open();
+            s.catalog.projects = vec![Project {
+                path: path.clone(),
+                pinned: true,
+                working_dir: None,
+            }];
+            let main = s.add_session_for_test(0, path.clone(), Some(path.clone()));
+            let wait = s.add_session_for_test(0, path.clone(), Some(path.clone()));
+            s.set_handover_agent_for_test(main, Agent::Codex, Status::Working);
+            s.set_handover_agent_for_test(wait, Agent::Claude, Status::Blocked);
+            let line = "workspace initialized in F:\\AgentWorkbench, ready to run";
+            s.terminal_display_mut(main)
+                .unwrap()
+                .process(format!("{line}\r\n").as_bytes());
+            let display = s.terminal_display_mut(wait).unwrap();
+            display.process("◆ 是否允许执行 cargo test --locked？\r\n".as_bytes());
+            display.refresh_watch_preview();
+            s.select_project_session_for_test(0, main);
+            let mut rt = rune::Runtime::new(s, view, (width, height), rune::Env::new(true, 1.0));
+            for _ in 0..40 {
+                rt.frame(1.0 / 60.0);
+            }
+            assert_eq!(
+                rt.presented("parallel-watch-panel").is_some(),
+                width > 900.0
+            );
+            assert_eq!(rt.presented("pending-strip").is_some(), width == 900.0);
+            assert_eq!(rt.presented("copy-terminal").unwrap().0[2], 112.0);
+            let screen = rt.state.terminal_display_mut(main).unwrap().live_screen();
+            assert!(screen.contains(line), "width={width}, screen={screen:?}");
+            let target = if width == 900.0 {
+                format!("pending-strip-{wait}")
+            } else {
+                format!("watch-card-{wait}")
+            };
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("cargo test --locked"))
+            );
+            for (key, expected) in [(target.as_str(), wait), ("return-session", main)] {
+                let ([x, y, w, h], _) = rt.presented(key).expect(key);
+                rt.pointer_down(x + w / 2.0, y + h / 2.0);
+                rt.pointer_up(x + w / 2.0, y + h / 2.0);
+                for _ in 0..10 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(rt.state.selected_session().unwrap().id, expected);
+                assert_eq!(
+                    rt.state
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == wait)
+                        .unwrap()
+                        .agent,
+                    Some((Agent::Claude, Status::Blocked))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_watch_orders_by_priority_switches_session_and_coexists_with_bottom_trail() {
+        let mut state = State::open();
+        // Exercise opening monitoring with a user-pinned trail, independent of the wide default.
+        state.parallel_watch_open = false;
+        state.outline_open = Some(true);
+        let p0 = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        let p1 = std::path::PathBuf::from(r"F:\wx-writer-studio");
+        state.catalog.projects = vec![
+            Project {
+                path: p0.clone(),
+                pinned: true,
+                working_dir: None,
+            },
+            Project {
+                path: p1.clone(),
+                pinned: false,
+                working_dir: None,
+            },
+        ];
+        state.project = Some(0);
+        let s_main = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+        let s_done = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+        let s_work = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+        let s_wait = state.add_session_for_test(1, p1.clone(), Some(p1.clone()));
+        state.set_handover_agent_for_test(s_main, Agent::Codex, Status::Working);
+        state.set_handover_agent_for_test(s_done, Agent::Antigravity, Status::Done);
+        state.set_handover_agent_for_test(s_work, Agent::Kimi, Status::Working);
+        state.set_handover_agent_for_test(s_wait, Agent::Claude, Status::Blocked);
+        if let Some(display) = state.terminal_display_mut(s_main) {
+            display.process(b"\x1b[2m\xe2\x80\xba\x1b[22m check parallel watch layout\r\n");
+            display.index_turns(true);
+        }
+        if let Some(display) = state.terminal_display_mut(s_wait) {
+            display.process(b"Allow running cargo test --locked?\r\n");
+            display.refresh_watch_preview();
+        }
+        state.select_project_session_for_test(0, s_main);
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+
+        let ([wx, wy, ww, wh], _) = runtime
+            .presented("toggle-parallel-watch")
+            .expect("parallel watch toggle");
+        runtime.pointer_down(wx + ww * 0.5, wy + wh * 0.5);
+        runtime.pointer_up(wx + ww * 0.5, wy + wh * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.parallel_watch_open);
+        assert!(runtime.presented("parallel-watch-panel").is_some());
+
+        // Cards ordered: Blocked (s_wait) < Working (s_work) < Done (s_done).
+        let ([_, y_wait, _, _], _) = runtime
+            .presented(&format!("watch-card-{s_wait}"))
+            .expect("blocked watch card");
+        let ([_, y_work, _, _], _) = runtime
+            .presented(&format!("watch-card-{s_work}"))
+            .expect("working watch card");
+        let ([_, y_done, _, _], _) = runtime
+            .presented(&format!("watch-card-{s_done}"))
+            .expect("done watch card");
+        assert!(y_wait < y_work && y_work < y_done);
+
+        // Prompt trail automatically drops to bottom strip when watch panel is open at 1240px.
+        let ([_, term_y, _, term_h], _) = runtime
+            .presented(&format!("terminal-{s_main}"))
+            .expect("main terminal");
+        let ([_, trail_y, _, trail_h], _) = runtime
+            .presented(&format!("terminal-commands-{s_main}"))
+            .expect("bottom prompt trail");
+        assert!(trail_y >= term_y + term_h - 1.0);
+        assert!(trail_h < 70.0);
+
+        // Clicking a watch card switches the active main session.
+        let ([cx, cy, cw, ch], _) = runtime
+            .presented(&format!("watch-card-{s_wait}"))
+            .expect("blocked card click target");
+        runtime.pointer_down(cx + cw * 0.5, cy + ch * 0.5);
+        runtime.pointer_up(cx + cw * 0.5, cy + ch * 0.5);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(runtime.state.selected_session().map(|s| s.id), Some(s_wait));
+        assert_eq!(runtime.state.project, Some(1));
+
+        // Compact 900x560 keeps the parallel watch panel strictly inside window bounds.
+        let compact_state = runtime.state;
+        let mut compact_runtime = rune::Runtime::new(
+            compact_state,
+            view,
+            (900.0, 560.0),
+            rune::Env::new(true, 1.0),
+        );
+        // Let the initial 1240 -> 900 window and sidebar transition settle.
+        for _ in 0..70 {
+            compact_runtime.frame(1.0 / 60.0);
+        }
+        assert!(compact_runtime.find("parallel-watch-panel").is_none());
+        let before = compact_runtime.presented("terminal-main-card").unwrap().0;
+        let ([x, y, w, h], _) = compact_runtime.presented("toggle-parallel-watch").unwrap();
+        compact_runtime.pointer_down(x + w / 2.0, y + h / 2.0);
+        compact_runtime.pointer_up(x + w / 2.0, y + h / 2.0);
+        for _ in 0..70 {
+            compact_runtime.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            before,
+            compact_runtime.presented("terminal-main-card").unwrap().0
+        );
+        assert!(before[2] > 620.0);
+        let ([px, _, pw, _], _) = compact_runtime
+            .presented("parallel-watch-panel")
+            .expect("compact parallel watch panel");
+        assert!(px + pw <= 900.5);
+    }
+
+    #[test]
+    fn collapsed_rail_close_popover_anchors_to_rail_session_and_quit_clears_pending_modal() {
+        let mut state = State::open();
+        let p0 = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        state.catalog.projects = vec![Project {
+            path: p0.clone(),
+            pinned: true,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let s1 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+        state.set_handover_agent_for_test(s1, Agent::Codex, Status::Working);
+        state.toggle_sidebar_collapsed();
+
+        let mut runtime =
+            rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([rx, ry, rw, rh], _) = runtime
+            .presented(&format!("rail-session-{s1}"))
+            .expect("rail session icon");
+
+        // Trigger close confirmation while collapsed and confirm popover anchors beside the rail icon.
+        runtime.update(move |s, _| s.ask_close(s1));
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([pop_x, pop_y, _, pop_h], _) = runtime
+            .presented("terminal-close-popover")
+            .expect("close popover in collapsed mode");
+        assert!(pop_x >= rx + rw);
+        assert!(pop_x < rx + rw + 40.0);
+        assert!((pop_y + pop_h * 0.5 - (ry + rh * 0.5)).abs() < 40.0);
+
+        // Requesting quit dismisses pending_queue_open so dialogs never stack.
+        runtime.update(|s, _| {
+            s.closing = None;
+            s.open_pending_queue();
+        });
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(runtime.state.pending_queue_open);
+        assert!(runtime.presented("pending-queue-dialog").is_some());
+
+        runtime.update(State::request_quit);
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        assert!(!runtime.state.pending_queue_open);
+        assert!(runtime.state.quit_dialog);
+        assert!(runtime.find("pending-queue-dialog").is_none());
+        assert!(runtime.presented("quit-workbench-dialog").is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn render_workbench_upgrade_screenshots() {
+        use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+
+        let gpu = Gpu::headless();
+        let out_dir = std::path::PathBuf::from(".tmp/design-verify");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let render_shot = |name: &str, state: State, size: (f32, f32)| {
+            let mut runtime = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            let out = Offscreen::new(&gpu.device, size.0 as u32, size.1 as u32);
+            for _ in 0..35 {
+                runtime.frame(1.0 / 60.0);
+            }
+            renderer.upload_images(&gpu.device, &gpu.queue, &mut runtime.images);
+            renderer.prepare(
+                &gpu.device,
+                &gpu.queue,
+                &mut runtime.text.atlas,
+                &runtime.instances,
+                (out.width, out.height),
+            );
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &out.view, runtime.clear_color());
+            out.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            let rgba = out.read(&gpu.device);
+            write_png(&out_dir.join(name), out.width, out.height, &rgba).unwrap();
+        };
+
+        let build_demo_state = || {
+            let mut state = State::open();
+            let (loaded, images) = std::sync::mpsc::channel();
+            state.agent_icons = Some(crate::agent_icons::AgentIcons::load(std::sync::Arc::new(
+                move || {
+                    let _ = loaded.send(());
+                },
+            )));
+            for _ in 0..=Agent::ALL.len() {
+                images
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            let p0 = std::path::PathBuf::from(r"F:\AgentWorkbench");
+            let p1 = std::path::PathBuf::from(r"F:\wx-writer-studio");
+            let p2 = std::path::PathBuf::from(r"D:\Projects\PromptRelay");
+            state.catalog.projects = vec![
+                Project {
+                    path: p0.clone(),
+                    pinned: true,
+                    working_dir: None,
+                },
+                Project {
+                    path: p1.clone(),
+                    pinned: true,
+                    working_dir: None,
+                },
+                Project {
+                    path: p2,
+                    pinned: false,
+                    working_dir: None,
+                },
+            ];
+            state.project = Some(0);
+            let s1 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+            let s2 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+            let s3 = state.add_session_for_test(0, p0.clone(), Some(p0.clone()));
+            let s4 = state.add_session_for_test(1, p1.clone(), Some(p1.clone()));
+            state.set_handover_agent_for_test(s1, Agent::Codex, Status::Working);
+            state.set_handover_agent_for_test(s2, Agent::Antigravity, Status::Done);
+            state.set_handover_agent_for_test(s3, Agent::Claude, Status::Blocked);
+            state.set_handover_agent_for_test(s4, Agent::Kimi, Status::Blocked);
+            state.sessions[2].handover_from = Some(s2);
+            state.sessions[2].handover_generation = Some(2);
+            state.select_project_session_for_test(0, s1);
+
+            if let Some(display) = state.terminal_display_mut(s1) {
+                display.process(
+                    concat!(
+                        "\x1b[36mPS F:\\AgentWorkbench>\x1b[0m codex\r\n",
+                        "\x1b[2mOpenAI Codex · workspace F:\\AgentWorkbench\x1b[0m\r\n\r\n",
+                        "\x1b[2m›\x1b[22m 核对精细项目树名称防截断与交接导轨精准对齐效果\r\n",
+                        "已更新 src/ui.rs 与 src/terminal_view.rs，释放行尾状态空间。\r\n",
+                        "\x1b[32m✓ 155 tests passed; 0 failed\x1b[0m\r\n\r\n",
+                        "\x1b[2m›\x1b[22m 验证收起项目树窄轨、并行监看卡片与提示词足迹多行回看体验\r\n",
+                        "\x1b[34m• 正在渲染五组离屏画面进行视觉验收\x1b[0m\r\n",
+                    )
+                    .as_bytes(),
+                );
+                display.index_turns(true);
+                display.refresh_watch_preview();
+            }
+            if let Some(display) = state.terminal_display_mut(s2) {
+                display.process(
+                    "已完成 Antigravity 原生历史合并排序验证。\r\n✓ 已交接至 Claude Code #3\r\n"
+                        .as_bytes(),
+                );
+                display.refresh_watch_preview();
+            }
+            if let Some(display) = state.terminal_display_mut(s3) {
+                display.process(
+                    "接棒文档已读取，准备验证侧栏布局与单测。\r\n◆ 是否允许执行 cargo test --locked？\r\n"
+                        .as_bytes(),
+                );
+                display.refresh_watch_preview();
+            }
+            if let Some(display) = state.terminal_display_mut(s4) {
+                display.process(
+                    "已读取 wx-writer-studio 配置并生成草稿。\r\n◆ 是否允许执行 npm test？\r\n"
+                        .as_bytes(),
+                );
+                display.refresh_watch_preview();
+            }
+            (state, s1)
+        };
+
+        // 1. Refined project tree + multi-line prompt trail (1240x780)
+        let (mut state1, _) = build_demo_state();
+        state1.parallel_watch_open = false;
+        render_shot("upgrade-tree-1240.png", state1, (1240.0, 780.0));
+
+        // 2. Pending queue modal open (1240x780)
+        let (mut state2, _) = build_demo_state();
+        state2.open_pending_queue();
+        render_shot("upgrade-pending-modal-1240.png", state2, (1240.0, 780.0));
+
+        // 3. Collapsed rail + bottom prompt trail + replay highlight & floating return (1240x780)
+        let (mut state3, s1) = build_demo_state();
+        state3.toggle_sidebar_collapsed();
+        let mut runtime3 =
+            rune::Runtime::new(state3, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..10 {
+            runtime3.frame(1.0 / 60.0);
+        }
+        if let Some(([x, y, w, h], _)) = runtime3.presented(&format!("terminal-command-{s1}-1")) {
+            runtime3.pointer_down(x + w * 0.5, y + h * 0.5);
+            runtime3.pointer_up(x + w * 0.5, y + h * 0.5);
+        }
+        for _ in 0..25 {
+            runtime3.frame(1.0 / 60.0);
+        }
+        let mut renderer3 = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let out3 = Offscreen::new(&gpu.device, 1240, 780);
+        renderer3.upload_images(&gpu.device, &gpu.queue, &mut runtime3.images);
+        renderer3.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &mut runtime3.text.atlas,
+            &runtime3.instances,
+            (out3.width, out3.height),
+        );
+        let mut enc3 = gpu.device.create_command_encoder(&Default::default());
+        renderer3.draw(&mut enc3, &out3.view, runtime3.clear_color());
+        out3.copy(&mut enc3);
+        renderer3.submit(&gpu.queue, enc3);
+        let rgba3 = out3.read(&gpu.device);
+        write_png(
+            &out_dir.join("upgrade-collapsed-rail-1240.png"),
+            out3.width,
+            out3.height,
+            &rgba3,
+        )
+        .unwrap();
+
+        // 4. Parallel watch + bottom prompt trail coexistence (1240x780)
+        let (mut state4, _) = build_demo_state();
+        state4.outline_open = Some(true);
+        render_shot("upgrade-parallel-watch-1240.png", state4, (1240.0, 780.0));
+
+        // 5. Compact 900x560 with parallel watch open
+        let (mut state5, _) = build_demo_state();
+        state5.watch_popup = true;
+        render_shot("upgrade-compact-900.png", state5, (900.0, 560.0));
+        let (state6, _) = build_demo_state();
+        render_shot("watch-default-1240.png", state6, (1240.0, 780.0));
+        let (state7, _) = build_demo_state();
+        render_shot("watch-strip-900.png", state7, (900.0, 560.0));
+        let (state8, _) = build_demo_state();
+        render_shot("watch-default-1440.png", state8, (1440.0, 900.0));
     }
 }

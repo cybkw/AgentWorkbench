@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -24,14 +25,16 @@ use crate::launch::{
     powershell_for_agent,
 };
 use crate::projects::{
-    Catalog, ConversationMessages, HistorySnapshot, Project, canonical_compatible_path,
-    delete_conversation, load_history, normalized_path_len, prompt_title, same_path,
+    Catalog, Conversation, ConversationMessages, HistoryMatches, HistorySnapshot, Project,
+    SearchDocument, canonical_compatible_path, delete_conversation, load_history,
+    normalized_path_len, prompt_title, same_path, search_history,
 };
 use crate::quota::{QuotaAccount, QuotaLabel, QuotaRefresh};
 use crate::terminal_links::{LinkTarget, resolve_local};
 use crate::terminal_view::{TerminalDisplay, terminal_key};
 
 const EXITED_TERMINAL_LIMIT: usize = 8;
+pub const HISTORY_PAGE: usize = 30;
 const SOURCE_START_TIMEOUT: Duration = Duration::from_secs(12);
 const SOURCE_FINISH_TIMEOUT: Duration = Duration::from_secs(90);
 const LEDGER_GRACE: Duration = Duration::from_secs(4);
@@ -94,6 +97,7 @@ pub enum LauncherHover {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalLauncher {
     pub project: usize,
+    pub anchor_key: String,
     pub agents: Vec<Agent>,
     pub accounts: Vec<(Agent, Vec<AgentAccount>)>,
     pub selected_agent: Option<Agent>,
@@ -116,9 +120,31 @@ impl TerminalLauncher {
 
 pub struct HistoryResume {
     project_path: PathBuf,
-    cwd: PathBuf,
+    pub cwd: PathBuf,
     session: ResumeSession,
-    title: String,
+    pub title: String,
+    pub agent: String,
+    pub session_id: String,
+}
+
+pub struct HistorySearch {
+    pub query: TextEdit,
+    documents: Option<Arc<[SearchDocument]>>,
+    request: Latest<HistoryMatches>,
+    active: Option<Arc<()>>,
+    pub hits: Option<HistoryMatches>,
+}
+
+impl HistorySearch {
+    fn reset(&mut self) {
+        self.request.cancel();
+        self.active = None;
+        self.hits = None;
+        self.documents = None;
+    }
+    pub fn pending(&self) -> bool {
+        self.active.is_some()
+    }
 }
 
 pub struct HistoryDeletion {
@@ -148,6 +174,8 @@ pub struct Session {
     pub workflow_doc: Option<(SessionWorkflow, PathBuf)>,
     codex_home: Option<PathBuf>,
     last_output_at: Option<Instant>,
+    watch_preview_dirty: bool,
+    watch_preview_refreshed_at: Option<Instant>,
     pty_pending: bool,
     manual_input: u64,
     handover_observed: Option<Status>,
@@ -171,6 +199,8 @@ struct TerminalUpdate {
     commands_changed: bool,
     title_changed: bool,
 }
+
+const WATCH_PREVIEW_THROTTLE: Duration = Duration::from_millis(250);
 
 impl Session {
     pub fn working_dir(&self) -> &Path {
@@ -407,6 +437,9 @@ impl Session {
                 .display
                 .index_turns(matches!(self.agent, Some((Agent::Codex, _))));
         }
+        if update.output || update.exited {
+            self.watch_preview_dirty = true;
+        }
         update
     }
 }
@@ -523,9 +556,18 @@ pub struct State {
     pub project_filter: TextEdit,
     pub sidebar_width: Option<f32>,
     pub sidebar_list_width: Option<f32>,
+    pub sidebar_collapsed: bool,
     pub window_width: f32,
     pub outline_open: Option<bool>,
+    pub parallel_watch_open: bool,
+    pub watch_popup: bool,
+    pub compact_workspace: bool,
+    pub pending_strip_hidden: bool,
+    pub previous_session: Option<u64>,
+    pub pending_queue_open: bool,
     pub history_agent_filter: Option<String>,
+    pub history_search: HistorySearch,
+    pub resume_dialog: Option<HistoryResume>,
     pub agent_icons: Option<AgentIcons>,
     pub catalog_busy: bool,
     pub project: Option<usize>,
@@ -550,6 +592,7 @@ pub struct State {
     ime_owner: Option<u64>,
     next_session: u64,
     pub closing: Option<CloseTarget>,
+    pub settings_open: bool,
     pub quit_dialog: bool,
     pub terminal_launcher: Option<TerminalLauncher>,
     pub history: History,
@@ -615,9 +658,24 @@ impl State {
             project_filter: TextEdit::default(),
             sidebar_width: None,
             sidebar_list_width: None,
+            sidebar_collapsed: false,
             window_width: 1240.0,
             outline_open: None,
+            parallel_watch_open: true,
+            watch_popup: false,
+            compact_workspace: false,
+            pending_strip_hidden: false,
+            previous_session: None,
+            pending_queue_open: false,
             history_agent_filter: None,
+            history_search: HistorySearch {
+                query: TextEdit::default(),
+                documents: None,
+                request: Latest::default().debounce(Duration::from_millis(180)),
+                active: None,
+                hits: None,
+            },
+            resume_dialog: None,
             agent_icons: None,
             catalog_busy: false,
             section: Section::Terminal,
@@ -641,6 +699,7 @@ impl State {
             ime_owner: None,
             next_session: 1,
             closing: None,
+            settings_open: false,
             quit_dialog: false,
             terminal_launcher: None,
             history: History::Empty,
@@ -681,6 +740,7 @@ impl State {
         let wake = waker.clone();
         self.prompt_inbox = Inbox::open(move || wake()).ok();
         self.history_request.set_waker(waker.clone());
+        self.history_search.request.set_waker(waker.clone());
         self.history_messages_request.set_waker(waker.clone());
         self.history_delete_request.set_waker(waker.clone());
         self.history_fork_request.set_waker(waker.clone());
@@ -960,6 +1020,8 @@ impl State {
             workflow_doc: None,
             codex_home: None,
             last_output_at: None,
+            watch_preview_dirty: false,
+            watch_preview_refreshed_at: None,
             pty_pending: false,
             manual_input: 0,
             handover_observed: None,
@@ -979,6 +1041,12 @@ impl State {
     }
 
     #[cfg(test)]
+    pub fn select_project_session_for_test(&mut self, project: usize, id: u64) {
+        self.project = Some(project);
+        self.selected_sessions.insert(project, id);
+    }
+
+    #[cfg(test)]
     pub fn set_codex_home_for_test(&mut self, id: u64, codex_home: Option<PathBuf>) {
         if let Some(session) = self.session_mut(id) {
             session.codex_home = codex_home;
@@ -994,6 +1062,7 @@ impl State {
     ) {
         self.terminal_launcher = Some(TerminalLauncher {
             project,
+            anchor_key: format!("new-terminal-{project}"),
             agents,
             accounts,
             selected_agent: None,
@@ -1064,6 +1133,12 @@ impl State {
     }
 
     pub fn select_project(&mut self, project: usize, tx: &mut Tx) {
+        if self.project != Some(project)
+            && let Some(previous) = self.selected_session()
+        {
+            self.previous_session = Some(previous.id);
+        }
+        self.watch_popup = false;
         self.cancel_history_fork();
         self.project = Some(project);
         self.focus_on_launch = None;
@@ -1079,6 +1154,7 @@ impl State {
     }
 
     pub fn set_section(&mut self, section: Section, tx: &mut Tx) {
+        self.watch_popup = false;
         self.cancel_history_fork();
         self.section = section;
         self.focus_on_launch = None;
@@ -1099,6 +1175,10 @@ impl State {
     }
 
     pub fn request_quit(&mut self, tx: &mut Tx) {
+        self.resume_dialog = None;
+        self.watch_popup = false;
+        self.settings_open = false;
+        self.pending_queue_open = false;
         self.quit_dialog = true;
         tx.instant();
     }
@@ -1119,12 +1199,10 @@ impl State {
         self.outline_open.unwrap_or(self.window_width >= 1040.0)
     }
 
-    pub fn toggle_outline(&mut self) {
-        let next = !self.outline_visible();
-        self.outline_open = Some(next);
-    }
-
     fn clear_history(&mut self) {
+        self.history_search.reset();
+        self.history_search.query = TextEdit::default();
+        self.resume_dialog = None;
         self.history_request.cancel();
         self.select_history_conversation(None);
         self.history_deletion = None;
@@ -1134,6 +1212,8 @@ impl State {
 
     pub fn refresh_history(&mut self) {
         let Some(project) = self.project else { return };
+        self.history_search.reset();
+        self.resume_dialog = None;
         self.refresh_launcher_discovery();
         let path = self.catalog.projects[project].path.clone();
         if matches!(
@@ -1220,6 +1300,56 @@ impl State {
         } else {
             self.shell_request.cancel();
         }
+    }
+
+    pub fn matches_history(&self, index: usize, conv: &Conversation) -> bool {
+        self.history_agent_filter
+            .as_deref()
+            .is_none_or(|agent| conv.agent == agent)
+            && !self.history_search.pending()
+            && self
+                .history_search
+                .hits
+                .as_ref()
+                .is_none_or(|hits| hits.indices.contains(&index))
+    }
+
+    pub fn select_history_page(&mut self, page: usize) {
+        self.history_page = page;
+        let index = match &self.history {
+            History::Ready(snapshot) => snapshot
+                .conversations
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| self.matches_history(*i, c))
+                .nth(page * HISTORY_PAGE)
+                .map(|(i, _)| i),
+            _ => None,
+        };
+        self.select_history_conversation(index);
+    }
+
+    pub fn update_history_search(&mut self) {
+        let search = &mut self.history_search;
+        search.request.cancel();
+        search.active = None;
+        search.hits = None;
+        let query = search.query.text.trim();
+        if let History::Ready(snapshot) = &self.history
+            && !query.is_empty()
+        {
+            let docs = search
+                .documents
+                .get_or_insert_with(|| snapshot.search_documents())
+                .clone();
+            let active = Arc::new(());
+            let guard = Arc::downgrade(&active);
+            search.active = Some(active);
+            search.request.request_opt(query.to_owned(), move |query| {
+                search_history(&docs, &query, || guard.strong_count() == 0)
+            });
+        }
+        self.select_history_page(0);
     }
 
     pub fn select_history_conversation(&mut self, index: Option<usize>) {
@@ -1345,6 +1475,8 @@ impl State {
             project_path: project.path.clone(),
             cwd: cwd.clone(),
             session: ResumeSession::from_history(&conversation.agent, &conversation.session_id)?,
+            agent: conversation.agent.clone(),
+            session_id: conversation.session_id.clone(),
             title: conversation.title(),
         })
     }
@@ -1435,6 +1567,10 @@ impl State {
     }
 
     pub fn open_terminal_launcher(&mut self, project: usize) {
+        self.open_terminal_launcher_at(project, format!("new-terminal-{project}"));
+    }
+
+    pub fn open_terminal_launcher_at(&mut self, project: usize, anchor_key: impl Into<String>) {
         if self.catalog_busy || project >= self.catalog.projects.len() {
             return;
         }
@@ -1446,12 +1582,66 @@ impl State {
         );
         self.terminal_launcher = Some(TerminalLauncher {
             project,
+            anchor_key: anchor_key.into(),
             agents,
             accounts,
             selected_agent: None,
             hovered: None,
             pointer_entered: false,
         });
+    }
+
+    pub fn toggle_sidebar_collapsed(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.terminal_launcher = None;
+    }
+
+    pub fn toggle_parallel_watch(&mut self) {
+        let open = if self.compact_workspace {
+            &mut self.watch_popup
+        } else {
+            &mut self.parallel_watch_open
+        };
+        *open = !*open;
+        if *open {
+            self.pending_strip_hidden = false;
+            self.refresh_watched_previews();
+        }
+    }
+
+    fn refresh_watched_previews(&mut self) {
+        let now = Instant::now();
+        let active_id = self.selected_session().map(|session| session.id);
+        for session in &mut self.sessions {
+            if session.process.is_some() && Some(session.id) != active_id {
+                session.display.refresh_watch_preview();
+                session.watch_preview_dirty = false;
+                session.watch_preview_refreshed_at = Some(now);
+            }
+        }
+    }
+
+    pub fn open_pending_queue(&mut self) {
+        self.watch_popup = false;
+        let now = Instant::now();
+        for session in &mut self.sessions {
+            if session.process.is_some() && matches!(session.agent, Some((_, Status::Blocked))) {
+                session.display.refresh_watch_preview();
+                session.watch_preview_dirty = false;
+                session.watch_preview_refreshed_at = Some(now);
+            }
+        }
+        self.pending_queue_open = true;
+    }
+
+    pub fn close_pending_queue(&mut self, tx: &mut Tx) {
+        self.pending_queue_open = false;
+        if self.section == Section::Terminal
+            && let Some(session) = self.selected_session()
+        {
+            tx.focus_when_shown(terminal_key(session.id), false);
+        }
+        tx.instant();
     }
 
     pub fn close_terminal_launcher(&mut self, _tx: &mut Tx) {
@@ -1719,6 +1909,8 @@ impl State {
                     workflow_doc: None,
                     codex_home,
                     last_output_at: None,
+                    watch_preview_dirty: false,
+                    watch_preview_refreshed_at: None,
                     pty_pending: false,
                     manual_input: 0,
                     handover_observed: None,
@@ -1747,6 +1939,9 @@ impl State {
                     session.refresh_external_root(project_entry);
                 }
                 self.sessions.insert(index, session);
+                if requested_focus && let Some(old) = self.selected_session() {
+                    self.previous_session = Some(old.id);
+                }
                 let selected = self.selected_sessions.entry(project).or_insert(id);
                 if requested_focus {
                     *selected = id;
@@ -2649,7 +2844,16 @@ impl State {
             .find(|session| session.id == id)
             .map(|s| s.project)
         {
+            if self.project == Some(project)
+                && let Some(previous) = self.selected_session().filter(|s| s.id != id)
+            {
+                self.previous_session = Some(previous.id);
+            }
+            self.project_filter = TextEdit::default();
+            self.collapsed_projects.remove(&project);
+            self.watch_popup = false;
             self.pending_session_reveal = None;
+            self.pending_queue_open = false;
             self.cancel_history_fork();
             if self.section == Section::History {
                 self.clear_history();
@@ -2658,16 +2862,24 @@ impl State {
             self.selected_sessions.insert(project, id);
             if self.project != Some(project) {
                 self.select_project(project, tx);
-                return;
+            } else {
+                self.focus_on_launch = None;
+                self.notice = None;
+                self.closing = None;
+                self.focus_terminal(tx);
             }
-            self.focus_on_launch = None;
-            self.notice = None;
-            self.closing = None;
-            self.focus_terminal(tx);
+            if self.parallel_watch_open && !self.compact_workspace {
+                self.refresh_watched_previews();
+            }
         }
     }
 
     pub fn reveal_pending_session(&mut self, project: usize, id: u64, tx: &mut Tx) {
+        if self.sidebar_collapsed {
+            self.open_pending_queue();
+            tx.instant();
+            return;
+        }
         self.pending_session_reveal = Some(id);
         self.collapsed_projects.remove(&project);
         if !self.project_filter.text.is_empty() {
@@ -2701,7 +2913,12 @@ impl State {
 
     pub fn dismiss_terminal_rename(&mut self, tx: &mut Tx) {
         if let Some(rename) = self.terminal_rename.take() {
-            tx.focus_when_shown(format!("select-agent-{}", rename.id), false);
+            let key = if self.sidebar_collapsed {
+                format!("rail-session-{}", rename.id)
+            } else {
+                format!("select-agent-{}", rename.id)
+            };
+            tx.focus_when_shown(key, false);
             tx.instant();
         }
     }
@@ -3126,17 +3343,18 @@ impl State {
                     {
                         self.history_agent_filter = None;
                     }
-                    let selected = snapshot.conversations.iter().position(|conv| {
-                        self.history_agent_filter
-                            .as_deref()
-                            .is_none_or(|agent| conv.agent == agent)
-                    });
                     self.history = History::Ready(snapshot);
-                    self.select_history_conversation(selected);
+                    self.update_history_search();
                 }
                 Err(error) => self.history = History::Error(error.to_string()),
             }
             changed |= self.section == Section::History;
+        }
+        if let Some(hits) = self.history_search.request.take() {
+            self.history_search.hits = Some(hits);
+            self.history_search.active = None;
+            self.select_history_page(0);
+            changed = true;
         }
         if let Some((index, result)) = self.history_messages_request.take()
             && self.conversation == Some(index)
@@ -3256,9 +3474,11 @@ impl State {
         let mut exited_sessions = Vec::new();
         let session_count = self.sessions.len();
         let mut remaining = PTY_EVENTS_PER_POLL;
-        let deadline = Instant::now() + PTY_POLL_TIME;
+        let poll_started = Instant::now();
+        let deadline = poll_started + PTY_POLL_TIME;
         let mut next = None;
         let mut needs_poll = false;
+        let mut watch_wake: Option<Duration> = None;
         // Keep session storage order for the sidebar. Rotate only the polling order.
         for step in 0..session_count {
             let index = (self.next_pty_poll + step) % session_count;
@@ -3292,6 +3512,30 @@ impl State {
             changed |= update.title_changed
                 || update.agent_changed
                 || (update.commands_changed && visible == Some(session.id));
+            let pending = matches!(session.agent, Some((_, Status::Blocked)));
+            let watching = if self.compact_workspace {
+                self.watch_popup || (pending && !self.pending_strip_hidden)
+            } else {
+                self.parallel_watch_open
+            };
+            let watch_visible = (watching
+                && self.section == Section::Terminal
+                && visible.is_some()
+                && visible != Some(session.id))
+                || (self.pending_queue_open && pending);
+            if watch_visible && session.watch_preview_dirty {
+                if let Some(last) = session.watch_preview_refreshed_at
+                    && let Some(wait) = WATCH_PREVIEW_THROTTLE
+                        .checked_sub(poll_started.saturating_duration_since(last))
+                    && !wait.is_zero()
+                {
+                    watch_wake = Some(watch_wake.map_or(wait, |prev| prev.min(wait)));
+                } else {
+                    session.watch_preview_dirty = false;
+                    session.watch_preview_refreshed_at = Some(poll_started);
+                    changed |= session.display.refresh_watch_preview();
+                }
+            }
             if update.output {
                 if session.handover_from.is_some() && session.agent.is_none() {
                     session.handover_launch_failed =
@@ -3323,6 +3567,8 @@ impl State {
         }
         if needs_poll {
             tx.wake_after(Duration::from_millis(1));
+        } else if let Some(wait) = watch_wake {
+            tx.wake_after(wait);
         }
         if !exited_sessions.is_empty() {
             for id in exited_sessions {
@@ -4046,6 +4292,8 @@ mod tests {
                 workflow_doc: None,
                 codex_home: None,
                 last_output_at: None,
+                watch_preview_dirty: false,
+                watch_preview_refreshed_at: None,
                 pty_pending: false,
                 manual_input: 0,
                 handover_observed: None,
@@ -4105,6 +4353,8 @@ mod tests {
                 workflow_doc: None,
                 codex_home: None,
                 last_output_at: None,
+                watch_preview_dirty: false,
+                watch_preview_refreshed_at: None,
                 pty_pending: false,
                 manual_input: 0,
                 handover_observed: None,
@@ -4270,6 +4520,8 @@ mod tests {
             workflow_doc: None,
             codex_home: None,
             last_output_at: None,
+            watch_preview_dirty: false,
+            watch_preview_refreshed_at: None,
             pty_pending: false,
             manual_input: 0,
             handover_observed: None,

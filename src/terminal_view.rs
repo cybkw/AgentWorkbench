@@ -28,8 +28,15 @@ const SCROLLBAR_THUMB_MAX: f32 = 72.0;
 const SCROLL_BADGE_WIDTH: f32 = 52.0;
 const SCROLL_BADGE_HEIGHT: f32 = 24.0;
 const SCROLL_BADGE_GAP: f32 = 6.0;
-const COMMAND_LIST_WIDTH: f32 = 188.0;
-const COMMAND_ROW_HEIGHT: f32 = 26.0;
+const COMMAND_LIST_WIDTH: f32 = 216.0;
+const COMMAND_CARD_HEIGHT: f32 = 76.0;
+const COMMAND_CARD_GAP: f32 = 6.0;
+const COMMAND_CARD_SLOT_HEIGHT: f32 = COMMAND_CARD_HEIGHT + COMMAND_CARD_GAP;
+const BOTTOM_TRAIL_HEIGHT: f32 = 54.0;
+const BOTTOM_TRAIL_CARD_WIDTH: f32 = 268.0;
+const PROMPT_PREVIEW_CHARS: usize = 88;
+const WATCH_SNIPPET_LINES: usize = 3;
+const WATCH_SNIPPET_LINE_CHARS: usize = 72;
 const COMMAND_LIMIT: usize = 2_000;
 const COMMAND_CONTEXT_LIMIT: usize = 8 * 1024 * 1024;
 const COMMAND_FRAME_LIMIT: usize = 128;
@@ -56,12 +63,6 @@ const SURFACE_MUTED: Color = Color {
     b: 0.008568,
     a: 1.0,
 };
-const SURFACE_RAISED: Color = Color {
-    r: 0.008568,
-    g: 0.009721,
-    b: 0.013702,
-    a: 1.0,
-};
 const HAIRLINE: Color = Color {
     r: 0.016807,
     g: 0.019382,
@@ -86,6 +87,22 @@ const SELECTION: Color = Color {
     b: 1.0,
     a: 0.22,
 };
+
+fn hex_color(hex: u32, alpha: f32) -> Color {
+    let channel = |shift: u32| rune::color::srgb_decode(((hex >> shift) & 0xff) as f32 / 255.0);
+    Color {
+        r: channel(16),
+        g: channel(8),
+        b: channel(0),
+        a: alpha,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrailLayout {
+    Side,
+    Bottom,
+}
 
 const SELECTION_AUTOSCROLL_MIN_LPS: f32 = 8.0;
 const SELECTION_AUTOSCROLL_MAX_LPS: f32 = 90.0;
@@ -240,6 +257,7 @@ pub struct TerminalDisplay {
     turns: TurnIndex,
     context: Option<CommandContext>,
     alt_scroll: AltScroll,
+    watch_preview: Rc<str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,6 +328,7 @@ struct InlineTurn {
 struct Command {
     number: usize,
     preview: Rc<str>,
+    recorded_at: Rc<str>,
     context: Option<(Weak<CommandFrame>, u16)>,
     antigravity: Option<Rc<antigravity::Prompt>>,
 }
@@ -400,6 +419,7 @@ impl TurnIndex {
         commands.push_back(Command {
             number: self.next_number,
             preview: Rc::from(preview),
+            recorded_at: current_clock_hm(),
             context,
             antigravity: None,
         });
@@ -754,13 +774,122 @@ fn codex_message_text(screen: &vt100::Screen, row: u16) -> Option<String> {
     Some(content.trim().to_owned())
 }
 
+fn current_clock_hm() -> Rc<str> {
+    let ts = crate::platform::local_timestamp();
+    if ts.len() >= 16 {
+        Rc::from(&ts[11..16])
+    } else {
+        Rc::from("")
+    }
+}
+
 fn prompt_preview(text: &str) -> String {
     let mut chars = text.chars();
-    let mut preview: String = chars.by_ref().take(64).collect();
+    let mut preview: String = chars.by_ref().take(PROMPT_PREVIEW_CHARS).collect();
     if chars.next().is_some() {
         preview.push('…');
     }
     preview
+}
+
+fn truncate_watch_line(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(WATCH_SNIPPET_LINE_CHARS).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn is_watch_noise_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(trimmed, ">" | "❯" | "›" | "$") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "? for shortcuts"
+        || lower.starts_with("? for shortcuts")
+        || lower.starts_with("shift+tab")
+        || lower.starts_with("ctrl+o to expand")
+        || lower.starts_with("ctrl+c to exit")
+    {
+        return true;
+    }
+    trimmed.chars().all(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '─' | '━'
+                    | '┄'
+                    | '┈'
+                    | '═'
+                    | '│'
+                    | '┃'
+                    | '┌'
+                    | '┐'
+                    | '└'
+                    | '┘'
+                    | '├'
+                    | '┤'
+                    | '┬'
+                    | '┴'
+                    | '┼'
+                    | '╭'
+                    | '╮'
+                    | '╰'
+                    | '╯'
+                    | '-'
+                    | '='
+                    | '_'
+                    | '*'
+                    | '~'
+                    | '·'
+                    | '•'
+            )
+    })
+}
+
+fn extract_watch_snippet(screen: &vt100::Screen) -> String {
+    let (rows_count, cols) = screen.size();
+    let raw_rows: Vec<String> = screen.rows(0, cols.get()).collect();
+    let mut logical = Vec::with_capacity(raw_rows.len());
+    let mut current = String::new();
+    for (idx, raw) in raw_rows.into_iter().enumerate() {
+        let wrapped = idx < usize::from(rows_count.get()) && screen.row_wrapped(idx as u16);
+        current.push_str(&raw);
+        if !wrapped {
+            logical.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        logical.push(current);
+    }
+    let mut kept = Vec::with_capacity(WATCH_SNIPPET_LINES);
+    let mut fallback: Option<&str> = None;
+    for raw in logical.iter().rev() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(trimmed);
+        }
+        if is_watch_noise_line(trimmed) {
+            continue;
+        }
+        kept.push(truncate_watch_line(trimmed));
+        if kept.len() == WATCH_SNIPPET_LINES {
+            break;
+        }
+    }
+    if kept.is_empty() {
+        return fallback.map(truncate_watch_line).unwrap_or_default();
+    }
+    kept.reverse();
+    kept.join("\n")
 }
 
 struct CachedRow {
@@ -788,6 +917,7 @@ impl TerminalDisplay {
             turns: TurnIndex::default(),
             context: None,
             alt_scroll: AltScroll::default(),
+            watch_preview: Rc::from(""),
         };
         display.refresh();
         display
@@ -1042,6 +1172,30 @@ impl TerminalDisplay {
         self.context.is_some()
     }
 
+    pub fn is_replaying(&self) -> bool {
+        self.context.is_some() || self.turns.selected.is_some()
+    }
+
+    pub fn watch_preview(&self) -> &str {
+        &self.watch_preview
+    }
+
+    pub fn refresh_watch_preview(&mut self) -> bool {
+        let saved = self.parser.screen().scrollback();
+        if saved != 0 {
+            self.parser.screen_mut().set_scrollback(0);
+        }
+        let next = extract_watch_snippet(self.parser.screen());
+        if saved != 0 {
+            self.parser.screen_mut().set_scrollback(saved);
+        }
+        if self.watch_preview.as_ref() == next {
+            return false;
+        }
+        self.watch_preview = Rc::from(next);
+        true
+    }
+
     fn view_screen(&self) -> &vt100::Screen {
         self.context
             .as_ref()
@@ -1223,18 +1377,28 @@ impl TerminalDisplay {
 
     /// Positive lines move back in history. Zero returns to live output when typing resumes.
     pub fn scroll(&mut self, lines: i32) {
-        if lines == 0 && self.showing_command_context() {
-            self.leave_command_context();
+        if lines == 0 {
+            let had_selection = self.turns.selected.take().is_some()
+                || self.turns.selected_command.take().is_some();
+            if self.showing_command_context() {
+                self.leave_command_context();
+                return;
+            }
+            if !self.scroll_to(0) && had_selection {
+                self.dirty = true;
+                self.refresh();
+            }
             return;
         }
-        let target = if lines == 0 {
-            0
-        } else {
-            self.view_screen()
-                .scrollback()
-                .saturating_add_signed(lines as isize)
-        };
+        let target = self
+            .view_screen()
+            .scrollback()
+            .saturating_add_signed(lines as isize);
         self.scroll_to(target);
+        if lines < 0 && target == 0 && self.context.is_none() {
+            self.turns.selected = None;
+            self.turns.selected_command = None;
+        }
     }
 
     fn scroll_to(&mut self, offset: usize) -> bool {
@@ -1277,7 +1441,12 @@ impl TerminalDisplay {
                 thumb.height * 0.5
             };
         }
-        self.scroll_to(thumb.offset(drag.y - drag.data, history));
+        let next = thumb.offset(drag.y - drag.data, history);
+        self.scroll_to(next);
+        if next == 0 && self.context.is_none() {
+            self.turns.selected = None;
+            self.turns.selected_command = None;
+        }
     }
 
     fn drag_scroll_badge(&mut self, drag: &mut Drag, track_height: f32) {
@@ -1294,7 +1463,12 @@ impl TerminalDisplay {
         if drag.phase == Phase::Down {
             drag.data = thumb.top;
         }
-        self.scroll_to(thumb.offset(drag.data + drag.dy, history));
+        let next = thumb.offset(drag.data + drag.dy, history);
+        self.scroll_to(next);
+        if next == 0 && self.context.is_none() {
+            self.turns.selected = None;
+            self.turns.selected_command = None;
+        }
     }
 
     fn alt_wheel_enabled(&self) -> bool {
@@ -1920,9 +2094,30 @@ pub fn terminal_view<S: 'static>(
     )
 }
 
+#[cfg(test)]
 pub fn terminal_view_with_outline<S: 'static>(
     display: &TerminalDisplay,
     (id, show_outline): (u64, bool),
+    input: impl Fn(&mut S, Vec<u8>) + Copy + 'static,
+    resize: impl Fn(&mut S, u16, u16) + Copy + 'static,
+    scroll: impl Fn(&mut S, i32) + Copy + 'static,
+    display_mut: impl Fn(&mut S) -> Option<&mut TerminalDisplay> + Copy + 'static,
+    open_link: impl Fn(&mut S, LinkTarget, &mut Tx) + 'static,
+) -> El {
+    terminal_view_with_trail_layout(
+        display,
+        (id, show_outline, TrailLayout::Side),
+        input,
+        resize,
+        scroll,
+        display_mut,
+        open_link,
+    )
+}
+
+pub fn terminal_view_with_trail_layout<S: 'static>(
+    display: &TerminalDisplay,
+    (id, show_outline, trail_layout): (u64, bool, TrailLayout),
     input: impl Fn(&mut S, Vec<u8>) + Copy + 'static,
     resize: impl Fn(&mut S, u16, u16) + Copy + 'static,
     scroll: impl Fn(&mut S, i32) + Copy + 'static,
@@ -1936,6 +2131,7 @@ pub fn terminal_view_with_outline<S: 'static>(
     let cursor_col = cursor_col.min(cols - 1);
     let cursor_row = cursor_row.min(rows - 1);
     let viewing_context = display.showing_command_context();
+    let replaying = display.is_replaying();
     let history = screen.scrollback() != 0 || viewing_context;
     let alternate_screen = screen.alternate_screen();
     let caret_visible = !history && !screen.hide_cursor();
@@ -1999,6 +2195,10 @@ pub fn terminal_view_with_outline<S: 'static>(
         .on_key(move |s: &mut S, event, tx| {
             let ctrl = event.mods.ctrl || event.mods.cmd;
             let shift = event.mods.shift;
+            // Leave plain Ctrl+K to the interactive shell. The shifted chord bubbles to AWok.
+            if event.mods.ctrl && shift && !event.mods.alt && event.is_command('k') {
+                return false;
+            }
             if ctrl && !event.mods.alt && event.is_command('c') {
                 if let Some(selected) = display_mut(s).and_then(|display| display.selected_text()) {
                     if !selected.is_empty() {
@@ -2025,6 +2225,11 @@ pub fn terminal_view_with_outline<S: 'static>(
                     _ => return false,
                 };
                 scroll(s, lines);
+                tx.instant();
+                return true;
+            }
+            if replaying && !ctrl && !shift && !event.mods.alt && event.key == Key::Escape {
+                scroll(s, 0);
                 tx.instant();
                 return true;
             }
@@ -2064,7 +2269,7 @@ pub fn terminal_view_with_outline<S: 'static>(
             let Some(bytes) = key_bytes(event, app_cursor) else {
                 return false;
             };
-            if history {
+            if history || replaying {
                 scroll(s, 0);
             }
             input(s, bytes);
@@ -2131,8 +2336,8 @@ pub fn terminal_view_with_outline<S: 'static>(
             el().key("terminal-turn-highlight")
                 .pin(Some(0.0), Some(row as f32 * ROW_HEIGHT), Some(0.0), None)
                 .h(ROW_HEIGHT)
-                .fill(ACCENT.alpha(0.10))
-                .border_sides([0.0, 0.0, 0.0, 2.0], ACCENT)
+                .fill(ACCENT.alpha(0.14))
+                .border_sides([0.0, 0.0, 0.0, 3.0], hex_color(0x6ed6d3, 0.95))
                 .inert()
                 .a11y_hidden(),
         );
@@ -2158,14 +2363,61 @@ pub fn terminal_view_with_outline<S: 'static>(
     }
     let (scrollbar_track, scroll_badge) =
         terminal_edge_scrollbar(display, id, input, scroll, display_mut);
+    let return_live_float = replaying.then(|| {
+        let label_text = if display
+            .context
+            .as_ref()
+            .is_some_and(|context| context.summary_only)
+        {
+            "↓ 摘要 · 返回实时  Esc"
+        } else {
+            "↓ 返回实时  Esc"
+        };
+        row()
+            .key(format!("terminal-return-live-float-{id}"))
+            .role("button")
+            .label("返回实时输出")
+            .help("退出回看模式并回到最新终端输出（Esc）")
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .paint_order(3)
+            .pin(
+                None,
+                None,
+                Some(SCROLLBAR_WIDTH + SCROLL_BADGE_GAP + SCROLL_BADGE_WIDTH + 12.0),
+                Some(14.0),
+            )
+            .h(28.0)
+            .px(12.0)
+            .center()
+            .radius(8.0)
+            .continuous_corners()
+            .fill(hex_color(0x6ed6d3, 0.92))
+            .hover(hex_color(0x8eeae6, 0.98))
+            .border(1.0, hex_color(0xdffffb, 0.38))
+            .shadow(4.0, 16.0, hex_color(0x000000, 0.55))
+            .child(
+                text(label_text)
+                    .font(TextStyle::new(11.5, 650.0))
+                    .color(hex_color(0x072625, 1.0))
+                    .a11y_hidden(),
+            )
+            .on_press_tx(move |s: &mut S, tx| {
+                scroll(s, 0);
+                tx.focus(terminal_key(id), false);
+                tx.instant();
+            })
+    });
     let terminal_pane = row()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
+        .min_h(0.0)
         .gap(4.0)
         .child(terminal)
         .child(scrollbar_track)
         .child(scroll_badge)
+        .children(return_live_float)
         .on_wheel(move |s: &mut S, event, tx| {
             let Some(lines) = wheel_lines(event) else {
                 return false;
@@ -2189,15 +2441,32 @@ pub fn terminal_view_with_outline<S: 'static>(
         });
     let has_outline =
         show_outline && (!display.turns.commands.is_empty() || display.showing_command_context());
-    row()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .padding(VIEW_INSET)
-        .gap(8.0)
-        .fill(BACKGROUND)
-        .child(terminal_pane)
-        .children(has_outline.then(|| command_list(display, id, display_mut)))
+    if has_outline && trail_layout == TrailLayout::Bottom {
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(BACKGROUND)
+            .child(
+                row()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .padding(VIEW_INSET)
+                    .child(terminal_pane),
+            )
+            .child(bottom_command_strip(display, id, display_mut))
+    } else {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(VIEW_INSET)
+            .gap(8.0)
+            .fill(BACKGROUND)
+            .child(terminal_pane)
+            .children(has_outline.then(|| command_list(display, id, display_mut)))
+    }
 }
 
 fn terminal_edge_scrollbar<S: 'static>(
@@ -2434,43 +2703,56 @@ fn command_list<S: 'static>(
 ) -> El {
     let commands = Rc::clone(&display.turns.commands);
     let keys = Rc::clone(&commands);
+    let total = commands.len();
     let selected = display.turns.selected_command;
-    let version = (id, display.turns.next_number);
+    let replaying = display.is_replaying();
+    let latest_number = commands.back().map(|command| command.number);
+    let active_number = selected.or(latest_number);
+    let version = (id, display.turns.next_number, selected, replaying);
     let list = col()
         .key(format!("terminal-command-rows-{id}"))
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows(
-            commands.len(),
-            COMMAND_ROW_HEIGHT,
+            total,
+            COMMAND_CARD_SLOT_HEIGHT,
             move |_: &S, i| format!("terminal-command-{id}-{}", keys[i].number).into(),
             move |_: &S, i| {
                 let Command {
-                    number, preview, ..
+                    number,
+                    preview,
+                    recorded_at,
+                    ..
                 } = &commands[i];
                 let number = *number;
-                let is_selected = selected == Some(number);
-                row()
+                let is_hot = active_number == Some(number);
+                let has_next = i + 1 < total;
+                let card = col()
                     .w_full()
-                    .h(COMMAND_ROW_HEIGHT)
-                    .gap(6.0)
-                    .px(7.0)
-                    .center_y()
-                    .radius(6.0)
+                    .h(COMMAND_CARD_HEIGHT)
+                    .pl(24.0)
+                    .pr(9.0)
+                    .py(6.0)
+                    .gap(3.0)
+                    .radius(8.0)
                     .continuous_corners()
                     .role("button")
                     .focusable(true)
                     .cursor(Cursor::Pointer)
-                    .hover(SURFACE_RAISED)
-                    .fill(if is_selected {
-                        ACCENT.alpha(0.12)
+                    .fill(if is_hot {
+                        hex_color(0x102022, 1.0)
                     } else {
                         Color::TRANSPARENT
                     })
+                    .hover(if is_hot {
+                        hex_color(0x152b2e, 1.0)
+                    } else {
+                        hex_color(0x1b2028, 1.0)
+                    })
                     .border(
-                        if is_selected { 1.0 } else { 0.0 },
-                        if is_selected {
-                            ACCENT.alpha(0.34)
+                        1.0,
+                        if is_hot {
+                            hex_color(0x2d595b, 1.0)
                         } else {
                             Color::TRANSPARENT
                         },
@@ -2478,21 +2760,54 @@ fn command_list<S: 'static>(
                     .label(format!("{number}. {preview}"))
                     .help(preview.as_ref())
                     .child(
-                        text(format!("{number:02}"))
-                            .font(TextStyle::new(10.5, 600.0).mono())
-                            .color(ACCENT)
-                            .a11y_hidden(),
+                        row()
+                            .w_full()
+                            .h(15.0)
+                            .center_y()
+                            .justify_between()
+                            .a11y_hidden()
+                            .child(
+                                text(format!("{number:02}"))
+                                    .font(TextStyle::new(11.0, 620.0).mono())
+                                    .color(if is_hot {
+                                        hex_color(0x6ed6d3, 1.0)
+                                    } else {
+                                        hex_color(0x93a7bc, 1.0)
+                                    }),
+                            )
+                            .child(
+                                row()
+                                    .gap(5.0)
+                                    .center_y()
+                                    .children((!recorded_at.is_empty()).then(|| {
+                                        text(recorded_at.as_ref())
+                                            .font(TextStyle::new(10.5, 450.0).mono())
+                                            .color(hex_color(0x8a95a8, 1.0))
+                                    }))
+                                    .child(text("↗").font(TextStyle::new(10.5, 500.0)).color(
+                                        if is_hot {
+                                            hex_color(0x6ed6d3, 0.85)
+                                        } else {
+                                            hex_color(0x6d7787, 0.72)
+                                        },
+                                    )),
+                            ),
                     )
                     .child(
-                        text(preview.as_ref())
-                            .font(TextStyle::new(
-                                11.5,
-                                if is_selected { 550.0 } else { 400.0 },
-                            ))
-                            .color(FOREGROUND)
-                            .min_w(0.0)
-                            .truncate()
-                            .a11y_hidden(),
+                        el().w_full().h(46.0).clip_rounded(2.0).a11y_hidden().child(
+                            text(preview.as_ref())
+                                .font(
+                                    TextStyle::new(11.5, if is_hot { 480.0 } else { 420.0 })
+                                        .lh(15.5),
+                                )
+                                .color(if is_hot {
+                                    hex_color(0xdaf3f2, 1.0)
+                                } else {
+                                    hex_color(0xb8c2d0, 1.0)
+                                })
+                                .w_full()
+                                .wrap_anywhere(),
+                        ),
                     )
                     .on_press_tx(move |s: &mut S, tx| {
                         if let Some(display) = display_mut(s) {
@@ -2500,69 +2815,137 @@ fn command_list<S: 'static>(
                             tx.focus(terminal_key(id), false);
                             tx.instant();
                         }
-                    })
+                    });
+                let center = 14.0;
+                let start = if i == 0 { center } else { 0.0 };
+                let end = if has_next {
+                    COMMAND_CARD_SLOT_HEIGHT
+                } else {
+                    center
+                };
+                el().w_full()
+                    .h(COMMAND_CARD_SLOT_HEIGHT)
+                    .child(card)
+                    .children((end > start).then(|| {
+                        el().absolute(11.0, start)
+                            .size(1.0, end - start)
+                            .fill(hex_color(0x354149, 0.9))
+                            .inert()
+                            .a11y_hidden()
+                    }))
+                    .child(
+                        el().absolute(8.0, center - 3.5)
+                            .size(7.0, 7.0)
+                            .radius(3.5)
+                            .fill(hex_color(if is_hot { 0x6ed6d3 } else { 0x667689 }, 1.0))
+                            .inert()
+                            .a11y_hidden(),
+                    )
             },
         )
         .virtual_rows_version(version);
-    let mut header = row()
+    let header = row()
         .w_full()
         .h(28.0)
-        .px(6.0)
+        .px(4.0)
         .center_y()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], HAIRLINE)
         .child(
-            text(format!("提示词足迹 · {}", display.prompt_count()))
-                .font(TextStyle::new(11.0, 400.0))
-                .color(MUTED),
-        );
-    if let Some(context) = &display.context {
-        let tip = if context.summary_only {
-            "当前无法定位原始上下文，点击返回实时终端"
-        } else {
-            "点击返回实时终端"
-        };
-        header = header.child(
-            el().key(format!("terminal-live-{id}"))
-                .role("button")
-                .label("回到最新输出")
-                .help(tip)
-                .focusable(true)
-                .cursor(Cursor::Pointer)
-                .px(6.0)
-                .h(20.0)
+            text("提示词足迹")
+                .font(TextStyle::new(12.0, 580.0))
+                .color(hex_color(0xd6dee7, 1.0)),
+        )
+        .child(
+            el().h(17.0)
+                .px(5.0)
                 .center()
-                .radius(5.0)
-                .continuous_corners()
-                .fill(ACCENT.alpha(0.12))
-                .hover(ACCENT.alpha(0.22))
-                .border(1.0, ACCENT.alpha(0.32))
+                .radius(4.0)
+                .fill(hex_color(0xffffff, 0.06))
                 .child(
-                    text(if context.summary_only {
-                        "摘要 · 返回"
-                    } else {
-                        "返回实时"
-                    })
-                    .font(TextStyle::new(10.5, 550.0))
-                    .color(ACCENT)
-                    .a11y_hidden(),
-                )
-                .on_press_tx(move |s: &mut S, tx| {
-                    if let Some(display) = display_mut(s) {
-                        display.scroll(0);
-                    }
-                    tx.focus(terminal_key(id), false);
-                    tx.instant();
-                }),
+                    text(display.prompt_count().to_string())
+                        .font(TextStyle::new(10.5, 520.0).mono())
+                        .color(hex_color(0xb6c1cf, 1.0)),
+                ),
         );
-    }
+    let live_label = if display
+        .context
+        .as_ref()
+        .is_some_and(|context| context.summary_only)
+    {
+        "摘要 · 返回实时"
+    } else if replaying {
+        "↓ 返回实时输出"
+    } else {
+        "已在最新输出"
+    };
+    let live_tip = if replaying {
+        "退出回看并返回最新终端输出（Esc）"
+    } else {
+        "当前正在查看最新终端输出"
+    };
+    let footer = el()
+        .key(format!("terminal-live-{id}"))
+        .role("button")
+        .label(if replaying {
+            "回到最新输出"
+        } else {
+            "已在最新输出"
+        })
+        .help(live_tip)
+        .focusable(true)
+        .cursor(if replaying {
+            Cursor::Pointer
+        } else {
+            Cursor::Default
+        })
+        .w_full()
+        .h(28.0)
+        .center()
+        .radius(6.0)
+        .continuous_corners()
+        .fill(if replaying {
+            ACCENT.alpha(0.14)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if replaying {
+            ACCENT.alpha(0.24)
+        } else {
+            hex_color(0xffffff, 0.03)
+        })
+        .border(
+            1.0,
+            if replaying {
+                ACCENT.alpha(0.38)
+            } else {
+                HAIRLINE.alpha(0.75)
+            },
+        )
+        .child(
+            text(live_label)
+                .font(TextStyle::new(11.0, if replaying { 560.0 } else { 450.0 }))
+                .color(if replaying {
+                    hex_color(0x6ed6d3, 1.0)
+                } else {
+                    MUTED
+                })
+                .a11y_hidden(),
+        )
+        .on_press_tx(move |s: &mut S, tx| {
+            if let Some(display) = display_mut(s) {
+                display.scroll(0);
+            }
+            tx.focus(terminal_key(id), false);
+            tx.instant();
+        });
     col()
         .key(format!("terminal-commands-{id}"))
         .w(COMMAND_LIST_WIDTH)
         .h_full()
         .min_h(0.0)
-        .pl(8.0)
-        .gap(4.0)
+        .pl(10.0)
+        .gap(8.0)
         .border_sides([0.0, 0.0, 0.0, 1.0], HAIRLINE)
         .child(header)
         .child(
@@ -2574,6 +2957,155 @@ fn command_list<S: 'static>(
                 .scroll(ScrollSpec { stick_bottom: true })
                 .child(list),
         )
+        .child(footer)
+}
+
+fn bottom_command_strip<S: 'static>(
+    display: &TerminalDisplay,
+    id: u64,
+    display_mut: impl Fn(&mut S) -> Option<&mut TerminalDisplay> + Copy + 'static,
+) -> El {
+    let replaying = display.is_replaying();
+    let latest_number = display.turns.commands.back().map(|command| command.number);
+    let active_number = display.turns.selected_command.or(latest_number);
+    let cards = display.turns.commands.iter().rev().take(24).map(|command| {
+        let number = command.number;
+        let preview = Rc::clone(&command.preview);
+        let is_hot = active_number == Some(number);
+        row()
+            .key(format!("terminal-command-{id}-{number}"))
+            .role("button")
+            .label(format!("{number}. {preview}"))
+            .help(preview.as_ref())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w(BOTTOM_TRAIL_CARD_WIDTH)
+            .h(34.0)
+            .px(9.0)
+            .gap(7.0)
+            .center_y()
+            .radius(7.0)
+            .continuous_corners()
+            .fill(if is_hot {
+                hex_color(0x142c2e, 1.0)
+            } else {
+                hex_color(0x161b22, 1.0)
+            })
+            .hover(if is_hot {
+                hex_color(0x1a383a, 1.0)
+            } else {
+                hex_color(0x1d232c, 1.0)
+            })
+            .border(
+                1.0,
+                if is_hot {
+                    hex_color(0x2f6466, 1.0)
+                } else {
+                    hex_color(0x252b34, 1.0)
+                },
+            )
+            .child(
+                text(format!("{number:02}"))
+                    .font(TextStyle::new(11.0, 620.0).mono())
+                    .color(if is_hot {
+                        hex_color(0x6ed6d3, 1.0)
+                    } else {
+                        hex_color(0x93a7bc, 1.0)
+                    })
+                    .a11y_hidden(),
+            )
+            .child(
+                text(preview.as_ref())
+                    .font(TextStyle::new(11.5, if is_hot { 500.0 } else { 420.0 }))
+                    .color(if is_hot {
+                        hex_color(0xdaf3f2, 1.0)
+                    } else {
+                        hex_color(0xbec8d6, 1.0)
+                    })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .a11y_hidden(),
+            )
+            .on_press_tx(move |s: &mut S, tx| {
+                if let Some(display) = display_mut(s) {
+                    display.jump_to_command(number);
+                    tx.focus(terminal_key(id), false);
+                    tx.instant();
+                }
+            })
+    });
+    row()
+        .key(format!("terminal-commands-{id}"))
+        .w_full()
+        .h(BOTTOM_TRAIL_HEIGHT)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .fill(hex_color(0x0f1217, 1.0))
+        .border_sides([1.0, 0.0, 0.0, 0.0], HAIRLINE)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text("提示词足迹")
+                        .font(TextStyle::new(11.5, 580.0))
+                        .color(hex_color(0xc8d2de, 1.0)),
+                )
+                .child(
+                    el().h(17.0)
+                        .px(5.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(hex_color(0xffffff, 0.06))
+                        .child(
+                            text(display.prompt_count().to_string())
+                                .font(TextStyle::new(10.5, 520.0).mono())
+                                .color(hex_color(0xb6c1cf, 1.0)),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .key(format!("terminal-command-scroll-{id}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .gap(8.0)
+                .center_y()
+                .scroll_x()
+                .children(cards),
+        )
+        .children(replaying.then(|| {
+            el().key(format!("terminal-live-{id}"))
+                .role("button")
+                .label("回到最新输出")
+                .help("退出回看并返回实时输出（Esc）")
+                .focusable(true)
+                .cursor(Cursor::Pointer)
+                .h(28.0)
+                .px(10.0)
+                .center()
+                .radius(6.0)
+                .continuous_corners()
+                .fill(ACCENT.alpha(0.14))
+                .hover(ACCENT.alpha(0.24))
+                .border(1.0, ACCENT.alpha(0.38))
+                .child(
+                    text("返回实时")
+                        .font(TextStyle::new(11.0, 560.0))
+                        .color(hex_color(0x6ed6d3, 1.0))
+                        .a11y_hidden(),
+                )
+                .on_press_tx(move |s: &mut S, tx| {
+                    if let Some(display) = display_mut(s) {
+                        display.scroll(0);
+                    }
+                    tx.focus(terminal_key(id), false);
+                    tx.instant();
+                })
+        }))
 }
 
 fn wheel_lines(event: WheelEvent) -> Option<i32> {
@@ -3167,7 +3699,7 @@ mod tests {
         }
         display.index_turns(true);
         display.refresh();
-        let mut runtime = rune::Runtime::new(display, view, (650.0, 220.0), rune::Env::default());
+        let mut runtime = rune::Runtime::new(display, view, (650.0, 380.0), rune::Env::default());
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
@@ -3212,7 +3744,7 @@ mod tests {
         display.process(b"new live output\r\n");
         display.index_turns(true);
         display.refresh();
-        let mut runtime = rune::Runtime::new(display, view, (650.0, 220.0), rune::Env::default());
+        let mut runtime = rune::Runtime::new(display, view, (650.0, 380.0), rune::Env::default());
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
@@ -3837,5 +4369,225 @@ mod tests {
             accumulator: 0.9,
         });
         assert_eq!(display.poll_selection_scroll(1.0), (false, false));
+    }
+
+    #[test]
+    fn watch_snippet_skips_noise_and_truncates_utf8_lines() {
+        let mut display = TerminalDisplay::new(120, 12);
+        assert!(!display.refresh_watch_preview());
+        assert_eq!(display.watch_preview(), "");
+
+        let long_cn = "正在核对精细项目树和并行监看卡片在窄窗口与宽窗口下的完整字符截断逻辑以及真实输出渲染效果验证信息尾部内容继续拉长确保超过七十二个中文字符边界并且再补充一段确认超出上限";
+        display.process(
+            format!(
+                "older line\r\nfirst kept\r\nsecond kept\r\n{long_cn}\r\n────────────────────\r\n❯\r\n? for shortcuts\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(display.refresh_watch_preview());
+        assert!(!display.refresh_watch_preview());
+        let lines: Vec<&str> = display.watch_preview().lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "first kept");
+        assert_eq!(lines[1], "second kept");
+        assert!(lines[2].ends_with('…'));
+        assert_eq!(lines[2].chars().count(), WATCH_SNIPPET_LINE_CHARS + 1);
+    }
+
+    #[test]
+    fn inline_replay_escape_returns_to_live_without_sending_esc_to_pty() {
+        struct LocalState {
+            display: TerminalDisplay,
+            sent: Vec<Vec<u8>>,
+        }
+        fn view(state: &LocalState, _: &mut rune::Cx<LocalState>) -> El {
+            terminal_view_with_trail_layout(
+                &state.display,
+                (1, true, TrailLayout::Side),
+                |s: &mut LocalState, bytes| s.sent.push(bytes),
+                |s: &mut LocalState, cols, rows| s.display.resize(cols, rows),
+                |s: &mut LocalState, lines| s.display.scroll(lines),
+                |s: &mut LocalState| Some(&mut s.display),
+                |_, _, _| {},
+            )
+        }
+
+        let mut display = TerminalDisplay::new(60, 10);
+        user_turn(&mut display, "first inline prompt");
+        for _ in 0..16 {
+            display.process(b"output line\r\n");
+        }
+        user_turn(&mut display, "latest inline prompt");
+        display.process(b"live bottom\r\n");
+        display.index_turns(true);
+        display.refresh();
+
+        let mut runtime = rune::Runtime::new(
+            LocalState {
+                display,
+                sent: Vec::new(),
+            },
+            view,
+            (720.0, 380.0),
+            rune::Env::default(),
+        );
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([x, y, w, h], _) = runtime.presented("terminal-command-1-1").unwrap();
+        runtime.pointer_down(x + w / 2.0, y + h / 2.0);
+        runtime.pointer_up(x + w / 2.0, y + h / 2.0);
+        runtime.frame(1.0 / 60.0);
+
+        assert!(runtime.state.display.is_replaying());
+        assert!(runtime.presented("terminal-return-live-float-1").is_some());
+
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+
+        assert!(runtime.state.sent.is_empty());
+        assert!(!runtime.state.display.is_replaying());
+        assert_eq!(runtime.state.display.turns.selected, None);
+        assert!(runtime.presented("terminal-return-live-float-1").is_none());
+    }
+
+    #[test]
+    fn bottom_trail_layout_renders_horizontal_cards_and_jumps() {
+        fn view(display: &TerminalDisplay, _: &mut rune::Cx<TerminalDisplay>) -> El {
+            terminal_view_with_trail_layout(
+                display,
+                (1, true, TrailLayout::Bottom),
+                |_, _| {},
+                TerminalDisplay::resize,
+                TerminalDisplay::scroll,
+                |display| Some(display),
+                |_, _, _| {},
+            )
+        }
+
+        let mut display = TerminalDisplay::new(60, 10);
+        user_turn(&mut display, "prompt one in bottom strip");
+        for _ in 0..14 {
+            display.process(b"log\r\n");
+        }
+        user_turn(&mut display, "prompt two in bottom strip");
+        display.index_turns(true);
+        display.refresh();
+
+        let mut runtime = rune::Runtime::new(display, view, (720.0, 360.0), rune::Env::default());
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([_, grid_y, _, grid_h], _) = runtime.presented("terminal-1").unwrap();
+        let ([_, strip_y, _, strip_h], _) = runtime.presented("terminal-commands-1").unwrap();
+        assert!(strip_y >= grid_y + grid_h - 1.0);
+        assert!((strip_h - BOTTOM_TRAIL_HEIGHT).abs() < 1.0);
+
+        let ([x, y, w, h], _) = runtime.presented("terminal-command-1-1").unwrap();
+        runtime.pointer_down(x + w / 2.0, y + h / 2.0);
+        runtime.pointer_up(x + w / 2.0, y + h / 2.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.is_replaying());
+        assert!(runtime.presented("terminal-live-1").is_some());
+
+        let ([lx, ly, lw, lh], _) = runtime.presented("terminal-live-1").unwrap();
+        runtime.pointer_down(lx + lw / 2.0, ly + lh / 2.0);
+        runtime.pointer_up(lx + lw / 2.0, ly + lh / 2.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.is_replaying());
+    }
+
+    #[test]
+    fn short_inline_replay_clears_on_typing_and_scroll_to_bottom() {
+        struct LocalState {
+            display: TerminalDisplay,
+            sent: Vec<Vec<u8>>,
+        }
+        fn view(state: &LocalState, _: &mut rune::Cx<LocalState>) -> El {
+            terminal_view_with_trail_layout(
+                &state.display,
+                (1, true, TrailLayout::Side),
+                |s: &mut LocalState, bytes| s.sent.push(bytes),
+                |s: &mut LocalState, cols, rows| s.display.resize(cols, rows),
+                |s: &mut LocalState, lines| s.display.scroll(lines),
+                |s: &mut LocalState| Some(&mut s.display),
+                |_, _, _| {},
+            )
+        }
+
+        // Short session where prompt 1 is already visible at scrollback == 0.
+        let mut display = TerminalDisplay::new(60, 12);
+        user_turn(&mut display, "short prompt");
+        display.process(b"short answer\r\n");
+        display.index_turns(true);
+        display.refresh();
+
+        let mut runtime = rune::Runtime::new(
+            LocalState {
+                display,
+                sent: Vec::new(),
+            },
+            view,
+            (720.0, 380.0),
+            rune::Env::default(),
+        );
+        for _ in 0..3 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let ([x, y, w, h], _) = runtime.presented("terminal-command-1-1").unwrap();
+        runtime.pointer_down(x + w / 2.0, y + h / 2.0);
+        runtime.pointer_up(x + w / 2.0, y + h / 2.0);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.display.is_replaying());
+
+        // Typing a character exits replay even when scrollback == 0.
+        runtime.key(KeyEvent {
+            key: Key::Text("a".to_string()),
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.display.is_replaying());
+        assert_eq!(runtime.state.sent, vec![b"a".to_vec()]);
+
+        // Subsequent Esc passes through to PTY instead of being swallowed.
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(runtime.state.sent, vec![b"a".to_vec(), vec![0x1b]]);
+
+        // Scrolling back to bottom clears replay state as well.
+        for _ in 0..16 {
+            runtime.state.display.process(b"more output\r\n");
+        }
+        runtime.state.display.refresh();
+        runtime.state.display.jump_to_command(1);
+        assert!(runtime.state.display.is_replaying());
+        runtime.state.display.scroll(-100);
+        assert!(!runtime.state.display.is_replaying());
+    }
+
+    #[test]
+    fn watch_preview_reads_live_bottom_even_when_scrolled_back() {
+        let mut display = TerminalDisplay::new(80, 6);
+        for i in 1..=12 {
+            display.process(format!("line {i}\r\n").as_bytes());
+        }
+        display.process(b"Allow running cargo test --locked?\r\n");
+        display.scroll(6);
+        let saved = display.parser.screen().scrollback();
+        assert!(saved > 0);
+
+        assert!(display.refresh_watch_preview());
+        assert!(
+            display
+                .watch_preview()
+                .contains("Allow running cargo test --locked?")
+        );
+        assert_eq!(display.parser.screen().scrollback(), saved);
     }
 }
