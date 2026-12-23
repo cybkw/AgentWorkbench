@@ -10,11 +10,13 @@ mod handover;
 mod launch;
 #[cfg(windows)]
 mod platform;
+mod preview;
 mod projects;
 mod quota;
 mod terminal_links;
 mod terminal_view;
 mod ui;
+mod work;
 
 fn main() {
     // Match the icon resource in app.rc for the window and taskbar.

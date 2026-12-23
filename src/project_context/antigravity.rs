@@ -120,7 +120,7 @@ pub(super) fn capture(
     };
 
     let turn = user.id();
-    crate::prompt_trail::publish("agy", session, &turn, prompt);
+    crate::prompt_trail::publish("agy", session, &turn, prompt, false);
     let captured = journal::capture(
         root,
         "agy",
@@ -170,6 +170,9 @@ pub(super) fn capture(
             "last_assistant_message": text,
         }),
     )?;
+    if let Some(record) = &reply {
+        crate::prompt_trail::publish("agy", session, &turn, &record.text, true);
+    }
     Ok(reply.or(captured))
 }
 

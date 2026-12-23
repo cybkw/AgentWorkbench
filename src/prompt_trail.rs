@@ -70,6 +70,8 @@ pub struct Submission {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Event {
+    #[serde(default)]
+    pub reply: bool,
     pub terminal: [u8; 16],
     pub agent: String,
     pub submission: Submission,
@@ -143,7 +145,7 @@ fn receive(stream: TcpStream) -> io::Result<Event> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub(crate) fn publish(agent: &str, conversation: &str, turn: &str, text: &str) {
+pub(crate) fn publish(agent: &str, conversation: &str, turn: &str, text: &str, reply: bool) {
     let Some(endpoint) = std::env::var(ENDPOINT_ENV)
         .ok()
         .as_deref()
@@ -152,8 +154,10 @@ pub(crate) fn publish(agent: &str, conversation: &str, turn: &str, text: &str) {
         return;
     };
     let text = text.trim();
-    let end = text.floor_char_boundary(text.len().min(TEXT_LIMIT));
+    let limit = if reply { 24 * 1024 } else { TEXT_LIMIT };
+    let end = text.floor_char_boundary(text.len().min(limit));
     let event = Event {
+        reply,
         terminal: endpoint.token,
         agent: agent.to_owned(),
         submission: Submission {
@@ -166,6 +170,7 @@ pub(crate) fn publish(agent: &str, conversation: &str, turn: &str, text: &str) {
     // UI delivery is best-effort when the workbench is shutting down. The hook
     // still writes the durable project journal and returns its usual response.
     if let Ok(bytes) = serde_json::to_vec(&event)
+        && bytes.len() as u64 <= WIRE_LIMIT
         && let Ok(mut stream) = TcpStream::connect_timeout(&loopback(endpoint.port), IO_TIMEOUT)
         && stream.set_write_timeout(Some(IO_TIMEOUT)).is_ok()
     {

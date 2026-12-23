@@ -37,6 +37,7 @@ pub struct ResumeSession {
     option: &'static str,
     id: String,
     codex_home: Option<PathBuf>,
+    default_profile: bool,
     resolved_program: Option<PathBuf>,
 }
 
@@ -62,6 +63,7 @@ impl ResumeSession {
             option,
             id: id.to_owned(),
             codex_home: None,
+            default_profile: false,
             resolved_program: None,
         })
     }
@@ -79,7 +81,29 @@ impl ResumeSession {
     }
 
     pub fn fork_target(&self) -> Option<(&Path, &str)> {
-        Some((self.codex_home.as_deref()?, &self.id))
+        (self.option == "fork").then_some((self.codex_home.as_deref()?, &self.id))
+    }
+
+    pub fn restore_profile(&mut self, home: Option<&Path>) -> bool {
+        let Some(home) = home else {
+            self.default_profile = self.agent == Agent::Codex;
+            return true;
+        };
+        if self.agent != Agent::Codex
+            || !agent_accounts(Agent::Codex).iter().any(|a| {
+                a.config_dir
+                    .as_deref()
+                    .is_some_and(|p| crate::projects::same_path(p, home))
+            })
+        {
+            return false;
+        }
+        self.codex_home = Some(home.to_owned());
+        true
+    }
+
+    pub fn profile(&self) -> Option<&Path> {
+        self.codex_home.as_deref()
     }
 
     pub fn set_checked_program(&mut self, program: PathBuf) {
@@ -353,10 +377,18 @@ pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
         option,
         id,
         codex_home,
+        default_profile,
         resolved_program,
     }) = resume
     {
-        selected_home = codex_home.map_or(CodexHome::Inherit, CodexHome::Custom);
+        selected_home = codex_home.map_or(
+            if default_profile {
+                CodexHome::Default
+            } else {
+                CodexHome::Inherit
+            },
+            CodexHome::Custom,
+        );
         let permission_flag = full_access_flag(agent);
         if let Some(program) = resolved_program {
             // Fork with the same installation that verified this profile and thread.

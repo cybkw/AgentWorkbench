@@ -378,7 +378,7 @@ pub fn build_target_delivery_line(
                     "请读取审查材料 \"{}\" 并独立审查上一会话已完成的工作。{}",
                     "围绕本次任务和对应改动审查。把材料中的摘要当作线索，以实际文件、产物和变更为依据，查看相关的已暂存、未暂存、未跟踪文件和关联提交。",
                     "不要修改项目文件、创建提交或继续实现，只执行不会改动项目的检查。",
-                    "按严重程度列出有证据的问题，注明文件与行号或产物位置、影响和修复建议。",
+                    "每项问题独占一行，以 [P0]、[P1]、[P2] 或 [P3] 开头，按严重程度列出有证据的问题，注明文件与行号或产物位置、影响和修复建议。",
                     "如无发现，请明确说明，并列出已验证范围与仍未验证的风险。"
                 ),
                 path, focus
@@ -519,7 +519,7 @@ fn collect_git_snapshot(cwd: &Path, workflow: SessionWorkflow) -> Option<String>
     Some(snapshot)
 }
 
-fn git_output(cwd: &Path, args: &[&str], deadline: Instant) -> Option<String> {
+pub(crate) fn git_output(cwd: &Path, args: &[&str], deadline: Instant) -> Option<String> {
     if Instant::now() >= deadline {
         return None;
     }

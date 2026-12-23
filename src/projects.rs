@@ -963,7 +963,7 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn lock_for_edit(path: &Path) -> io::Result<File> {
+pub(crate) fn lock_for_edit(path: &Path) -> io::Result<File> {
     ensure_parent_dir(path)?;
     let lock_path = path.with_extension("lock");
     let lock = OpenOptions::new()
@@ -976,7 +976,7 @@ fn lock_for_edit(path: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
     if bytes.len() as u64 > limit {
         return Err(limit_error(path, limit));
     }
@@ -1005,7 +1005,7 @@ fn write_atomic(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
     result
 }
 
-fn read_optional(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_optional(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

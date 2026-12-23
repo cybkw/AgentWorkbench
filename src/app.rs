@@ -32,6 +32,7 @@ use crate::projects::{
 use crate::quota::{QuotaAccount, QuotaLabel, QuotaRefresh};
 use crate::terminal_links::{LinkTarget, resolve_local};
 use crate::terminal_view::{TerminalDisplay, terminal_key};
+pub mod desk;
 
 const EXITED_TERMINAL_LIMIT: usize = 8;
 pub const HISTORY_PAGE: usize = 30;
@@ -504,6 +505,7 @@ enum LaunchTarget {
 
 struct SessionHandoverMeta {
     from: u64,
+    source_agent: Agent,
     generation: u32,
     workflow: SessionWorkflow,
     doc: PathBuf,
@@ -550,6 +552,8 @@ fn after_removal(project: usize, removed: usize) -> Option<usize> {
 }
 
 pub struct State {
+    pub desk: desk::Desk,
+    pub work: crate::work::Work,
     prompt_inbox: Option<Inbox>,
     pub catalog: Catalog,
     catalog_path: Option<PathBuf>,
@@ -574,6 +578,7 @@ pub struct State {
     pub section: Section,
     pub sessions: Vec<Session>,
     quota: QuotaRefresh,
+    exhausted_accounts: HashSet<QuotaAccount>,
     next_pty_poll: usize,
     pending_launches: HashMap<u64, PendingLaunch>,
     launch_sender: Sender<LaunchResult>,
@@ -651,6 +656,8 @@ impl State {
         let (launch_sender, launch_receiver) = mpsc::channel();
         let (handover_worker_tx, handover_worker_rx) = mpsc::channel();
         Self {
+            desk: Default::default(),
+            work: Default::default(),
             prompt_inbox: None,
             project: (!catalog.projects.is_empty()).then_some(0),
             catalog,
@@ -681,6 +688,7 @@ impl State {
             section: Section::Terminal,
             sessions: Vec::new(),
             quota: QuotaRefresh::default(),
+            exhausted_accounts: HashSet::new(),
             next_pty_poll: 0,
             pending_launches: HashMap::new(),
             launch_sender,
@@ -737,8 +745,11 @@ impl State {
     }
 
     pub fn setup(&mut self, waker: Waker) {
+        self.load_desk();
+        self.desk.risks.request.set_waker(waker.clone());
         let wake = waker.clone();
         self.prompt_inbox = Inbox::open(move || wake()).ok();
+        self.work.preview.request.set_waker(waker.clone());
         self.history_request.set_waker(waker.clone());
         self.history_search.request.set_waker(waker.clone());
         self.history_messages_request.set_waker(waker.clone());
@@ -1179,6 +1190,7 @@ impl State {
         self.watch_popup = false;
         self.settings_open = false;
         self.pending_queue_open = false;
+        self.work.open = false;
         self.quit_dialog = true;
         tx.instant();
     }
@@ -1542,6 +1554,17 @@ impl State {
     pub fn quota_label(&self, session: &Session) -> Option<QuotaLabel> {
         self.quota.label(session.id, &session.quota_account()?)
     }
+    #[cfg(test)]
+    pub fn example_quota(&mut self, id: u64) {
+        let account = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .unwrap()
+            .quota_account()
+            .unwrap();
+        self.quota.example(id, account);
+    }
 
     pub fn project_expanded(&self, project: usize) -> bool {
         !self.collapsed_projects.contains(&project)
@@ -1621,7 +1644,7 @@ impl State {
         }
     }
 
-    pub fn open_pending_queue(&mut self) {
+    fn refresh_waiting(&mut self) {
         self.watch_popup = false;
         let now = Instant::now();
         for session in &mut self.sessions {
@@ -1631,6 +1654,9 @@ impl State {
                 session.watch_preview_refreshed_at = Some(now);
             }
         }
+    }
+    pub fn open_pending_queue(&mut self) {
+        self.refresh_waiting();
         self.pending_queue_open = true;
     }
 
@@ -1753,9 +1779,7 @@ impl State {
         let wake = self.waker.clone();
         let prompt_port = self.prompt_inbox.as_ref().map(Inbox::port);
         let codex_home = match &target {
-            LaunchTarget::Resume(session, _) => {
-                session.fork_target().map(|(path, _)| path.to_owned())
-            }
+            LaunchTarget::Resume(session, _) => session.profile().map(Path::to_owned),
             LaunchTarget::Agent { codex_home, .. } => codex_home.clone(),
             LaunchTarget::Shell => None,
         };
@@ -1868,6 +1892,7 @@ impl State {
     }
 
     fn finish_launch(&mut self, result: LaunchResult, tx: &mut Tx) {
+        let restored = self.desk.launches.remove(&result.id);
         let LaunchResult {
             id,
             size,
@@ -1931,7 +1956,10 @@ impl State {
                             session.handover_from = Some(meta.from);
                             session.handover_generation = Some(meta.generation);
                         }
-                        SessionWorkflow::Review => session.review_from = Some(meta.from),
+                        SessionWorkflow::Review => {
+                            session.review_from = Some(meta.from);
+                            self.work.track_review(id, meta.from, meta.source_agent);
+                        }
                     }
                     session.workflow_doc = Some((meta.workflow, meta.doc));
                 }
@@ -1939,6 +1967,9 @@ impl State {
                     session.refresh_external_root(project_entry);
                 }
                 self.sessions.insert(index, session);
+                if let Some(old) = restored {
+                    self.restored_session(old, id);
+                }
                 if requested_focus && let Some(old) = self.selected_session() {
                     self.previous_session = Some(old.id);
                 }
@@ -2681,6 +2712,7 @@ impl State {
                             },
                             Some(SessionHandoverMeta {
                                 from: job.source_session_id,
+                                source_agent: job.source_agent,
                                 generation: job.generation,
                                 workflow: job.workflow,
                                 doc: doc.path.clone(),
@@ -2969,7 +3001,9 @@ impl State {
         let Some(index) = self.sessions.iter().position(|session| session.id == id) else {
             return;
         };
+        self.desk.forget_session(id);
         let project = self.sessions.remove(index).project;
+        self.work.keep_live(&self.sessions);
         if self
             .terminal_rename
             .as_ref()
@@ -3028,11 +3062,13 @@ impl State {
             .retain(|path| path != &removed_project.path);
         self.sessions.retain_mut(|session| {
             let Some(index) = after_removal(session.project, removed) else {
+                self.desk.forget_session(session.id);
                 return false;
             };
             session.project = index;
             true
         });
+        self.work.keep_live(&self.sessions);
         if self
             .terminal_rename
             .as_ref()
@@ -3109,6 +3145,75 @@ impl State {
         if let Some(error) = error {
             self.notice = Some(format!("无法打开链接：{error}"));
         }
+    }
+
+    pub fn view_change(&mut self, change: crate::preview::Change, diff: bool) {
+        let wake = self.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
+        self.work.preview.show(change, diff, wake);
+    }
+    pub fn open_work(&mut self) {
+        self.desk.page = desk::Page::Inbox;
+        self.refresh_waiting();
+        self.work.show(false);
+    }
+    pub fn empty_quota_sessions(&self) -> Vec<&Session> {
+        self.exhausted_accounts
+            .iter()
+            .filter_map(|account| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.quota_account().as_ref() == Some(account))
+            })
+            .collect()
+    }
+    pub fn attention_count(&self) -> usize {
+        self.work.count()
+            + self.desk.queue_issues().count()
+            + self.empty_quota_sessions().len()
+            + self
+                .sessions
+                .iter()
+                .filter(|s| s.process.is_some() && matches!(s.agent, Some((_, Status::Blocked))))
+                .count()
+    }
+    pub fn close_work(&mut self, tx: &mut Tx) {
+        self.work.open = false;
+        self.work.preview.reset();
+        if self.section == Section::Terminal {
+            self.focus_terminal(tx)
+        }
+        tx.instant();
+    }
+    pub fn stage_repair(&mut self, tx: &mut Tx) {
+        let Some(item) = self.work.current() else {
+            return;
+        };
+        let Some(id) = item.review_from else { return };
+        let Some(line) = item.repair(&self.work.picked) else {
+            self.work.error = Some("请勾选问题，草稿上限为 8,000 字节".into());
+            return;
+        };
+        let ready = self.can_handover_session(id);
+        let Some(s) = self
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id && ready && self.work.target_matches(item, s))
+        else {
+            self.work.error = Some("原会话已变更或输入框忙，请复制后手动处理".into());
+            return;
+        };
+        let Some((agent, _)) = s.agent else { return };
+        if !agent_status::handover_composer_empty(agent, &s.display.live_screen())
+            || s.write_handover(agent, line.into_bytes()).is_err()
+        {
+            self.work.error = Some("无法安全填入原会话，请检查输入框或复制问题".into());
+            return;
+        }
+        s.handover_empty = false;
+        s.manual_input = s.manual_input.wrapping_add(1);
+        self.work.open = false;
+        self.select_session(id, tx);
+        self.notice = Some("修复草稿已填入，请核对后手动回车发送".into());
     }
 
     pub fn input(&mut self, id: u64, bytes: Vec<u8>) {
@@ -3201,6 +3306,7 @@ impl State {
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         #[cfg(windows)]
         if crate::platform::take_tray_quit_requested() {
+            self.flush_desk();
             self.quit_dialog = false;
             tx.quit();
             return true;
@@ -3402,11 +3508,57 @@ impl State {
 
         changed |= self.poll_prompt_trail(tx);
         changed |= self.poll_terminals(now, tx);
+        if crate::platform::take_notification()
+            && !self.quit_dialog
+            && self.handover_dialog.is_none()
+            && self.closing.is_none()
+            && self.resume_dialog.is_none()
+            && self.terminal_rename.is_none()
+            && self.history_deletion.is_none()
+            && self.handover_doc_viewer.is_none()
+            && self.handover_fallback.is_none()
+        {
+            self.settings_open = false;
+            self.pending_queue_open = false;
+            self.terminal_launcher = None;
+            self.work.open = false;
+            if let Some(id) = self
+                .work
+                .notification_target()
+                .filter(|id| self.sessions.iter().any(|s| s.id == *id))
+            {
+                self.select_session(id, tx);
+            } else {
+                self.open_work()
+            }
+            changed = true;
+        }
+        let visible = self
+            .selected_session()
+            .filter(|_| self.section == Section::Terminal && !self.work.open)
+            .map(|s| s.id);
+        changed |= self.work.poll(visible, tx);
         if let Some(wake) = &self.waker {
             let selected = self
                 .selected_session()
                 .and_then(|session| Some((session.id, session.quota_account()?)));
-            changed |= self.quota.poll(selected, now, wake, tx);
+            if self.quota.poll(selected, now, wake, tx) {
+                changed = true;
+                for (account, empty) in self.quota.exhausted() {
+                    if !empty {
+                        self.exhausted_accounts.remove(account);
+                    } else if !self.exhausted_accounts.contains(account)
+                        && let Some(session) = self
+                            .sessions
+                            .iter()
+                            .find(|s| s.quota_account().as_ref() == Some(account))
+                    {
+                        self.exhausted_accounts.insert(account.clone());
+                        self.work.quota_empty(session.id);
+                        tx.wake_after(Duration::from_millis(1));
+                    }
+                }
+            }
         }
         if !self.catalog_busy
             && !self.pending_working_dirs.is_empty()
@@ -3435,7 +3587,10 @@ impl State {
         }) {
             self.prepare_shell(preparation_project);
         }
-        changed | self.poll_handovers(tx)
+        changed |= self.poll_handovers(tx);
+        changed |= self.poll_tasks(tx);
+        changed |= self.desk.risks.poll(&mut self.sessions, &self.catalog, tx);
+        changed | self.checkpoint(now, tx)
     }
 
     fn poll_prompt_trail(&mut self, tx: &mut Tx) -> bool {
@@ -3454,9 +3609,15 @@ impl State {
                     .and_then(TerminalSession::prompt_token)
                     == Some(event.terminal)
             }) {
-                changed |= session.name_from_prompt(&event.submission.text);
+                self.work.hook(session, &event);
+                changed = true;
+                self.desk.hook(session.id, &event);
+                if event.reply {
+                    continue;
+                }
+                session.name_from_prompt(&event.submission.text);
                 if event.agent == Agent::Antigravity.history_key() {
-                    changed |= session
+                    session
                         .display
                         .record_antigravity_submission(event.submission);
                 }
@@ -3507,7 +3668,17 @@ impl State {
                 needs_poll = true;
                 continue;
             }
+            let before = session.agent;
             let update = session.drain_terminal(&mut remaining, deadline);
+            if before.map(|a| a.0) != session.agent.map(|a| a.0) && before.is_some()
+                || update.exited
+            {
+                self.desk.forget_session(session.id);
+            }
+            self.work.transition(session, before, update.exited);
+            if !session.pty_pending && !update.exited {
+                changed |= self.work.fallback(session, tx);
+            }
             needs_poll |= session.pty_pending;
             changed |= update.title_changed
                 || update.agent_changed
@@ -3522,7 +3693,7 @@ impl State {
                 && self.section == Section::Terminal
                 && visible.is_some()
                 && visible != Some(session.id))
-                || (self.pending_queue_open && pending);
+                || ((self.pending_queue_open || self.work.open) && pending);
             if watch_visible && session.watch_preview_dirty {
                 if let Some(last) = session.watch_preview_refreshed_at
                     && let Some(wait) = WATCH_PREVIEW_THROTTLE
@@ -3693,6 +3864,65 @@ mod tests {
         let mut job = state.handovers.pop().expect("test handover");
         job.baseline_seq = Some(0);
         (state, job)
+    }
+
+    #[test]
+    fn review_draft_respects_busy_source_and_never_submits() {
+        let mut state = State::open();
+        let cwd = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: cwd.clone(),
+            pinned: false,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        let source = state.add_session_for_test(0, cwd.clone(), None);
+        let reviewer = state.add_session_for_test(0, cwd, None);
+        let (_sender, receiver) = mpsc::channel();
+        let (proc, read) = TerminalSession::from_test_events_with_input(receiver);
+        state.sessions[0].process = Some(proc);
+        state.set_handover_agent_for_test(source, Agent::Codex, Status::Working);
+        state.sessions[1].review_from = Some(source);
+        state.work.track_review(reviewer, source, Agent::Codex);
+        let event = awok::prompt_trail::Event {
+            agent: "claude".into(),
+            reply: true,
+            terminal: [0; 16],
+            submission: awok::prompt_trail::Submission {
+                conversation: "r".into(),
+                turn: "a".into(),
+                truncated: false,
+                text: "[P1] fix selected\u{1b} issue\n[P2] do not send".into(),
+            },
+        };
+        state.work.hook(&state.sessions[1], &event);
+        state.open_work();
+        state.work.picked.push(0);
+        let mut tx = Tx::default();
+        state.stage_repair(&mut tx);
+        assert!(state.work.open && state.work.error.is_some());
+        state.set_handover_agent_for_test(source, Agent::Codex, Status::Done);
+        state.sessions[0].handover_empty = false;
+        state.stage_repair(&mut tx);
+        assert!(state.work.open);
+        state.sessions[0].handover_empty = true;
+        // The generic test screen says "Ask anything", which is not a Codex placeholder.
+        state.stage_repair(&mut tx);
+        assert!(state.work.open);
+        state.sessions[0]
+            .display
+            .process("\x1b[2J\x1b[H› Ask Codex to do anything\r\n? for shortcuts".as_bytes());
+        state.stage_repair(&mut tx);
+        assert!(!state.work.open);
+        let draft = String::from_utf8(read()).unwrap();
+        assert!(
+            draft.contains("fix selected")
+                && !draft.contains("do not send")
+                && !draft.chars().any(char::is_control)
+        );
+        assert_eq!(state.selected_session().unwrap().id, source);
+        state.close(reviewer, &mut tx);
+        assert_eq!(state.work.count(), 1);
     }
 
     #[test]

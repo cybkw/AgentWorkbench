@@ -97,6 +97,36 @@ fn claude_prompt_hook_delivers_the_title_to_its_terminal() {
     assert_eq!(event.terminal, endpoint.token());
     assert_eq!(event.agent, "claude");
     assert_eq!(event.submission.text, "核对 Claude 会话命名");
+    assert!(!event.reply);
+    let handler = &config["hooks"]["Stop"][0]["hooks"][0];
+    let mut stop = Command::new(handler["command"].as_str().unwrap())
+        .args(
+            handler["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap()),
+        )
+        .env(ENDPOINT_ENV, endpoint.environment_value())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        stop.stdin.take().unwrap(),
+        &json!({
+            "hook_event_name":"Stop", "session_id":event.submission.conversation,
+            "prompt_id":"p-1", "cwd":project.0, "last_assistant_message":"已核对"
+        }),
+    )
+    .unwrap();
+    assert!(stop.wait().unwrap().success());
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    let result = inbox.try_recv().unwrap();
+    assert!(result.reply);
+    assert_eq!(result.terminal, endpoint.token());
+    assert_eq!(result.submission.turn, event.submission.turn);
+    assert_eq!(result.submission.text, "已核对");
 }
 
 fn run_encoded_powershell_hook(
@@ -292,6 +322,15 @@ fn real_windows_hooks_capture_codex_claude_agy_and_resume_via_powershell() {
         assert_eq!(event.submission.conversation, session);
         assert_eq!(event.submission.turn, "0:2026-12-01T06:00:00Z");
         assert_eq!(event.submission.text, "检查 Agy 实时采集");
+        assert!(!event.reply);
+        if terminal.token() == first_terminal.token() {
+            delivered.recv_timeout(Duration::from_secs(3)).unwrap();
+            let reply = inbox.try_recv().unwrap();
+            assert!(reply.reply);
+            assert_eq!(reply.terminal, terminal.token());
+            assert_eq!(reply.submission.turn, event.submission.turn);
+            assert!(!reply.submission.text.is_empty());
+        }
     }
 
     // 5. Verify `context history --json` and `context resume` synchronously in PowerShell.

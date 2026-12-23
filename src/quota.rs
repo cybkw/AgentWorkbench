@@ -43,6 +43,70 @@ impl QuotaAccount {
 struct Quota {
     short: Option<(u64, u8)>,
     week: Option<u8>,
+    resets: [Option<u64>; 2],
+}
+
+const EPOCH: u64 = 11_644_473_600;
+fn utc_seconds(value: &str) -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::SystemTimeToFileTime,
+    };
+    let utc = value.strip_suffix('Z')?;
+    let (raw, fraction) = utc.split_once('.').unwrap_or((utc, ""));
+    if raw.len() != 19
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || !raw.bytes().zip(b"0000-00-00T00:00:00").all(|(c, mask)| {
+            if *mask == b'0' {
+                c.is_ascii_digit()
+            } else {
+                c == *mask
+            }
+        })
+    {
+        return None;
+    }
+    let input = SYSTEMTIME {
+        wYear: raw[..4].parse().ok()?,
+        wMonth: raw[5..7].parse().ok()?,
+        wDay: raw[8..10].parse().ok()?,
+        wHour: raw[11..13].parse().ok()?,
+        wMinute: raw[14..16].parse().ok()?,
+        wSecond: raw[17..].parse().ok()?,
+        ..Default::default()
+    };
+    let mut ft = FILETIME::default();
+    // SAFETY: Both buffers have the Win32 layout and remain valid for the call.
+    if unsafe { SystemTimeToFileTime(&input, &mut ft) } == 0 {
+        return None;
+    }
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    (ticks / 10_000_000).checked_sub(EPOCH)
+}
+fn local_reset(epoch: u64) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    };
+    let ticks = epoch.checked_add(EPOCH)?.checked_mul(10_000_000)?;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: null selects the current Windows time zone. All other pointers refer to live buffers.
+    unsafe {
+        if FileTimeToSystemTime(&file, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+        {
+            return None;
+        }
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+    ))
 }
 
 impl Quota {
@@ -81,6 +145,7 @@ fn parse_codex(response: &Value) -> Option<Quota> {
     let mut quota = Quota {
         short: None,
         week: None,
+        resets: [None; 2],
     };
     for name in ["primary", "secondary"] {
         let Some(window) = shared.get(name) else {
@@ -94,13 +159,16 @@ fn parse_codex(response: &Value) -> Option<Quota> {
             continue;
         };
         let remaining = (100.0 - used).clamp(0.0, 100.0).round() as u8;
+        let reset = window.get("resetsAt").and_then(Value::as_u64);
         if minutes == WEEK {
+            quota.resets[1] = reset;
             quota.week = Some(remaining);
         } else if minutes > 0
             && minutes < WEEK
             && quota.short.is_none_or(|(current, _)| minutes < current)
         {
             quota.short = Some((minutes, remaining));
+            quota.resets[0] = reset;
         }
     }
     (quota.short.is_some() || quota.week.is_some()).then_some(quota)
@@ -115,25 +183,35 @@ fn parse_antigravity(response: &Value) -> Option<Quota> {
         .iter()
         .filter_map(|group| group.get("buckets").and_then(Value::as_array))
         .flatten();
-    let mut short = None;
-    let mut week = None;
+    let mut available = [None::<f64>; 2];
+    let mut resets = [None; 2];
     for bucket in buckets {
         if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         let target = match bucket.get("window").and_then(Value::as_str) {
-            Some("5h") => &mut short,
-            Some("weekly") => &mut week,
+            Some("5h") => 0,
+            Some("weekly") => 1,
             _ => continue,
         };
         if let Some(fraction) = bucket.get("remaining_fraction").and_then(Value::as_f64)
             && (0.0..=1.0).contains(&fraction)
         {
-            let remaining = (fraction * 100.0).round() as u8;
-            *target = Some(target.map_or(remaining, |current: u8| current.min(remaining)));
+            let reset = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .and_then(utc_seconds);
+            if available[target].is_none_or(|n| fraction < n) {
+                available[target] = Some(fraction);
+                resets[target] = reset;
+            } else if available[target] == Some(fraction) {
+                resets[target] = resets[target].into_iter().chain(reset).min();
+            }
         }
     }
+    let [short, week] = available.map(|n| n.map(|v| (v * 100.).round() as u8));
     let quota = Quota {
+        resets,
         short: short.map(|remaining| (FIVE_HOURS, remaining)),
         week,
     };
@@ -149,6 +227,7 @@ struct Entry {
 }
 
 pub struct QuotaLabel {
+    pub resets: [Option<String>; 2],
     pub short: String,
     pub week: Option<String>,
     pub help: String,
@@ -161,7 +240,18 @@ impl Entry {
         if let Some(quota) = value {
             self.latest = Some((quota, crate::platform::local_timestamp()));
         }
-        self.next_refresh = Some(now + REFRESH_INTERVAL_SECS);
+        let until = value.and_then(|q| {
+            q.resets
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.checked_sub(unix_now()))
+                .min()
+        });
+        self.next_refresh = Some(
+            now + until.map_or(REFRESH_INTERVAL_SECS, |s| {
+                (s as f64 + 1.).min(REFRESH_INTERVAL_SECS)
+            }),
+        );
     }
 
     fn label(&self, account: &QuotaAccount) -> Option<QuotaLabel> {
@@ -176,14 +266,31 @@ impl Entry {
                 ""
             };
             let (short, week) = quota.labels();
+            let now = unix_now();
+            let [a, b] = quota
+                .resets
+                .map(|t| t.filter(|t| *t > now).and_then(local_reset));
+            let period = short.split_whitespace().next().unwrap_or("5h");
+            let mut help = format!("{scope} · 更新于 {updated}{status}");
+            if let Some(v) = &a {
+                help.push_str(&format!("\n{period} 本地重置时间 {v}"))
+            }
+            if let Some(v) = &b {
+                help.push_str(&format!("\n7d 本地重置时间 {v}"))
+            }
             Some(QuotaLabel {
+                resets: [
+                    a.map(|v| format!("{period}-Reset（{}）", &v[11..])),
+                    b.map(|v| format!("7d-Reset（{}日 {}）", &v[8..10], &v[11..])),
+                ],
                 short,
                 week: Some(week),
-                help: format!("{scope} · 更新于 {updated}{status}"),
+                help,
             })
         } else if self.failed {
             Some(QuotaLabel {
                 short: "额度暂不可用".to_owned(),
+                resets: [None, None],
                 week: None,
                 help: "暂时无法读取账号额度".to_owned(),
             })
@@ -193,6 +300,12 @@ impl Entry {
     }
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 type RefreshResult = (QuotaAccount, Option<Quota>);
 
 pub struct QuotaRefresh {
@@ -215,6 +328,28 @@ impl Default for QuotaRefresh {
 }
 
 impl QuotaRefresh {
+    #[cfg(test)]
+    pub fn example(&mut self, id: u64, account: QuotaAccount) {
+        let now = unix_now();
+        self.active = Some((id, account.clone()));
+        self.entries.entry(account).or_default().finish(
+            Some(Quota {
+                short: Some((300, 76)),
+                week: Some(42),
+                resets: [Some(now + 7500), Some(now + 180000)],
+            }),
+            0.,
+        );
+    }
+    pub fn exhausted(&self) -> impl Iterator<Item = (&QuotaAccount, bool)> {
+        self.entries.iter().filter_map(|(account, entry)| {
+            let q = entry.latest.as_ref()?.0;
+            Some((
+                account,
+                matches!(q.short, Some((_, 0))) || q.week == Some(0),
+            ))
+        })
+    }
     pub fn label(&self, session: u64, account: &QuotaAccount) -> Option<QuotaLabel> {
         let (active_session, active_account) = self.active.as_ref()?;
         if session != *active_session || account != active_account {
@@ -324,6 +459,41 @@ mod tests {
     }
 
     #[test]
+    fn resets_match_period_and_remaining_bucket() {
+        assert_eq!(utc_seconds("1970-01-01T00:00:01Z"), Some(1));
+        assert_eq!(utc_seconds("2024-02-30T20:00:00Z"), None);
+        assert_eq!(utc_seconds("2026-12-28T02:28:13.000Z"), Some(1798424893));
+        let usage = json!({"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+            {"window":"5h","remaining_fraction":0.7,"reset_time":"2030-01-01T00:00:00Z"},
+            {"window":"5h","remaining_fraction":0.1,"reset_time":"2031-01-01T00:00:00Z"},
+            {"window":"weekly","remaining_fraction":0.1,"reset_time":"invalid"}]}]}}});
+        assert_eq!(
+            parse_antigravity(&usage).unwrap().resets,
+            [Some(1924992000), None]
+        );
+        let now = unix_now();
+        let response = json!({"result":{"rateLimits":{"primary":{"usedPercent":5,"windowDurationMins":10080,"resetsAt":now+3600},
+            "secondary":{"usedPercent":8,"windowDurationMins":300,"resetsAt":now+60}}}});
+        let q = parse_codex(&response).unwrap();
+        assert_eq!(q.resets, [Some(now + 60), Some(now + 3600)]);
+        let mut e = Entry::default();
+        e.finish(Some(q), 0.);
+        let account = QuotaAccount::Codex(CodexHome::Default);
+        let labels = e.label(&account).unwrap();
+        assert!(labels.resets[0].as_ref().unwrap().starts_with("5h-Reset（"));
+        assert!(labels.resets[1].as_ref().unwrap().contains("日 "));
+        assert!(e.next_refresh.unwrap() <= 61.);
+        e.finish(
+            Some(Quota {
+                resets: [Some(1), None],
+                ..q
+            }),
+            0.,
+        );
+        assert_eq!(e.label(&account).unwrap().resets, [None, None]);
+    }
+
+    #[test]
     fn late_result_and_failed_refresh_stay_with_their_accounts() {
         let default = QuotaAccount::Codex(CodexHome::Default);
         let named = QuotaAccount::Codex(CodexHome::Custom("account-b".into()));
@@ -334,6 +504,7 @@ mod tests {
             Some(Quota {
                 short: Some((FIVE_HOURS, 10)),
                 week: Some(12),
+                resets: [None; 2],
             }),
             now,
         );

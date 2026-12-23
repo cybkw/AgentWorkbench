@@ -22,6 +22,8 @@ use crate::launch::{AgentAccount, SessionAccount};
 use crate::projects::{Conversation, HistorySnapshot, Message, Project};
 use crate::terminal_view::{TrailLayout, terminal_view_with_trail_layout};
 use awok::APP_NAME;
+mod desk;
+mod inbox;
 
 const CANVAS: u32 = 0x07080a;
 const INK: u32 = 0x0c0d10;
@@ -382,6 +384,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .child(topbar(state, current, counts[1] > 0, cx.chrome_insets()))
         .child(main_row)
         .child(statusbar(state, counts, blocked))
+        .children(state.work.open.then(|| inbox::dialog(state, &waiting)))
         .children(state.resume_dialog.as_ref().map(|resume| {
             let dismiss = |s: &mut State, tx: &mut Tx| {
                 s.resume_dialog = None;
@@ -544,27 +547,44 @@ fn topbar(
         History::Ready(snapshot) => Some(snapshot.conversations.len()),
         _ => None,
     };
-    let project_title_max = if current.is_some() && state.window_width < 1040.0 {
+    let available = state.window_width - insets.leading - insets.trailing;
+    let quota = current.and_then(|s| state.quota_label(s));
+    let reset = quota
+        .as_ref()
+        .is_some_and(|q| q.resets.iter().any(Option::is_some));
+    let project_title_max = if reset {
+        match available as u32 {
+            0..=879 => 0.,
+            880..=999 => 58.,
+            1000..=1149 => 100.,
+            1150..=1400 => 148.,
+            _ => 200.,
+        }
+    } else if current.is_some() && state.window_width < 1040.0 {
         170.0
     } else {
         300.0
     };
     let left = match project_info {
         Some((name, directory)) => {
-            let title = format!("{APP_NAME} / {name}");
+            let title = if reset && available < 1150. {
+                name
+            } else {
+                format!("{APP_NAME} / {name}")
+            };
             let copy_dir = directory.clone();
             row()
                 .min_w(0.0)
                 .gap(9.0)
                 .center_y()
                 .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
-                .child(
+                .children((project_title_max > 0.).then(|| {
                     row().max_w(project_title_max).child(
                         label(title.clone(), 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)
                             .truncate()
                             .help_when_truncated(title),
-                    ),
-                )
+                    )
+                }))
                 .child(
                     el().w(1.0)
                         .h(13.0)
@@ -587,7 +607,7 @@ fn topbar(
                         .hover(color_alpha(0xffffff, 0.04))
                         .gap(6.0)
                         .children(
-                            (state.window_width >= 1010.0)
+                            (available >= if reset { 1170. } else { 1010. })
                                 .then(|| path_label(directory.clone()).shrink()),
                         )
                         .child(icon(&COPY_ICON, 13.0).color(color(MUTED)).a11y_hidden())
@@ -641,13 +661,32 @@ fn topbar(
         .fill(color(INK))
         .border_sides([0.0, 0.0, 1.0, 0.0], color(LINE))
         .child(left)
-        .children(current.map(|session| current_terminal_title(state, session)))
+        .children(current.map(|session| current_terminal_title(state, session, quota, available)))
         .child(right)
         .children(working.then(topbar_working_pulses))
 }
 
-fn current_terminal_title(state: &State, session: &Session) -> El {
-    let account = session.account();
+fn current_terminal_title(
+    state: &State,
+    session: &Session,
+    quota: Option<crate::quota::QuotaLabel>,
+    available: f32,
+) -> El {
+    let reset = quota
+        .as_ref()
+        .is_some_and(|q| q.resets.iter().any(Option::is_some));
+    let max_title = if reset {
+        ((available - 760.) * 0.42).clamp(47., 185.)
+    } else {
+        (state.window_width * 0.22).clamp(100., 260.)
+    };
+    let mut account = session.account();
+    if reset
+        && available < 1070.
+        && let Some(acct) = &mut account
+    {
+        acct.tag = acct.badge.clone();
+    }
     let agent = session_agent(session);
     let name = session
         .title()
@@ -658,16 +697,14 @@ fn current_terminal_title(state: &State, session: &Session) -> El {
         .child(
             label(name, 12.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)
                 .min_w(0.0)
-                .max_w((state.window_width * 0.22).clamp(100.0, 260.0))
+                .max_w(max_title)
                 .truncate()
                 .help_when_truncated(name),
         )
-        .children(state.quota_label(session).map(|quota| {
-            row()
-                .key("topbar-agent-quota")
+        .children(quota.map(|quota| {
+            let amounts = row()
                 .gap(4.0)
                 .center_y()
-                .help(quota.help)
                 .child(label(
                     quota.short,
                     11.5,
@@ -682,7 +719,25 @@ fn current_terminal_title(state: &State, session: &Session) -> El {
                     quota
                         .week
                         .map(|week| label(week, 11.5, TITLEBAR_TEXT_WEIGHT, ACCOUNT_TONE)),
-                )
+                );
+            let stacked = available < 1330. && reset;
+            let [short, week] = quota.resets;
+            let times = row()
+                .key("quota-reset")
+                .gap(4.)
+                .center_y()
+                .children(short.map(|t| label(t, 11., 440., ACCENT_BRIGHT)))
+                .children(week.map(|t| label(t, 11., 440., ACCOUNT_TONE)));
+            let block = if stacked {
+                col().gap(1.)
+            } else {
+                row().center_y().gap(8.)
+            };
+            block
+                .key("topbar-agent-quota")
+                .help(quota.help)
+                .child(amounts)
+                .children(reset.then_some(times))
         }))
         .child(label(
             format!("· {}", session.id),
@@ -696,11 +751,18 @@ fn current_terminal_title(state: &State, session: &Session) -> El {
         .center_y()
         .child(session_icon(state, agent, 16.0))
         .child(title)
-        .children(
-            account.as_ref().map(|acct| {
-                account_tag_pill("topbar-account-tag", acct, 140.0, TITLEBAR_TEXT_WEIGHT)
-            }),
-        )
+        .children(account.as_ref().map(|acct| {
+            account_tag_pill(
+                "topbar-account-tag",
+                acct,
+                if reset && available < 1070. {
+                    39.
+                } else {
+                    140.
+                },
+                TITLEBAR_TEXT_WEIGHT,
+            )
+        }))
         .child(
             el().w(1.0)
                 .h(12.0)
@@ -1529,7 +1591,7 @@ fn mini_agent_indicator(status: Option<Status>) -> El {
         Some(Status::Done) => el()
             .size(6.0, 6.0)
             .radius(3.0)
-            .fill(color(COMPLETE))
+            .fill(color(MUTED))
             .a11y_hidden(),
         Some(Status::Ready) | None => el()
             .size(6.0, 6.0)
@@ -2493,7 +2555,7 @@ fn sidebar_status_label(status: Status) -> &'static str {
     match status {
         Status::Ready => "就绪",
         Status::Working => "执行中",
-        Status::Done => "已完成",
+        Status::Done => "本轮结束",
         Status::Blocked => "待确认",
     }
 }
@@ -2524,7 +2586,7 @@ fn status_label(status: Status) -> &'static str {
     match status {
         Status::Ready => "就绪",
         Status::Working => "执行中",
-        Status::Done => "已完成",
+        Status::Done => "本轮结束",
         Status::Blocked => "待人工确认",
     }
 }
@@ -2556,7 +2618,7 @@ fn agent_indicator(status: Status) -> El {
             .radius(3.5)
             .border(1.2, color(SUBTLE))
             .a11y_hidden(),
-        Status::Done => dot(COMPLETE).key("task-done"),
+        Status::Done => dot(MUTED).key("task-done"),
         Status::Blocked => canvas(Shape::new().fill(
             [[4.5, 0.0], [9.0, 4.5], [4.5, 9.0], [0.0, 4.5]],
             color(CONFIRM),
@@ -2900,9 +2962,7 @@ fn statusbar(state: &State, counts: [usize; 3], blocked: Option<&Session>) -> El
                             Status::Working => {
                                 (color_alpha(WORKING, 0.045), color_alpha(WORKING, 0.24))
                             }
-                            Status::Done => {
-                                (color_alpha(COMPLETE, 0.04), color_alpha(COMPLETE, 0.22))
-                            }
+                            Status::Done => (color_alpha(MUTED, 0.04), color_alpha(MUTED, 0.22)),
                             Status::Ready => (color_alpha(RAISED, 0.65), color(LINE)),
                         };
                         let pill = row()
@@ -2937,6 +2997,9 @@ fn statusbar(state: &State, counts: [usize; 3], blocked: Option<&Session>) -> El
                 }),
         )
         .child(el().w(1.0).h(13.0).fill(color(LINE_STRONG)))
+        .child(inbox::entry(state, "status-inbox"))
+        .child(desk::entry(state))
+        .children(inbox::risk(state))
         .child(terminal_mark(MUTED))
         .child(label(
             format!("{} 个终端", state.active_session_count()),
@@ -4028,6 +4091,7 @@ fn quit_workbench_confirmation(state: &State) -> El {
                         )
                         .child(
                             button("quit-confirm-exit", "完全退出", false, |state, tx| {
+                                state.flush_desk();
                                 state.quit_dialog = false;
                                 tx.quit();
                             })
@@ -4146,7 +4210,7 @@ fn settings_dialog(state: &State) -> El {
         ),
         (
             "任务状态",
-            "点击底栏的「待人工确认」，逐个定位需要处理的会话。",
+            "底栏「待办」汇总待确认会话、异常与高优先级审查意见，可查看工作区变更。",
         ),
         ("提示词足迹", "点击终端右侧的提示词摘要，回看当时的输出。"),
         (
@@ -5243,7 +5307,7 @@ fn parallel_watch_panel(state: &State, sessions: &[&Session], width: f32) -> El 
                 .center_y()
                 .justify_between()
                 .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
-                .child(label("点击会话切换终端", 11.0, 420.0, MUTED))
+                .child(inbox::entry(state, "watch-inbox"))
                 .children(
                     sessions
                         .iter()
@@ -7531,6 +7595,44 @@ mod tests {
     }
 
     #[test]
+    fn reset_labels_fit_between_directory_and_section_switch() {
+        for width in [900., 1000., 1170., 1240., 1330., 1440.] {
+            let mut state = State::open();
+            let root = std::env::current_dir().unwrap();
+            state.catalog.projects = vec![Project {
+                path: root.clone(),
+                working_dir: None,
+                pinned: false,
+            }];
+            let id = state.add_session_for_test(0, root, None);
+            state.select_project_session_for_test(0, id);
+            state.sessions[0].process = Some(crate::conpty::TerminalSession::from_test_events(
+                std::sync::mpsc::channel().1,
+            ));
+            state.set_handover_agent_for_test(id, Agent::Codex, Status::Working);
+            state.sessions[0].custom_name = Some("跨日长标题".repeat(20));
+            state.set_codex_home_for_test(id, Some(r"C:\Demo\.codex-account-c".into()));
+            state.example_quota(id);
+            let mut rt = rune::Runtime::new(state, view, (width, 560.), rune::Env::new(true, 1.));
+            // Allow the initial 1240px layout to settle at the actual window width.
+            for _ in 0..35 {
+                rt.frame(1. / 60.);
+            }
+            let rect = |k: &str| rt.presented(k).unwrap().0;
+            let [x, _, w, _] = rect("topbar-path");
+            let [mid, _, mw, _] = rect("current-terminal-title");
+            let [start, _, _, _] = rect("section-switch");
+            let [a, b, c, h] = rect("quota-reset");
+            assert!(
+                x + w <= mid && mid + mw <= start,
+                "width {width} · left end {} · title {mid} + {mw} · right {start}",
+                x + w
+            );
+            assert!(a >= mid && a + c <= mid + mw + 0.5 && b >= 0. && b + h <= TITLEBAR_HEIGHT);
+        }
+    }
+
+    #[test]
     fn compact_chrome_merges_topbar_and_maximizes_terminal_space() {
         let mut state = State::open();
         let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
@@ -7640,6 +7742,50 @@ mod tests {
             clipboard.text().as_deref().map(String::as_str),
             project_path.to_str()
         );
+    }
+
+    #[test]
+    fn work_inbox_can_archive_restore_and_close_with_no_live_terminal() {
+        let mut state = State::open();
+        state.catalog.projects.clear();
+        state.project = None;
+        state.add_session_for_test(0, ".".into(), None);
+        state.sessions[0].review_from = Some(2);
+        state.work.hook(
+            &state.sessions[0],
+            &awok::prompt_trail::Event {
+                terminal: [0; 16],
+                agent: "codex".into(),
+                reply: true,
+                submission: awok::prompt_trail::Submission {
+                    turn: "t".into(),
+                    conversation: "c".into(),
+                    text: "[P1] test review finding".into(),
+                    truncated: false,
+                },
+            },
+        );
+        state.sessions.clear();
+        let mut rt = rune::Runtime::new(state, view, (900., 560.), rune::Env::new(true, 1.0));
+        let click = |rt: &mut rune::Runtime<State>, key: &str| {
+            let ([x, y, w, h], _) = rt.presented(key).expect(key);
+            assert!(x >= 0. && y >= 0. && x + w <= 900. && y + h <= 560.);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            rt.frame(1. / 60.);
+        };
+        rt.frame(1. / 60.);
+        click(&mut rt, "status-inbox");
+        click(&mut rt, "work-focus");
+        assert!(rt.state.work.focus);
+        click(&mut rt, "work-archive");
+        assert_eq!(rt.state.work.count(), 0);
+        click(&mut rt, "work-old");
+        assert_eq!(rt.state.work.current().unwrap().status(), "已归档");
+        click(&mut rt, "work-archive");
+        assert_eq!(rt.state.work.count(), 1);
+        click(&mut rt, "work-dismiss");
+        assert!(!rt.state.work.open);
     }
 
     #[test]
@@ -9201,6 +9347,174 @@ mod tests {
             (state, s1)
         };
 
+        if let Ok(folder) = std::env::var("AWOK_INBOX_SHOTS") {
+            let path = std::path::PathBuf::from(&folder);
+            assert!(path.components().count() == 1 && folder.starts_with("inbox-"));
+            std::fs::create_dir_all(out_dir.join(&path)).unwrap();
+            let shot =
+                |name: &str, state, size| render_shot(&format!("{folder}/{name}.png"), state, size);
+            if folder.starts_with("inbox-desk") {
+                use crate::app::desk::{Page, Risk};
+                for (name, w, h) in [
+                    ("queue", 900., 560.),
+                    ("restore", 1240., 780.),
+                    ("risks", 900., 560.),
+                    ("quota", 900., 560.),
+                    ("wide", 1460., 780.),
+                    ("inbox", 900., 560.),
+                    ("empty", 1240., 780.),
+                    ("files", 900., 560.),
+                ] {
+                    let (mut state, id) = build_demo_state();
+                    state.sessions[0].custom_name =
+                        Some("检查工作台布局与终端标题栏窄窗表现".into());
+                    state.set_codex_home_for_test(id, Some(r"C:\Demo\.codex-account-c".into()));
+                    state.example_quota(id);
+                    state.show_desk(Page::Tasks);
+                    for task in [
+                        "补齐跨日重置时间测试",
+                        "验证队列在人工输入时暂停",
+                        "复核恢复现场与窄窗布局",
+                    ] {
+                        state.desk.draft.text = task.into();
+                        state.add_task();
+                    }
+                    match name {
+                        "restore" => {
+                            state.desk.saved = state
+                                .sessions
+                                .iter()
+                                .filter_map(|s| state.seat(s.id))
+                                .collect();
+                            state.desk.saved[0].conversation =
+                                Some("11111111-1111-1111-1111-111111111111".into());
+                            state.show_desk(Page::Restore);
+                        }
+                        "risks" => {
+                            state.show_desk(Page::Risks);
+                            let file = crate::preview::Change {
+                                root: r"F:\AgentWorkbench".into(),
+                                path: "src/app.rs".into(),
+                                status: " M".into(),
+                            };
+                            state.desk.risks.files.push(Risk {
+                                file: file.clone(),
+                                ids: vec![1, 2],
+                                shared: true,
+                            });
+                            state.work.preview.file = Some(file);
+                            state.work.preview.content=Some(crate::preview::Content::Difference("未暂存\n@@ -23,2 +23,3 @@\n-    refresh();\n+    refresh();\n+    update_tasks();".into()));
+                        }
+                        "quota" | "wide" => state.work.open = false,
+                        "empty" => {
+                            for s in &mut state.sessions {
+                                s.agent = Some((Agent::Codex, Status::Done));
+                            }
+                            state.open_work();
+                        }
+                        "files" => {
+                            state.open_work();
+                            state.desk.page = Page::Changes;
+                            state.work.preview.content = Some(crate::preview::Content::List(vec![
+                                crate::preview::Change {
+                                    root: r"F:\AgentWorkbench".into(),
+                                    path: "src/app.rs".into(),
+                                    status: " M".into(),
+                                },
+                            ]));
+                        }
+                        "inbox" => {
+                            state.sessions[1].review_from = Some(id);
+                            state.desk.queues.get_mut(&id).unwrap().problem =
+                                Some("没有收到任务回执，已暂停后续任务".into());
+                            state.work.hook(
+                                &state.sessions[1],
+                                &awok::prompt_trail::Event {
+                                    terminal: [0; 16],
+                                    agent: "agy".into(),
+                                    reply: true,
+                                    submission: awok::prompt_trail::Submission {
+                                        conversation: "demo".into(),
+                                        turn: "1".into(),
+                                        text: "[P1] 账号切换后仍显示旧额度，请检查刷新逻辑。"
+                                            .into(),
+                                        truncated: false,
+                                    },
+                                },
+                            );
+                            state.open_work()
+                        }
+                        _ => {}
+                    }
+                    shot(name, state, (w, h));
+                }
+                return;
+            }
+            let (mut demo, id) = build_demo_state();
+            demo.sessions[1].agent = Some((Agent::Antigravity, Status::Working));
+            shot("monitor", demo, (1240., 780.));
+            for (name, size) in [
+                ("wide", (1240., 780.)),
+                ("narrow", (900., 560.)),
+                ("changes", (900., 560.)),
+                ("diff", (900., 560.)),
+            ] {
+                let (mut state, _) = build_demo_state();
+                state.sessions[1].review_from = Some(id);
+                state.set_handover_agent_for_test(id, Agent::Codex, Status::Done);
+                state
+                    .work
+                    .track_review(state.sessions[1].id, id, Agent::Codex);
+                for (index, body) in [
+                    (0, "已调整终端选区和滚动条，完成 Windows 管道测试。"),
+                    (
+                        1,
+                        "[P1] src/app.rs · 退出时未排空最后一批输出，可能遗漏最终回复。\n[P2] src/ui.rs · 补充窄窗口的回归测试。\n已核对终端退出流程，未验证高 DPI 显示。",
+                    ),
+                ] {
+                    state.work.hook(
+                        &state.sessions[index],
+                        &awok::prompt_trail::Event {
+                            terminal: [0; 16],
+                            reply: true,
+                            agent: if index == 0 { "codex" } else { "agy" }.into(),
+                            submission: awok::prompt_trail::Submission {
+                                conversation: "test".into(),
+                                turn: "one".into(),
+                                text: body.into(),
+                                truncated: false,
+                            },
+                        },
+                    );
+                }
+                state.open_work();
+                state.work.picked.push(0);
+                if name == "changes" {
+                    state.work.preview.visible = true;
+                    state.work.preview.content = Some(crate::preview::Content::List(
+                        ["src/app.rs", "src/work.rs", "src/ui/inbox.rs", "Cargo.toml"]
+                            .into_iter()
+                            .map(|path| crate::preview::Change {
+                                root: ".".into(),
+                                path: path.into(),
+                                status: " M".into(),
+                            })
+                            .collect(),
+                    ));
+                }
+                if name == "diff" {
+                    state.work.preview.visible = true;
+                    state.work.preview.file = Some(crate::preview::Change {
+                        root: ".".into(),
+                        path: "src/app.rs".into(),
+                        status: " M".into(),
+                    });
+                    state.work.preview.content=Some(crate::preview::Content::Difference("未暂存\ndiff --git a/src/app.rs b/src/app.rs\n@@ -1,2 +1,3 @@\n-    update();\n+    work.poll(visible, tx);\n+    update();".into()));
+                }
+                shot(name, state, size);
+            }
+            return;
+        }
         // 1. Refined project tree + multi-line prompt trail (1240x780)
         let (mut state1, _) = build_demo_state();
         state1.parallel_watch_open = false;

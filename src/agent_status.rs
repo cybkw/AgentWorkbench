@@ -4,7 +4,7 @@ use crate::conpty::ProcessEvidence;
 
 const LIVE_LINE_LIMIT: usize = 20;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Agent {
     Codex,
     Claude,
@@ -158,6 +158,48 @@ pub fn handover_composer_has(agent: Agent, live_screen: &str, expected: &str) ->
         .map(|line| strip_edges(line))
         .collect::<String>()
         .contains(expected)
+}
+
+/// Only submit a queued task when its entire single-line echo is visible.
+pub fn exact_draft(agent: Agent, screen: &str, expected: &str) -> bool {
+    if expected.is_empty() || handover_composer_status(agent, screen) != Some(Status::Ready) {
+        return false;
+    }
+    let mut tail = [""; LIVE_LINE_LIMIT];
+    let lines = live_lines(screen, &mut tail);
+    let Some(range) = handover_composer_range(agent, lines) else {
+        return false;
+    };
+    let Some((first, rest)) = lines[range].split_first() else {
+        return false;
+    };
+    let Some(prefix) = composer_first_line(agent, first) else {
+        return false;
+    };
+    if composer_placeholder(agent, prefix) {
+        return false;
+    }
+    let Some(mut remaining) = expected.strip_prefix(prefix) else {
+        return false;
+    };
+    for line in rest
+        .iter()
+        .copied()
+        .take_while(|l| !composer_footer(agent, l))
+    {
+        let line = strip_edges(line);
+        if line.is_empty()
+            || composer_divider(line)
+            || (agent == Agent::OpenCode && has_any(&[line], &["Build ·", "Plan ·"]))
+        {
+            continue;
+        }
+        let Some(tail) = remaining.strip_prefix(line) else {
+            return false;
+        };
+        remaining = tail;
+    }
+    remaining.is_empty()
 }
 
 /// Require a fresh empty composer before writing an automated prompt.

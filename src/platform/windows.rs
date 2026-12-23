@@ -16,16 +16,18 @@ use awok::APP_NAME;
 use rune::{Tx, Waker, WindowHandle, raw_window_handle::RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
 use windows_sys::Win32::UI::Shell::{
-    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-    RemoveWindowSubclass, SE_ERR_NOASSOC, SetWindowSubclass, Shell_NotifyIconW, ShellExecuteW,
+    DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, RemoveWindowSubclass, SE_ERR_NOASSOC,
+    SetWindowSubclass, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GWLP_HINSTANCE, GetCursorPos,
-    GetWindowLongPtrW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LoadIconW, LoadImageW,
-    MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW, SC_MINIMIZE, SW_HIDE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP,
-    WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_SYSCOMMAND,
+    GetForegroundWindow, GetWindowLongPtrW, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
+    LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW,
+    SC_MINIMIZE, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WM_APP, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+    WM_SYSCOMMAND,
 };
 
 const WORKBENCH_SUBCLASS: usize = 0x4157_4d43;
@@ -72,6 +74,45 @@ fn wake_app() {
         && let Some(waker) = guard.as_ref()
     {
         waker();
+    }
+}
+
+static NOTIFICATION_CLICK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn take_notification() -> bool {
+    NOTIFICATION_CLICK.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn foreground() -> bool {
+    let hwnd = MAIN_HWND.load(Ordering::Acquire) as HWND;
+    !hwnd.is_null() && unsafe { GetForegroundWindow() == hwnd }
+}
+
+pub(crate) fn notify(message: &str) {
+    let hwnd = MAIN_HWND.load(Ordering::Acquire) as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    // Called on the UI thread. Only send status and local terminal number to the shell.
+    unsafe {
+        if !TRAY_ICON_ACTIVE.load(Ordering::Acquire) && !add_tray_icon(hwnd) {
+            return;
+        }
+        let mut data = build_notify_data(hwnd, false);
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        for (dst, c) in data
+            .szInfoTitle
+            .iter_mut()
+            .take(63)
+            .zip(APP_NAME.encode_utf16())
+        {
+            *dst = c
+        }
+        for (dst, c) in data.szInfo.iter_mut().take(255).zip(message.encode_utf16()) {
+            *dst = c
+        }
+        Shell_NotifyIconW(NIM_MODIFY, &data);
     }
 }
 
@@ -335,6 +376,11 @@ unsafe extern "system" fn subclass(
         let event = (lparam as u32) & 0xffff;
         unsafe {
             match event {
+                NIN_BALLOONUSERCLICK => {
+                    restore_from_tray(hwnd);
+                    NOTIFICATION_CLICK.store(true, Ordering::Release);
+                    wake_app();
+                }
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore_from_tray(hwnd),
                 WM_RBUTTONUP => show_tray_context_menu(hwnd),
                 _ => {}

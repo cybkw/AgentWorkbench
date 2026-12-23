@@ -136,12 +136,13 @@ fn capture_inner(
         return antigravity::capture(&root, cwd, payload);
     }
     let record = journal::capture(&root, agent, payload)?;
-    if let Some(record) = record.as_ref().filter(|record| record.role == "user") {
+    if let Some(record) = record.as_ref() {
         crate::prompt_trail::publish(
             agent,
             &record.session_id,
             record.turn_id.as_deref().unwrap_or_default(),
             &record.text,
+            record.role == "assistant",
         );
     }
     Ok(record)
