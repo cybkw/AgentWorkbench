@@ -82,11 +82,14 @@ struct Snapshot {
 #[derive(PartialEq)]
 struct Stamp(Layout, Vec<(u64, Outcome, bool)>);
 
+const MAX_SAVE_RETRIES: u8 = 2;
+
 pub(super) struct Store {
     _lock: File,
     path: PathBuf,
     last: Option<Stamp>,
     due: f64,
+    retries: u8,
     writer: Option<JoinHandle<io::Result<()>>>,
 }
 impl Store {
@@ -95,6 +98,27 @@ impl Store {
             w.join().map_err(|_| io::Error::other("保存线程中断"))??
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_writer(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn writer_finished(&self) -> bool {
+        self.writer.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_writer_for_test(&mut self, writer: JoinHandle<io::Result<()>>) {
+        let _ = self.finish();
+        self.writer = Some(writer);
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self.finish();
     }
 }
 fn save(path: &Path, data: &Snapshot) -> io::Result<()> {
@@ -222,6 +246,7 @@ impl State {
             path,
             last: None,
             due: 0.,
+            retries: 0,
             writer: None,
         });
         Ok(())
@@ -234,8 +259,8 @@ impl State {
             tx.wake_at(store.due);
             return false;
         }
-        tx.wake_after(Duration::from_secs(3));
         if store.writer.as_ref().is_some_and(|w| !w.is_finished()) {
+            tx.wake_after(Duration::from_secs(3));
             return false;
         }
         let stamp = self.stamp();
@@ -244,8 +269,13 @@ impl State {
         if let Err(e) = store.finish() {
             self.notice = Some(format!("保存现场失败：{e}"));
             store.last = None;
+            if store.retries < MAX_SAVE_RETRIES {
+                store.retries += 1;
+                tx.wake_after(Duration::from_secs(3));
+            }
             return true;
         }
+        store.retries = 0;
         if store.last.as_ref() == Some(&stamp) {
             return false;
         }
@@ -261,6 +291,7 @@ impl State {
             Ok(w) => {
                 store.writer = Some(w);
                 store.last = Some(stamp);
+                tx.wake_after(Duration::from_secs(3));
                 false
             }
             Err(e) => {

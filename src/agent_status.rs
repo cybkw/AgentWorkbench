@@ -903,6 +903,9 @@ fn starts_with(text: &str, prefix: &str) -> bool {
 }
 
 fn contains(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
     text.as_bytes()
         .windows(needle.len())
         .any(|part| part.eq_ignore_ascii_case(needle.as_bytes()))
@@ -1362,5 +1365,14 @@ mod tests {
             ),
             Status::Ready
         );
+    }
+
+    #[test]
+    fn contains_handles_empty_needle_without_panicking() {
+        assert!(contains("abc", ""));
+        assert!(contains("", ""));
+        assert!(contains("Hello World", "WORLD"));
+        assert!(!contains("", "a"));
+        assert!(!contains("ab", "abc"));
     }
 }

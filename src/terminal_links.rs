@@ -65,17 +65,21 @@ pub fn visible_links(screen: &mut vt100::Screen) -> Vec<TerminalLink> {
         }
     }
     if screen.row_wrapped(rows - 1) {
-        for offset in 1..=saved.min(128) {
-            screen.set_scrollback(saved - offset);
-            line.push_row(
-                screen,
-                rows - 1,
-                (usize::from(rows) - 1 + offset) as isize,
-                cols,
-            );
-            if !screen.row_wrapped(rows - 1) {
-                line.finish(cols, visible_end, &mut links);
-                break;
+        if saved == 0 {
+            line.finish(cols, visible_end, &mut links);
+        } else {
+            for offset in 1..=saved.min(128) {
+                screen.set_scrollback(saved - offset);
+                line.push_row(
+                    screen,
+                    rows - 1,
+                    (usize::from(rows) - 1 + offset) as isize,
+                    cols,
+                );
+                if !screen.row_wrapped(rows - 1) || offset == saved {
+                    line.finish(cols, visible_end, &mut links);
+                    break;
+                }
             }
         }
     }
@@ -420,5 +424,52 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].target, LinkTarget::Local(path.into()));
         assert_eq!(links[0].cells, [0..12, 12..24, 24..36]);
+    }
+
+    #[test]
+    fn finds_exact_width_and_wrapped_urls_on_bottom_live_row() {
+        let mut parser = vt100::Parser::new(3.try_into().unwrap(), 20.try_into().unwrap(), 100);
+        let exact_url = "https://example.com/";
+        assert_eq!(exact_url.len(), 20);
+        parser.process(format!("line1\r\nline2\r\n{exact_url}").as_bytes());
+        assert_eq!(parser.screen().scrollback(), 0);
+        let links = visible_links(parser.screen_mut());
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target, LinkTarget::Web(exact_url.into()));
+        assert_eq!(links[0].cells.len(), 1);
+        assert_eq!(links[0].cells[0], 40..60);
+
+        let mut wrapped_parser =
+            vt100::Parser::new(3.try_into().unwrap(), 20.try_into().unwrap(), 100);
+        let long_url = "https://example.com/very-long";
+        wrapped_parser.process(format!("line1\r\n{long_url}").as_bytes());
+        assert_eq!(wrapped_parser.screen().scrollback(), 0);
+        assert!(wrapped_parser.screen().row_wrapped(1));
+        let wrapped_links = visible_links(wrapped_parser.screen_mut());
+        assert_eq!(wrapped_links.len(), 1);
+        assert_eq!(wrapped_links[0].target, LinkTarget::Web(long_url.into()));
+        assert_eq!(wrapped_links[0].cells, [20..40, 40..49]);
+    }
+
+    #[test]
+    fn resolves_scrolled_bottom_wrap_and_suppresses_overlong_wraps() {
+        let mut parser = vt100::Parser::new(2.try_into().unwrap(), 20.try_into().unwrap(), 200);
+        let url = "https://example.com/12345678901234567890";
+        assert_eq!(url.len(), 40);
+        parser.process(format!("top\r\n{url}").as_bytes());
+        parser.screen_mut().set_scrollback(1);
+        assert!(parser.screen().row_wrapped(1));
+        let links = visible_links(parser.screen_mut());
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target, LinkTarget::Web(url.into()));
+        assert_eq!(links[0].cells.len(), 1);
+        assert_eq!(links[0].cells[0], 20..40);
+
+        let mut deep = vt100::Parser::new(2.try_into().unwrap(), 10.try_into().unwrap(), 200);
+        let huge = format!("https://example.com/{}", "a".repeat(1350));
+        deep.process(huge.as_bytes());
+        deep.screen_mut().set_scrollback(135);
+        assert!(deep.screen().row_wrapped(1));
+        assert!(visible_links(deep.screen_mut()).is_empty());
     }
 }

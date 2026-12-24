@@ -400,17 +400,47 @@ fn check_path(root: &Path, path: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+#[cfg(windows)]
+fn find_reparse_tag(path: &Path) -> Result<Option<u32>, ()> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let mut wide = super::config_file::extended_length_path(path).map_err(|_| ())?;
+    // FindFirstFileW rejects trailing separators on non-root directory paths.
+    if wide.last() == Some(&0) {
+        wide.pop();
+        while wide.len() > 4
+            && matches!(wide.last(), Some(&c) if c == u16::from(b'\\') || c == u16::from(b'/'))
+            && wide[wide.len() - 2] != u16::from(b':')
+        {
+            wide.pop();
+        }
+        wide.push(0);
+    }
+    let mut find_data = WIN32_FIND_DATAW::default();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `find_data` is validly initialized.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut find_data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(());
+    }
+    // SAFETY: `handle` was returned by `FindFirstFileW` and is valid.
+    unsafe {
+        FindClose(handle);
+    }
+    if find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(None);
+    }
+    Ok(Some(find_data.dwReserved0))
+}
+
 fn is_redirect(path: &Path, metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FindClose, FindFirstFileW, WIN32_FIND_DATAW,
-        };
 
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
 
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
@@ -419,19 +449,11 @@ fn is_redirect(path: &Path, metadata: &fs::Metadata) -> bool {
         // Inspect the reparse tag so OneDrive Cloud Files (0x9000_x01A) and WOF
         // compressed files are allowed while symlinks, junctions, and unknown
         // redirects remain blocked.
-        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-        wide.push(0);
-        let mut find_data = WIN32_FIND_DATAW::default();
-        // SAFETY: `wide` is NUL-terminated UTF-16 and `find_data` is validly initialized.
-        let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut find_data) };
-        if handle == INVALID_HANDLE_VALUE {
-            return true;
-        }
-        // SAFETY: `handle` was returned by `FindFirstFileW` and is valid.
-        unsafe {
-            FindClose(handle);
-        }
-        let tag = find_data.dwReserved0;
+        let tag = match find_reparse_tag(path) {
+            Ok(Some(tag)) => tag,
+            Ok(None) => return false,
+            Err(()) => return true,
+        };
         let is_cloud_file = (tag & 0xFFFF_0FFF) == 0x9000_001A;
         let is_wof = tag == IO_REPARSE_TAG_WOF;
         !(is_cloud_file || is_wof)
@@ -925,5 +947,33 @@ mod tests {
             quoted,
             "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f'"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_redirect_handles_paths_longer_than_max_path() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let dir = TestDir::new();
+        let mut deep_dir = dir.0.clone();
+        while deep_dir.as_os_str().encode_wide().count() <= 270 {
+            deep_dir.push("nested-long-directory-segment-0123456789abcdef");
+        }
+        fs::create_dir_all(&deep_dir).unwrap();
+        let deep_file = deep_dir.join("hooks.json");
+        fs::write(&deep_file, b"{}\n").unwrap();
+        assert!(deep_file.as_os_str().encode_wide().count() > 260);
+
+        let metadata = fs::symlink_metadata(&deep_file).unwrap();
+        assert!(!is_redirect(&deep_file, &metadata));
+        assert_eq!(find_reparse_tag(&deep_file), Ok(None));
+
+        let mut dir_with_trailing_sep = deep_dir.as_os_str().to_os_string();
+        dir_with_trailing_sep.push("\\");
+        assert_eq!(
+            find_reparse_tag(Path::new(&dir_with_trailing_sep)),
+            Ok(None)
+        );
+        assert_eq!(find_reparse_tag(&deep_dir.join("missing.json")), Err(()));
     }
 }

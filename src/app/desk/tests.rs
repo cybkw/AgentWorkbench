@@ -1,11 +1,43 @@
 use super::*;
 use awok::prompt_trail::{Event, Submission};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "awok-{prefix}-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn fixture() -> (State, impl Fn() -> Vec<u8>) {
-    let mut state = State::open();
+    let mut state = State::for_test();
     let root = std::env::current_dir().unwrap();
-    state.catalog_path = None;
     state.catalog.projects = vec![Project {
         path: root.clone(),
         working_dir: None,
@@ -43,18 +75,6 @@ fn event(s: &mut State, turn: &str, reply: bool, text: &str) {
     };
     s.work.hook(&s.sessions[0], &e);
     s.desk.hook(1, &e);
-}
-fn dir() -> PathBuf {
-    let path = std::env::current_dir().unwrap().join(".tmp").join(format!(
-        "desk-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&path).unwrap();
-    path
 }
 #[test]
 fn queue_drag_edit_and_inbox_actions_work_in_narrow_window() {
@@ -112,10 +132,10 @@ fn queue_drag_edit_and_inbox_actions_work_in_narrow_window() {
 }
 #[test]
 fn real_shell_reopens_only_after_selection_with_a_fresh_id() {
+    let root = TestDir::new("desk");
     let (mut s, _) = fixture();
-    let root = dir();
-    s.catalog.projects[0].path = root.clone();
-    s.sessions[0].cwd = root;
+    s.catalog.projects[0].path = root.path().to_path_buf();
+    s.sessions[0].cwd = root.path().to_path_buf();
     s.sessions[0].agent = None;
     s.desk.saved.push(s.seat(1).unwrap());
     s.sessions.clear();
@@ -151,8 +171,10 @@ fn different_receipt_never_consumes_a_task_or_retries() {
 }
 #[test]
 fn encrypted_restart_restores_layout_review_and_queue_without_running_anything() {
+    let store_dir = TestDir::new("desk");
+    let other_dir = TestDir::new("desk");
     let (mut state, _) = fixture();
-    let path = dir().join("projects.json");
+    let path = store_dir.path().join("projects.json");
     state.catalog_path = Some(path.clone());
     state.load_desk();
     state.sessions[0].review_from = Some(42);
@@ -169,12 +191,12 @@ fn encrypted_restart_restores_layout_review_and_queue_without_running_anything()
     assert!(state.desk.automatic(1));
     state.checkpoint(0., &mut Tx::default());
     state.flush_desk();
-    let mut restored = State::open();
+    let mut restored = State::for_test();
     restored.catalog.projects = state.catalog.projects.clone();
     restored.catalog.projects.insert(
         0,
         Project {
-            path: dir(),
+            path: other_dir.path().to_path_buf(),
             working_dir: None,
             pinned: false,
         },
@@ -200,11 +222,11 @@ fn encrypted_restart_restores_layout_review_and_queue_without_running_anything()
 }
 #[test]
 fn corrupt_snapshot_is_preserved() {
-    let mut s = State::open();
-    let root = dir();
-    let file = root.join("workspace-v1.dat");
+    let root = TestDir::new("desk");
+    let mut s = State::for_test();
+    let file = root.path().join("workspace-v1.dat");
     std::fs::write(&file, b"invalid").unwrap();
-    s.catalog_path = Some(root.join("projects.json"));
+    s.catalog_path = Some(root.path().join("projects.json"));
     s.load_desk();
     assert!(s.desk.store.is_none() && s.notice.is_some());
     s.flush_desk();
@@ -255,8 +277,9 @@ fn task_controls_reject_commands_changed_directory_busy_or_manual_input() {
     s.add_task();
     s.desk.change(1, 1, None);
     assert_eq!(s.desk.queues[&1].tasks, ["再看"]);
+    let other = TestDir::new("desk");
     let cwd = s.sessions[0].cwd.clone();
-    s.sessions[0].cwd = dir();
+    s.sessions[0].cwd = other.path().to_path_buf();
     s.start_tasks(1, false);
     assert!(!s.desk.running(1));
     s.sessions[0].cwd = cwd;
@@ -309,22 +332,22 @@ fn auto_only_advances_on_matching_reply_and_idle_composer() {
 }
 #[test]
 fn concurrent_git_changes_distinguish_mentions_and_unknown_sources() {
-    let root = dir();
+    let root = TestDir::new("desk");
     assert!(
         std::process::Command::new("git")
-            .current_dir(&root)
+            .current_dir(root.path())
             .args(["init", "-q"])
             .output()
             .unwrap()
             .status
             .success()
     );
-    std::fs::write(root.join("existing.rs"), "before").unwrap();
+    std::fs::write(root.path().join("existing.rs"), "before").unwrap();
     let (mut s, _) = fixture();
-    s.catalog.projects[0].path = root.clone();
-    s.sessions[0].cwd = root.clone();
+    s.catalog.projects[0].path = root.path().to_path_buf();
+    s.sessions[0].cwd = root.path().to_path_buf();
     s.sessions[0].agent = Some((Agent::Codex, Status::Working));
-    let id = s.add_session_for_test(0, root.clone(), None);
+    let id = s.add_session_for_test(0, root.path().to_path_buf(), None);
     s.sessions[1].process = Some(TerminalSession::from_test_events(mpsc::channel().1));
     s.set_handover_agent_for_test(id, Agent::Claude, Status::Working);
     for session in &mut s.sessions {
@@ -361,4 +384,143 @@ fn concurrent_git_changes_distinguish_mentions_and_unknown_sources() {
     s.sessions[1].agent = Some((Agent::Claude, Status::Done));
     poll(&mut s);
     assert!(s.desk.risks.files.is_empty());
+}
+
+#[test]
+fn checkpoint_stops_waking_while_idle_and_resumes_on_change() {
+    fn empty_view(_: &State, _: &mut rune::Cx<State>) -> rune::El {
+        rune::el()
+    }
+
+    let dir = TestDir::new("desk-idle");
+    let (mut state, _) = fixture();
+    let path = dir.path().join("projects.json");
+    state.catalog_path = Some(path.clone());
+    state.load_desk();
+
+    let mut rt = rune::Runtime::new(state, empty_view, (100., 100.), rune::Env::new(true, 1.));
+    rt.frame(0.);
+    assert!(rt.wake_deadline().is_none());
+
+    let wait_writer = |rt: &rune::Runtime<State>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !rt.state.desk.store.as_ref().unwrap().writer_finished() {
+            assert!(Instant::now() < deadline, "workspace-save timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    // Initial save spawns a writer and schedules a reap wakeup.
+    rt.update(|s, tx| {
+        assert!(!s.checkpoint(0., tx));
+    });
+    rt.frame(0.);
+    assert!(rt.state.desk.store.as_ref().unwrap().has_writer());
+    assert!(rt.wake_deadline().is_some());
+    wait_writer(&rt);
+
+    // Once reaped with unchanged state, checkpoint schedules no further wakeups.
+    rt.frame(3.0);
+    rt.update(|s, tx| {
+        assert!(!s.checkpoint(3.0, tx));
+    });
+    rt.frame(0.);
+    assert!(!rt.state.desk.store.as_ref().unwrap().has_writer());
+    assert!(rt.wake_deadline().is_none());
+
+    // A change arriving before `due` coalesces via `wake_at(due)` without spawning yet.
+    rt.frame(1.0);
+    rt.state.sidebar_width = Some(333.);
+    rt.update(|s, tx| {
+        assert!(!s.checkpoint(4.0, tx));
+    });
+    rt.frame(0.);
+    assert!(!rt.state.desk.store.as_ref().unwrap().has_writer());
+    let due = rt
+        .wake_deadline()
+        .expect("coalesced change should schedule wake_at(due)");
+    assert!((due - 5.9).abs() < 0.05, "unexpected due wake: {due}");
+
+    // Past `due`, the changed state triggers a second save, then returns to idle with no wakes.
+    rt.frame(2.0);
+    rt.update(|s, tx| {
+        assert!(!s.checkpoint(6.0, tx));
+    });
+    rt.frame(0.);
+    assert!(rt.state.desk.store.as_ref().unwrap().has_writer());
+    assert!(rt.wake_deadline().is_some());
+    wait_writer(&rt);
+
+    rt.frame(3.0);
+    rt.update(|s, tx| {
+        assert!(!s.checkpoint(9.0, tx));
+    });
+    rt.frame(0.);
+    assert!(!rt.state.desk.store.as_ref().unwrap().has_writer());
+    assert!(rt.wake_deadline().is_none());
+
+    drop(rt);
+    let mut restored = State::for_test();
+    restored.catalog_path = Some(path);
+    restored.load_desk();
+    assert_eq!(restored.sidebar_width, Some(333.));
+}
+
+#[test]
+fn dropping_state_joins_background_save_before_releasing_lock() {
+    let dir = TestDir::new("desk-drop");
+    let path = dir.path().join("projects.json");
+    {
+        let (mut state, _) = fixture();
+        state.catalog_path = Some(path.clone());
+        state.load_desk();
+        state.sidebar_width = Some(321.);
+        state.checkpoint(0., &mut Tx::default());
+        assert!(state.desk.store.as_ref().unwrap().has_writer());
+    }
+    {
+        let mut restored = State::for_test();
+        restored.catalog_path = Some(path.clone());
+        restored.load_desk();
+        assert!(restored.desk.store.is_some(), "{:?}", restored.notice);
+        assert_eq!(restored.sidebar_width, Some(321.));
+    }
+
+    let lock_path = path.with_file_name("workspace-v1.lock");
+    let completed = Arc::new(AtomicBool::new(false));
+    let lock_held = Arc::new(AtomicBool::new(false));
+    {
+        let mut state = State::for_test();
+        state.catalog_path = Some(path);
+        state.load_desk();
+        let done = Arc::clone(&completed);
+        let held = Arc::clone(&lock_held);
+        let probe_path = lock_path.clone();
+        state
+            .desk
+            .store
+            .as_mut()
+            .unwrap()
+            .set_writer_for_test(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let probe = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&probe_path)?;
+                held.store(
+                    matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                    Ordering::Release,
+                );
+                done.store(true, Ordering::Release);
+                Ok(())
+            }));
+    }
+    assert!(completed.load(Ordering::Acquire));
+    assert!(lock_held.load(Ordering::Acquire));
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    assert!(probe.try_lock().is_ok());
 }

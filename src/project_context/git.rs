@@ -114,3 +114,160 @@ fn read_git_config_value(path: &Path, section: &str, key: &str) -> Option<String
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let path =
+                std::env::temp_dir().join(format!("awb-git-{}-{millis}-{id}", std::process::id()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn discovers_standard_repo_and_enclosing_repo_from_file_path() {
+        let dir = TestDir::new();
+        let repo = dir.0.join("repo");
+        let git_dir = repo.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("config"), "[core]\n\tbare = false\n").unwrap();
+        let nested_dir = repo.join("src/nested");
+        fs::create_dir_all(&nested_dir).unwrap();
+        let nested_file = nested_dir.join("lib.rs");
+        fs::write(&nested_file, "pub fn ok() {}\n").unwrap();
+
+        let info = git_worktree_info(&repo).unwrap();
+        let expected_git_dir = fs::canonicalize(&git_dir).unwrap();
+        assert!(!info.is_bare);
+        assert!(!info.is_linked_worktree);
+        assert_eq!(info.git_dir, expected_git_dir);
+        assert_eq!(info.git_common_dir, info.git_dir);
+
+        assert_eq!(git_worktree_info(&nested_dir), Some(info.clone()));
+        assert_eq!(git_worktree_info(&nested_file), Some(info));
+    }
+
+    #[test]
+    fn discovers_linked_worktree_with_relative_and_absolute_paths() {
+        let dir = TestDir::new();
+        let main = dir.0.join("main");
+        let main_git = main.join(".git");
+        let wt_abs_git = main_git.join("worktrees/wt-abs");
+        let wt_rel_git = main_git.join("worktrees/wt-rel");
+        fs::create_dir_all(&wt_abs_git).unwrap();
+        fs::create_dir_all(&wt_rel_git).unwrap();
+        fs::write(main_git.join("config"), "[core]\n\tbare = false\n").unwrap();
+
+        let wt_abs = dir.0.join("wt-abs");
+        fs::create_dir_all(&wt_abs).unwrap();
+        fs::write(
+            wt_abs.join(".git"),
+            format!("gitdir: {}\n", wt_abs_git.display()),
+        )
+        .unwrap();
+        fs::write(
+            wt_abs_git.join("commondir"),
+            format!("{}\n", main_git.display()),
+        )
+        .unwrap();
+
+        let abs_info = git_worktree_info(&wt_abs).unwrap();
+        assert!(!abs_info.is_bare);
+        assert!(abs_info.is_linked_worktree);
+        assert_eq!(abs_info.git_dir, fs::canonicalize(&wt_abs_git).unwrap());
+        assert_eq!(
+            abs_info.git_common_dir,
+            fs::canonicalize(&main_git).unwrap()
+        );
+        assert_ne!(abs_info.git_dir, abs_info.git_common_dir);
+
+        let wt_rel = dir.0.join("wt-rel");
+        fs::create_dir_all(&wt_rel).unwrap();
+        fs::write(
+            wt_rel.join(".git"),
+            "gitdir: ../main/.git/worktrees/wt-rel\n",
+        )
+        .unwrap();
+        fs::write(wt_rel_git.join("commondir"), "../..\n").unwrap();
+
+        let rel_info = git_worktree_info(&wt_rel).unwrap();
+        assert!(!rel_info.is_bare);
+        assert!(rel_info.is_linked_worktree);
+        assert_eq!(rel_info.git_dir, fs::canonicalize(&wt_rel_git).unwrap());
+        assert_eq!(
+            rel_info.git_common_dir,
+            fs::canonicalize(&main_git).unwrap()
+        );
+        assert_ne!(rel_info.git_dir, rel_info.git_common_dir);
+    }
+
+    #[test]
+    fn discovers_bare_repos_with_comments_and_quotes_in_config() {
+        let dir = TestDir::new();
+
+        for (name, config) in [
+            (
+                "bare-hash-comment.git",
+                "# leading comment\n; semicolon comment\n[core]\n  bare = true # inline comment\n",
+            ),
+            (
+                "bare-quoted-semicolon.git",
+                "[user]\n  bare = false\n[CORE]\n  bare = \"true\" ; inline semicolon comment\n",
+            ),
+        ] {
+            let bare = dir.0.join(name);
+            fs::create_dir_all(bare.join("objects")).unwrap();
+            fs::create_dir_all(bare.join("refs")).unwrap();
+            fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::write(bare.join("config"), config).unwrap();
+
+            let info = git_worktree_info(&bare).unwrap();
+            let expected = fs::canonicalize(&bare).unwrap();
+            assert!(info.is_bare, "{name}");
+            assert!(!info.is_linked_worktree, "{name}");
+            assert_eq!(info.git_dir, expected, "{name}");
+            assert_eq!(info.git_common_dir, expected, "{name}");
+            assert_eq!(git_worktree_info(&bare.join("HEAD")), Some(info), "{name}");
+        }
+
+        let not_bare = dir.0.join("not-bare.git");
+        fs::create_dir_all(not_bare.join("objects")).unwrap();
+        fs::create_dir_all(not_bare.join("refs")).unwrap();
+        fs::write(not_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(not_bare.join("config"), "[core]\n  bare = false\n").unwrap();
+        assert_eq!(git_worktree_info(&not_bare), None);
+    }
+
+    #[test]
+    fn returns_none_for_non_git_directory() {
+        let dir = TestDir::new();
+        let plain = dir.0.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let file = plain.join("notes.txt");
+        fs::write(&file, "not a repo\n").unwrap();
+
+        assert_eq!(git_worktree_info(&plain), None);
+        assert_eq!(git_worktree_info(&file), None);
+    }
+}

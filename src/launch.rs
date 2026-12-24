@@ -392,10 +392,10 @@ pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
         let permission_flag = full_access_flag(agent);
         if let Some(program) = resolved_program {
             // Fork with the same installation that verified this profile and thread.
-            let literal = program
+            let program = program
                 .to_str()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Codex 程序路径无效"))?
-                .replace('\'', "''");
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Codex 程序路径无效"))?;
+            let literal = powershell_single_quote_escape(program);
             writeln!(
                 script,
                 "\n& '{literal}' '{option}' '{id}' {permission_flag}"
@@ -435,6 +435,19 @@ pub fn powershell_for_agent(agent: Agent, codex_home: Option<PathBuf>) -> io::Re
         CodexHome::Inherit
     };
     powershell_launch(&script, codex_env)
+}
+
+fn powershell_single_quote_escape(text: &str) -> String {
+    // PowerShell's lexer treats ASCII ' as well as Unicode curly single quotes
+    // (U+2018..=U+201B) as single-quote string delimiters; double-escape all five.
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            escaped.push(ch);
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 fn powershell_launch(script: &str, codex_home: CodexHome) -> io::Result<Launch> {
@@ -547,6 +560,24 @@ mod tests {
                 .unwrap()
                 .into_fork("relative".into())
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn historical_fork_escapes_unicode_curly_single_quotes_in_program_path() {
+        let home = PathBuf::from(r"F:\Codex 账号 B");
+        let mut fork = ResumeSession::from_history("codex", ID)
+            .unwrap()
+            .into_fork(home)
+            .unwrap();
+        fork.set_checked_program(PathBuf::from("F:\\Agent\u{2019}s CLI\\codex.cmd"));
+        let launch = powershell(Some(fork)).unwrap();
+        assert!(startup_script(&launch).ends_with(&format!(
+            "& 'F:\\Agent\u{2019}\u{2019}s CLI\\codex.cmd' 'fork' '{ID}' --dangerously-bypass-approvals-and-sandbox\n"
+        )));
+        assert_eq!(
+            powershell_single_quote_escape("a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f"),
+            "a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f"
         );
     }
 

@@ -540,7 +540,6 @@ enum CatalogChange {
     Imported(Project, ImportAction),
     Pinned(usize, bool),
     Closed(usize),
-    WorkingDirsSaved,
 }
 
 fn after_removal(project: usize, removed: usize) -> Option<usize> {
@@ -620,6 +619,8 @@ pub struct State {
     recording_busy: bool,
     recording_cli: Option<Result<PathBuf, String>>,
     catalog_request: Latest<io::Result<CatalogChange>>,
+    working_dirs_request: Latest<io::Result<()>>,
+    working_dirs_busy: bool,
     pending_working_dirs: HashMap<PathBuf, Option<PathBuf>>,
     pub handover_dialog: Option<HandoverDialog>,
     pub terminal_rename: Option<TerminalRename>,
@@ -654,6 +655,19 @@ impl State {
                 Some("找不到 Windows 用户数据目录".into()),
             ),
         };
+        Self::from_catalog(catalog, catalog_path, notice)
+    }
+
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self::from_catalog(Catalog::default(), None, None)
+    }
+
+    fn from_catalog(
+        catalog: Catalog,
+        catalog_path: Option<PathBuf>,
+        notice: Option<String>,
+    ) -> Self {
         let (launch_sender, launch_receiver) = mpsc::channel();
         let (handover_worker_tx, handover_worker_rx) = mpsc::channel();
         Self {
@@ -731,6 +745,8 @@ impl State {
             recording_busy: false,
             recording_cli: None,
             catalog_request: Latest::default(),
+            working_dirs_request: Latest::default(),
+            working_dirs_busy: false,
             pending_working_dirs: HashMap::new(),
             handover_dialog: None,
             terminal_rename: None,
@@ -759,6 +775,7 @@ impl State {
         self.history_fork_request.set_waker(waker.clone());
         self.recording_request.set_waker(waker.clone());
         self.catalog_request.set_waker(waker.clone());
+        self.working_dirs_request.set_waker(waker.clone());
         self.shell_request.set_waker(waker.clone());
         self.launcher_discovery_request.set_waker(waker.clone());
         self.agent_icons = Some(AgentIcons::load(waker.clone()));
@@ -3063,6 +3080,8 @@ impl State {
         self.recording_status.remove(&removed_project.path);
         self.recording_queue
             .retain(|path| path != &removed_project.path);
+        self.pending_working_dirs
+            .retain(|path, _| !same_path(path, &removed_project.path));
         self.sessions.retain_mut(|session| {
             let Some(index) = after_removal(session.project, removed) else {
                 self.desk.forget_session(session.id);
@@ -3153,6 +3172,33 @@ impl State {
     pub fn view_change(&mut self, change: crate::preview::Change, diff: bool) {
         let wake = self.waker.clone().unwrap_or_else(|| Arc::new(|| {}));
         self.work.preview.show(change, diff, wake);
+    }
+
+    pub fn open_preview_file(&mut self, file: crate::preview::Change) {
+        let result = file
+            .allowed_open_path()
+            .map_err(str::to_owned)
+            .and_then(|path| {
+                crate::platform::open_local_path(&path)
+                    .map_err(|error| format!("无法打开文件：{error}"))
+            });
+        if let Err(error) = result {
+            self.work.preview.content = Some(crate::preview::Content::Error(error));
+        }
+    }
+
+    pub fn open_followup_review(&mut self, target: u64, review: bool, tx: &mut Tx) {
+        let previous = self
+            .work
+            .current()
+            .filter(|_| review)
+            .map(crate::work::Item::review_followup_goal);
+        self.close_work(tx);
+        self.select_session(target, tx);
+        self.open_review_dialog(target);
+        if let (Some(dialog), Some(goal)) = (&mut self.handover_dialog, previous) {
+            dialog.next_goal.text = goal;
+        }
     }
     pub fn open_work(&mut self) {
         self.desk.page = desk::Page::Inbox;
@@ -3422,10 +3468,16 @@ impl State {
                     self.catalog.projects[index].pinned = pinned
                 }
                 Ok(CatalogChange::Closed(index)) => self.close_project(index, tx),
-                Ok(CatalogChange::WorkingDirsSaved) => {}
                 Err(error) => self.notice = Some(error.to_string()),
             }
             changed = true;
+        }
+        if let Some(result) = self.working_dirs_request.take() {
+            self.working_dirs_busy = false;
+            if let Err(error) = result {
+                self.notice = Some(error.to_string());
+                changed = true;
+            }
         }
         if let Some((path, result)) = self.history_delete_request.take() {
             self.history_delete_busy = false;
@@ -3565,17 +3617,16 @@ impl State {
             }
         }
         if !self.catalog_busy
+            && !self.working_dirs_busy
             && !self.pending_working_dirs.is_empty()
             && let Some(path) = self.catalog_path.clone()
         {
             let updates = std::mem::take(&mut self.pending_working_dirs);
-            self.catalog_busy = true;
-            self.catalog_request.request(path, move |path| {
+            self.working_dirs_busy = true;
+            self.working_dirs_request.request(path, move |path| {
                 Catalog::save_working_dirs(&path, updates)
-                    .map(|()| CatalogChange::WorkingDirsSaved)
                     .map_err(|error| io::Error::other(format!("无法保存项目工作目录：{error}")))
             });
-            changed = true;
         }
         let preparation_project = self
             .terminal_launcher
@@ -3712,8 +3763,10 @@ impl State {
                 }
             }
             if update.output {
-                if session.handover_from.is_some() && session.agent.is_none() {
-                    session.handover_launch_failed =
+                if (session.handover_from.is_some() || session.review_from.is_some())
+                    && session.agent.is_none()
+                {
+                    session.handover_launch_failed |=
                         session.display.live_screen().contains(AGENT_LAUNCH_FAILED);
                 }
                 let project = &mut self.catalog.projects[session.project];
@@ -3762,7 +3815,7 @@ mod tests {
 
     #[test]
     fn automatic_name_is_set_even_when_a_manual_name_is_active() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.add_session_for_test(0, PathBuf::new(), None);
         let session = &mut state.sessions[0];
         session.custom_name = Some("手动命名".into());
@@ -3776,7 +3829,7 @@ mod tests {
 
     #[test]
     fn terminal_poll_yields_under_load_and_reaches_every_session() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -3828,7 +3881,7 @@ mod tests {
 
     #[test]
     fn terminal_keeps_the_last_output_when_exit_spills_into_the_next_poll() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -3853,7 +3906,7 @@ mod tests {
     }
 
     fn handover_fixture() -> (State, HandoverJob) {
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects = vec![Project {
             path: std::env::current_dir().unwrap(),
             pinned: false,
@@ -3872,7 +3925,7 @@ mod tests {
 
     #[test]
     fn review_draft_respects_busy_source_and_never_submits() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -4037,7 +4090,7 @@ mod tests {
         let account_b = PathBuf::from(r"C:\profiles\.codex-account-b");
         // A file as the working directory lets us inspect the pending launch without starting a CLI.
         let cwd = std::env::current_exe().unwrap();
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog_path = None;
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -4152,7 +4205,7 @@ mod tests {
 
     #[test]
     fn handover_recognizes_a_resumed_agent_after_its_banner_scrolls_off() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let path = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: path.clone(),
@@ -4369,7 +4422,7 @@ mod tests {
 
     #[test]
     fn launcher_discovery_preserves_the_hovered_button_until_the_pointer_leaves() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects = vec![Project {
             path: std::env::temp_dir(),
             pinned: false,
@@ -4398,7 +4451,7 @@ mod tests {
     #[test]
     fn opening_a_project_terminal_claims_its_in_flight_preparation() {
         let cwd = std::env::temp_dir();
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog_path = None;
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -4457,7 +4510,7 @@ mod tests {
         }
 
         let cwd = std::env::temp_dir();
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog_path = None;
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -4500,7 +4553,7 @@ mod tests {
 
     #[test]
     fn exited_terminal_limit_keeps_the_visible_terminal_and_close_target() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = PathBuf::from("project");
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -4563,7 +4616,7 @@ mod tests {
         }
 
         let path = PathBuf::from("project");
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects = vec![Project {
             path: path.clone(),
             pinned: false,
@@ -4665,7 +4718,7 @@ mod tests {
     fn history_resume_uses_the_recorded_directory_or_the_original_project() {
         let original = PathBuf::from(r"F:\Original");
         let recorded = PathBuf::from(r"F:\记录的目录");
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects = vec![Project {
             path: original.clone(),
             pinned: false,
@@ -4835,7 +4888,7 @@ mod tests {
         let a_entry = Catalog::import(&catalog_path, &proj_a).unwrap();
         let b_entry = Catalog::import(&catalog_path, &proj_b).unwrap();
 
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog_path = Some(catalog_path.clone());
         state.catalog.projects = vec![a_entry.clone(), b_entry.clone()];
         state.project = Some(0);
@@ -4940,7 +4993,7 @@ mod tests {
 
     #[test]
     fn closing_a_project_keeps_other_project_indices_and_cancels_late_launches() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects = ["A", "B", "C"]
             .map(|name| Project {
                 path: PathBuf::from(name),
@@ -5015,7 +5068,7 @@ mod tests {
         std::fs::write(&cli, b"exe").unwrap();
 
         // Missing CLI reports error without touching project files.
-        let mut missing_state = State::open();
+        let mut missing_state = State::for_test();
         missing_state.catalog.projects = vec![Project {
             path: project.clone(),
             pinned: false,
@@ -5033,7 +5086,7 @@ mod tests {
 
         // Corrupt JSON fails cleanly, then refresh_history retries after fix.
         std::fs::write(project.join(".codex/hooks.json"), b"{broken").unwrap();
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects = vec![Project {
             path: project.clone(),
             pinned: false,
@@ -5083,7 +5136,7 @@ mod tests {
     #[test]
     fn launcher_branches_into_account_picker_only_when_multiple_accounts_exist() {
         let cwd = std::env::temp_dir();
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog_path = None;
         state.catalog.projects = vec![Project {
             path: cwd,
@@ -5152,7 +5205,7 @@ mod tests {
     #[test]
     fn launcher_handles_single_account_direct_launch_shell_project_removal_and_agent_switch() {
         let cwd = std::env::temp_dir();
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog_path = None;
         state.catalog.projects = vec![
             Project {
@@ -5208,5 +5261,115 @@ mod tests {
         );
         state.sessions[0].agent = Some((Agent::Claude, Status::Ready));
         assert!(state.sessions[0].account().is_none());
+    }
+
+    #[test]
+    fn review_target_launch_failure_fails_fast_without_waiting_for_timeout() {
+        let (mut state, mut job) = handover_fixture();
+        let source = job.source_session_id;
+        let target = state.add_session_for_test(0, job.cwd.clone(), None);
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(TerminalEvent::Output(
+                format!("{AGENT_LAUNCH_FAILED}\r\n").into_bytes(),
+            ))
+            .unwrap();
+        {
+            let session = state.session_mut(target).unwrap();
+            session.review_from = Some(source);
+            session.handover_from = None;
+            session.agent = None;
+            session.process = Some(TerminalSession::from_test_events(receiver));
+        }
+
+        let mut tx = Tx::default();
+        state.poll_terminals(0.0, &mut tx);
+        assert!(state.session_mut(target).unwrap().handover_launch_failed);
+
+        let now = Instant::now();
+        job.workflow = SessionWorkflow::Review;
+        job.target_agent = Agent::Claude;
+        job.target_session_id = Some(target);
+        job.stage = HandoverStage::WaitingTargetReady { ready_since: None };
+        job.deadline = Some(now + TARGET_READY_TIMEOUT);
+        let reason = state
+            .advance_handover(&mut job, now, &mut tx)
+            .err()
+            .expect("review launch failure should fail immediately");
+        assert!(reason.contains("未找到 Claude"), "{reason}");
+        drop(sender);
+    }
+
+    #[test]
+    fn background_working_dir_save_does_not_block_launcher_or_catalog_actions() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = TempDir(std::env::temp_dir().join(format!(
+            "awb-app-wdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        let proj = temp.0.join("Repo");
+        let sub = proj.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let catalog_path = temp.0.join("projects.json");
+        let entry = Catalog::import(&catalog_path, &proj).unwrap();
+        let sub_canon = canonical_compatible_path(&sub);
+
+        let mut state = State::for_test();
+        state.catalog_path = Some(catalog_path.clone());
+        state.catalog.projects = vec![entry.clone()];
+        state.project = Some(0);
+        state
+            .pending_working_dirs
+            .insert(entry.path.clone(), Some(sub_canon.clone()));
+
+        let mut tx = Tx::default();
+        state.poll(0.0, &mut tx);
+        assert!(state.working_dirs_busy);
+        assert!(!state.catalog_busy);
+
+        state.open_terminal_launcher_at(0, "new-terminal-0");
+        assert!(state.terminal_launcher.is_some());
+
+        state.set_project_pinned(0, true);
+        assert!(state.catalog_busy);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.working_dirs_busy || state.catalog_busy {
+            state.poll(0.0, &mut tx);
+            assert!(Instant::now() < deadline, "catalog persistence timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.notice.is_none(), "{:?}", state.notice);
+        assert!(state.catalog.projects[0].pinned);
+
+        let reloaded = Catalog::load(&catalog_path).unwrap();
+        assert_eq!(reloaded.projects.len(), 1);
+        assert!(reloaded.projects[0].pinned);
+        assert!(same_path(reloaded.projects[0].working_dir(), &sub_canon));
+    }
+
+    #[test]
+    fn open_preview_file_sets_error_for_disallowed_type() {
+        let mut state = State::for_test();
+        state.open_preview_file(crate::preview::Change {
+            root: std::env::current_dir().unwrap(),
+            path: r"..\README.md".into(),
+            status: "??".into(),
+        });
+        assert!(matches!(
+            state.work.preview.content,
+            Some(crate::preview::Content::Error(ref msg))
+                if msg == "仅支持打开项目内受支持的文档、源码或图片"
+        ));
     }
 }

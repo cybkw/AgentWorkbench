@@ -52,6 +52,11 @@ pub(crate) fn write_config(target: &Path, contents: &[u8]) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn extended_length_path(path: &Path) -> io::Result<Vec<u16>> {
+    windows::extended_length_path(path)
+}
+
 fn unique_temp_path(target: &Path) -> PathBuf {
     let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let mut name = target.as_os_str().to_os_string();
@@ -397,7 +402,7 @@ mod windows {
         }
     }
 
-    fn extended_length_path(path: &Path) -> io::Result<Vec<u16>> {
+    pub(super) fn extended_length_path(path: &Path) -> io::Result<Vec<u16>> {
         let path = std::path::absolute(path)?;
         let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
         let mut extended =

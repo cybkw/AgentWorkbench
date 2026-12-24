@@ -14,7 +14,8 @@ use std::{
 
 use awok::APP_NAME;
 use rune::{Tx, Waker, WindowHandle, raw_window_handle::RawWindowHandle};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
+use windows_sys::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, RemoveWindowSubclass, SE_ERR_NOASSOC,
@@ -50,13 +51,26 @@ thread_local! {
 }
 
 pub(crate) fn local_timestamp() -> String {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLocalTime(time: *mut SYSTEMTIME);
-    }
-    let mut time = SYSTEMTIME::default();
-    // SAFETY: GetLocalTime writes a SYSTEMTIME to a valid, initialized buffer.
-    unsafe { GetLocalTime(&mut time) };
+    const WINDOWS_EPOCH_SECS: u64 = 11_644_473_600;
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let ticks = unix_secs
+        .saturating_add(WINDOWS_EPOCH_SECS)
+        .saturating_mul(10_000_000);
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: Null selects the current Windows time zone; all pointers refer to live buffers.
+    let converted = unsafe {
+        FileTimeToSystemTime(&file, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) != 0
+    };
+    let time = if converted { local } else { utc };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
         time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
@@ -134,42 +148,22 @@ pub(crate) fn minimize_to_tray() -> bool {
     unsafe { PostMessageW(hwnd, WM_AWB_MINIMIZE_TO_TRAY, 0, 0) != 0 }
 }
 
+fn should_open_as_text(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    const SCRIPT_EXTENSIONS: &[&str] = &[
+        "ahk", "bat", "cmd", "hta", "inf", "ins", "isp", "js", "jse", "pl", "ps1", "psm1", "py",
+        "pyw", "rb", "reg", "sct", "sh", "vb", "vbe", "vbs", "ws", "wsc", "wsf", "wsh",
+    ];
+    SCRIPT_EXTENSIONS
+        .iter()
+        .any(|ext| extension.eq_ignore_ascii_case(ext))
+}
+
 pub(crate) fn open_local_path(path: &Path) -> io::Result<()> {
     let path = crate::projects::canonical_compatible_path(path);
-    let extension = path.extension().map(|ext| ext.to_ascii_lowercase());
-    let extension = extension.as_deref().and_then(|ext| ext.to_str());
-    if path.metadata()?.is_file()
-        && matches!(
-            extension,
-            Some(
-                "ahk"
-                    | "bat"
-                    | "cmd"
-                    | "hta"
-                    | "inf"
-                    | "ins"
-                    | "isp"
-                    | "js"
-                    | "jse"
-                    | "pl"
-                    | "ps1"
-                    | "psm1"
-                    | "py"
-                    | "pyw"
-                    | "rb"
-                    | "reg"
-                    | "sct"
-                    | "sh"
-                    | "vb"
-                    | "vbe"
-                    | "vbs"
-                    | "ws"
-                    | "wsc"
-                    | "wsf"
-                    | "wsh"
-            )
-        )
-    {
+    if path.metadata()?.is_file() && should_open_as_text(&path) {
         return open_as_text(&path);
     }
 
@@ -189,7 +183,14 @@ pub(crate) fn open_local_path(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     if result == SE_ERR_NOASSOC as usize
-        && matches!(extension, Some("log" | "markdown" | "md" | "txt"))
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["log", "markdown", "md", "txt"]
+                    .iter()
+                    .any(|plain| ext.eq_ignore_ascii_case(plain))
+            })
     {
         return open_as_text(&path);
     }
@@ -420,6 +421,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn script_extensions_open_as_text_case_insensitively() {
+        for ext in [
+            "ahk", "bat", "cmd", "hta", "inf", "ins", "isp", "js", "jse", "pl", "ps1", "psm1",
+            "py", "pyw", "rb", "reg", "sct", "sh", "vb", "vbe", "vbs", "ws", "wsc", "wsf", "wsh",
+        ] {
+            let lower = PathBuf::from(format!("script.{ext}"));
+            let upper = PathBuf::from(format!("SCRIPT.{}", ext.to_ascii_uppercase()));
+            assert!(should_open_as_text(&lower), "{ext}");
+            assert!(should_open_as_text(&upper), "{ext}");
+        }
+        assert!(should_open_as_text(Path::new(r"C:\Work\deploy.Ps1")));
+
+        for safe in [
+            "README.md",
+            "src/main.rs",
+            "screenshot.png",
+            "screenshot.PNG",
+            "Makefile",
+            r"C:\dir.bat\notes.txt",
+        ] {
+            assert!(!should_open_as_text(Path::new(safe)), "{safe}");
+        }
+    }
+
+    #[test]
+    fn local_timestamp_uses_expected_format() {
+        let timestamp = local_timestamp();
+        let bytes = timestamp.as_bytes();
+        assert_eq!(bytes.len(), 19, "{timestamp}");
+        assert_eq!(bytes[4], b'-');
+        assert_eq!(bytes[7], b'-');
+        assert_eq!(bytes[10], b' ');
+        assert_eq!(bytes[13], b':');
+        assert_eq!(bytes[16], b':');
+
+        let year: u16 = timestamp[0..4].parse().unwrap();
+        let month: u8 = timestamp[5..7].parse().unwrap();
+        let day: u8 = timestamp[8..10].parse().unwrap();
+        let hour: u8 = timestamp[11..13].parse().unwrap();
+        let minute: u8 = timestamp[14..16].parse().unwrap();
+        let second: u8 = timestamp[17..19].parse().unwrap();
+        assert!(year >= 2000);
+        assert!((1..=12).contains(&month));
+        assert!((1..=31).contains(&day));
+        assert!(hour <= 23);
+        assert!(minute <= 59);
+        assert!(second <= 59);
+    }
+
+    #[test]
+    fn resolves_executable_path_from_terminal() {
+        let system_root = std::env::var("SystemRoot").unwrap();
+        let path = format!("{system_root}/System32/where.exe").replace('\\', "/");
+        let resolved =
+            crate::terminal_links::resolve_local(Path::new(&path), Path::new("."), None).unwrap();
+        assert!(resolved.is_file());
+    }
+
+    #[test]
+    #[ignore = "invokes real ShellExecuteW"]
     fn opens_executable_path_from_terminal() {
         let system_root = std::env::var("SystemRoot").unwrap();
         // where.exe exits immediately when launched without arguments.
