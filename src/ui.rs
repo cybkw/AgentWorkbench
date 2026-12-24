@@ -109,6 +109,12 @@ const LAUNCHER_PETAL_SPRINGS: SpringPair =
     SpringPair::new(Spring::new(0.36, 0.66), Spring::new(0.18, 0.94));
 const LAUNCHER_LEAVE_DELAY: Duration = Duration::from_millis(120);
 
+static QUOTA_RESET_ICON: Icon = Icon {
+    name: "quota-reset",
+    view: 24.0,
+    body: r#"<path d="M3 4v6h6 M3.5 10a8.8 8.8 0 1 1 0 5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 static SETTINGS: Icon = Icon {
     name: "workbench-settings",
     view: 24.0,
@@ -501,6 +507,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .map(|launcher| terminal_launcher_overlay(state, launcher)),
         )
         .children(state.settings_open.then(|| settings_dialog(state)))
+        .children(state.quota_details.as_ref().map(quota_dialog))
         .children(
             state
                 .quit_dialog
@@ -549,15 +556,12 @@ fn topbar(
     };
     let available = state.window_width - insets.leading - insets.trailing;
     let quota = current.and_then(|s| state.quota_label(s));
-    let reset = quota
-        .as_ref()
-        .is_some_and(|q| q.resets.iter().any(Option::is_some));
-    let project_title_max = if reset {
+    let has_quota = quota.is_some();
+    let project_title_max = if has_quota {
         match available as u32 {
-            0..=879 => 0.,
-            880..=999 => 58.,
-            1000..=1149 => 100.,
-            1150..=1400 => 148.,
+            0..=849 => 58.,
+            850..=1149 => 120.,
+            1150..=1400 => 168.,
             _ => 200.,
         }
     } else if current.is_some() && state.window_width < 1040.0 {
@@ -567,7 +571,7 @@ fn topbar(
     };
     let left = match project_info {
         Some((name, directory)) => {
-            let title = if reset && available < 1150. {
+            let title = if has_quota && available < 1150. {
                 name
             } else {
                 format!("{APP_NAME} / {name}")
@@ -578,13 +582,13 @@ fn topbar(
                 .gap(9.0)
                 .center_y()
                 .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
-                .children((project_title_max > 0.).then(|| {
+                .child(
                     row().max_w(project_title_max).child(
                         label(title.clone(), 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)
                             .truncate()
                             .help_when_truncated(title),
-                    )
-                }))
+                    ),
+                )
                 .child(
                     el().w(1.0)
                         .h(13.0)
@@ -607,7 +611,7 @@ fn topbar(
                         .hover(color_alpha(0xffffff, 0.04))
                         .gap(6.0)
                         .children(
-                            (available >= if reset { 1170. } else { 1010. })
+                            (available >= if has_quota { 1170. } else { 1010. })
                                 .then(|| path_label(directory.clone()).shrink()),
                         )
                         .child(icon(&COPY_ICON, 13.0).color(color(MUTED)).a11y_hidden())
@@ -672,107 +676,134 @@ fn current_terminal_title(
     quota: Option<crate::quota::QuotaLabel>,
     available: f32,
 ) -> El {
-    let reset = quota
-        .as_ref()
-        .is_some_and(|q| q.resets.iter().any(Option::is_some));
-    let max_title = if reset {
-        ((available - 760.) * 0.42).clamp(47., 185.)
+    let max_title = if quota.is_some() {
+        ((available - 840.) * 0.35).clamp(47., 185.)
     } else {
-        (state.window_width * 0.22).clamp(100., 260.)
+        (available * 0.22).clamp(100., 260.)
     };
-    let mut account = session.account();
-    if reset
-        && available < 1070.
-        && let Some(acct) = &mut account
-    {
-        acct.tag = acct.badge.clone();
-    }
     let agent = session_agent(session);
     let name = session
         .title()
         .unwrap_or_else(|| agent.map_or("PowerShell", Agent::label));
-    let title = row()
-        .gap(6.0)
+    let account = session.account();
+    let compact = quota.is_some() && available < 1070.;
+    let quota = quota.map(|mut quota| {
+        if let Some(acct) = &account {
+            quota.update = format!("{} · {}", acct.tag, quota.update);
+        }
+        topbar_quota(quota, available)
+    });
+    let identity = row()
+        .gap(7.)
         .center_y()
+        .child(session_icon(state, agent, 16.))
         .child(
-            label(name, 12.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)
-                .min_w(0.0)
+            label(name, 12.5, 600., FOREGROUND)
+                .min_w(0.)
                 .max_w(max_title)
                 .truncate()
                 .help_when_truncated(name),
         )
-        .children(quota.map(|quota| {
-            let amounts = row()
-                .gap(4.0)
-                .center_y()
-                .child(label(
-                    quota.short,
-                    11.5,
-                    TITLEBAR_TEXT_WEIGHT,
-                    if quota.week.is_some() {
-                        ACCENT_BRIGHT
-                    } else {
-                        MUTED
-                    },
-                ))
-                .children(
-                    quota
-                        .week
-                        .map(|week| label(week, 11.5, TITLEBAR_TEXT_WEIGHT, ACCOUNT_TONE)),
-                );
-            let stacked = available < 1330. && reset;
-            let [short, week] = quota.resets;
-            let times = row()
-                .key("quota-reset")
-                .gap(4.)
-                .center_y()
-                .children(short.map(|t| label(t, 11., 440., ACCENT_BRIGHT)))
-                .children(week.map(|t| label(t, 11., 440., ACCOUNT_TONE)));
-            let block = if stacked {
-                col().gap(1.)
+        .child(
+            text(format!("#{}", session.id))
+                .key("topbar-session-id")
+                .font(TextStyle::new(11., 400.).mono())
+                .color(color(SUBTLE)),
+        )
+        .children(account.map(|mut acct| {
+            let max_width = if compact {
+                39.
+            } else if available < 1250. {
+                88.
             } else {
-                row().center_y().gap(8.)
+                140.
             };
-            block
-                .key("topbar-agent-quota")
-                .help(quota.help)
-                .child(amounts)
-                .children(reset.then_some(times))
-        }))
-        .child(label(
-            format!("· {}", session.id),
-            12.5,
-            TITLEBAR_TEXT_WEIGHT,
-            FOREGROUND,
-        ));
+            if compact {
+                acct.tag = acct.badge.clone();
+            }
+            account_tag_pill("topbar-account-tag", &acct, max_width, TITLEBAR_TEXT_WEIGHT)
+        }));
     row()
         .key("current-terminal-title")
-        .gap(8.0)
+        .gap(12.)
         .center_y()
-        .child(session_icon(state, agent, 16.0))
-        .child(title)
-        .children(account.as_ref().map(|acct| {
-            account_tag_pill(
-                "topbar-account-tag",
-                acct,
-                if reset && available < 1070. {
-                    39.
-                } else {
-                    140.
-                },
-                TITLEBAR_TEXT_WEIGHT,
-            )
-        }))
+        .child(identity)
         .child(
-            el().w(1.0)
-                .h(12.0)
-                .fill(color_alpha(0xffffff, 0.11))
-                .a11y_hidden(),
+            session_status_chip(session_status(session), TITLEBAR_TEXT_WEIGHT).key("topbar-status"),
         )
-        .child(session_status_chip(
-            session_status(session),
-            TITLEBAR_TEXT_WEIGHT,
-        ))
+        .children(quota.map(|quota| {
+            row()
+                .center_y()
+                .gap(12.)
+                .child(
+                    el().w(1.)
+                        .h(12.)
+                        .fill(color_alpha(0xffffff, 0.12))
+                        .a11y_hidden(),
+                )
+                .child(quota)
+        }))
+}
+
+fn topbar_quota(quota: crate::quota::QuotaLabel, available: f32) -> El {
+    let block = row()
+        .key("topbar-agent-quota")
+        .role("button")
+        .label("查看额度详情")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .help(quota.help())
+        .gap(14.)
+        .h(26.)
+        .center_y();
+    let period = |period: &crate::quota::QuotaPeriod, tone, key| {
+        let missing = period.remaining.is_none();
+        row()
+            .gap(5.)
+            .center_y()
+            .child(label(
+                &period.name,
+                11.5,
+                400.,
+                if missing { SUBTLE } else { MUTED },
+            ))
+            .child(label(
+                period.amount(),
+                11.5,
+                500.,
+                if missing { SUBTLE } else { tone },
+            ))
+            .children(
+                period
+                    .reset
+                    .as_ref()
+                    .filter(|_| available >= 1100.)
+                    .map(|time| {
+                        row()
+                            .key(key)
+                            .center_y()
+                            .gap(4.)
+                            .ml(2.)
+                            .child(
+                                icon(&QUOTA_RESET_ICON, 11.)
+                                    .color(color(MUTED))
+                                    .a11y_hidden(),
+                            )
+                            .child(label(&time.compact, 11., 400., MUTED))
+                    }),
+            )
+    };
+    let block = match &quota.periods {
+        Some([short, week]) => block
+            .child(period(short, ACCENT_BRIGHT, "quota-reset-short"))
+            .child(period(week, ACCOUNT_TONE, "quota-reset-week")),
+        None => block.child(label(quota.scope, 11.5, 400., MUTED)),
+    };
+    block.on_press_tx(move |s: &mut State, tx| {
+        s.quota_details = Some(quota.clone());
+        tx.focus_when_shown("close-quota", false);
+        tx.instant();
+    })
 }
 
 fn topbar_working_pulses() -> El {
@@ -2577,6 +2608,11 @@ fn sidebar_status_chip(status: Option<Status>, icon_only: bool) -> El {
 fn session_status_chip(status: Option<Status>, weight: f32) -> El {
     let title = session_status_label(status);
     match status {
+        Some(Status::Ready) => row()
+            .gap(5.)
+            .center_y()
+            .child(agent_indicator(Status::Ready).border(1.2, color(MUTED)))
+            .child(label(title, 11., weight, MUTED)),
         Some(status) => status_chip(status, title, weight),
         None => label(title, 11.0, weight, MUTED),
     }
@@ -4162,6 +4198,10 @@ fn dialog_overlay(
     dismiss: fn(&mut State, &mut Tx),
     contents: El,
 ) -> El {
+    dialog_frame(key, title, width, contents.modal_tx(false, dismiss))
+}
+
+fn dialog_frame(key: &str, title: &str, width: f32, contents: El) -> El {
     col()
         .key(format!("{key}-overlay"))
         .absolute(0.0, 0.0)
@@ -4174,7 +4214,6 @@ fn dialog_overlay(
                 .key(format!("{key}-dialog"))
                 .role("dialog")
                 .label(title)
-                .modal_tx(false, dismiss)
                 .w(width)
                 .padding(20.0)
                 .gap(14.0)
@@ -4189,6 +4228,56 @@ fn dialog_overlay(
                 )
                 .shadow(14.0, 36.0, color_alpha(0x000000, 0.65)),
         )
+}
+
+fn quota_dialog(quota: &crate::quota::QuotaLabel) -> El {
+    let close = |s: &mut State, tx: &mut Tx| {
+        s.quota_details = None;
+        if let Some(session) = s.selected_session() {
+            tx.focus_when_shown(crate::terminal_view::terminal_key(session.id), false);
+        }
+        tx.instant();
+    };
+    dialog_frame(
+        "quota",
+        quota.scope,
+        360.,
+        col()
+            .modal_tx(true, close)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(label(quota.scope, 15., 600., FOREGROUND).grow(1.))
+                    .child(
+                        el().key("close-quota")
+                            .role("button")
+                            .label("关闭")
+                            .focusable(true)
+                            .cursor(Cursor::Pointer)
+                            .size(26., 26.)
+                            .center()
+                            .radius(6.)
+                            .hover(color(HOVER))
+                            .child(
+                                icon(&LAUNCHER_CLOSE_ICON, 13.)
+                                    .color(color(MUTED))
+                                    .a11y_hidden(),
+                            )
+                            .on_press_tx(close),
+                    ),
+            )
+            .children(quota.periods.iter().flatten().map(|p| {
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .child(label(p.summary(), 13., 550., FOREGROUND))
+                    .child(label(p.detail(), 11.5, 400., MUTED))
+            }))
+            .child(el().w_full().h(1.).fill(color(LINE)))
+            .child(label(&quota.update, 11.5, 400., MUTED).w_full()),
+    )
 }
 
 fn settings_dialog(state: &State) -> El {
@@ -7596,7 +7685,18 @@ mod tests {
 
     #[test]
     fn reset_labels_fit_between_directory_and_section_switch() {
-        for width in [900., 1000., 1170., 1240., 1330., 1440.] {
+        for (width, trailing) in [
+            (900., 138.),
+            (900., 0.),
+            (1000., 0.),
+            (1099., 0.),
+            (1100., 0.),
+            (1170., 0.),
+            (1240., 138.),
+            (1240., 0.),
+            (1330., 0.),
+            (1460., 0.),
+        ] {
             let mut state = State::open();
             let root = std::env::current_dir().unwrap();
             state.catalog.projects = vec![Project {
@@ -7609,11 +7709,14 @@ mod tests {
             state.sessions[0].process = Some(crate::conpty::TerminalSession::from_test_events(
                 std::sync::mpsc::channel().1,
             ));
-            state.set_handover_agent_for_test(id, Agent::Codex, Status::Working);
+            state.set_handover_agent_for_test(id, Agent::Codex, Status::Blocked);
             state.sessions[0].custom_name = Some("跨日长标题".repeat(20));
             state.set_codex_home_for_test(id, Some(r"C:\Demo\.codex-account-c".into()));
-            state.example_quota(id);
+            state.example_quota(id, Some(86));
             let mut rt = rune::Runtime::new(state, view, (width, 560.), rune::Env::new(true, 1.));
+            let mut insets = rune::ChromeInsets::default();
+            insets.trailing = trailing;
+            rt.set_chrome_insets(insets);
             // Allow the initial 1240px layout to settle at the actual window width.
             for _ in 0..35 {
                 rt.frame(1. / 60.);
@@ -7621,14 +7724,48 @@ mod tests {
             let rect = |k: &str| rt.presented(k).unwrap().0;
             let [x, _, w, _] = rect("topbar-path");
             let [mid, _, mw, _] = rect("current-terminal-title");
-            let [start, _, _, _] = rect("section-switch");
-            let [a, b, c, h] = rect("quota-reset");
+            let [start, _, switch_width, _] = rect("section-switch");
+            assert!(start + switch_width <= width - trailing);
             assert!(
                 x + w <= mid && mid + mw <= start,
                 "width {width} · left end {} · title {mid} + {mw} · right {start}",
                 x + w
             );
-            assert!(a >= mid && a + c <= mid + mw + 0.5 && b >= 0. && b + h <= TITLEBAR_HEIGHT);
+            let mut edge = mid;
+            for key in [
+                "topbar-session-id",
+                "topbar-account-tag",
+                "topbar-status",
+                "topbar-agent-quota",
+            ] {
+                let [a, b, c, h] = rect(key);
+                assert!(
+                    a >= edge && a + c <= mid + mw + 0.5 && b >= 0. && b + h <= TITLEBAR_HEIGHT,
+                    "{width} / {trailing} {key} at {a} + {c}, expected {edge}..{}",
+                    mid + mw
+                );
+                assert!(
+                    (b + h / 2. - TITLEBAR_HEIGHT / 2.).abs() <= 1.,
+                    "{key} y={b} h={h}"
+                );
+                edge = a + c;
+            }
+            for key in ["quota-reset-short", "quota-reset-week"] {
+                assert_eq!(rt.presented(key).is_some(), width - trailing >= 1100.);
+            }
+            if width == 900. && trailing == 138. {
+                let [x, y, w, h] = rect("topbar-agent-quota");
+                rt.pointer_down(x + w / 2., y + h / 2.);
+                rt.pointer_up(x + w / 2., y + h / 2.);
+                rt.frame(1. / 60.);
+                assert!(rt.presented("quota-dialog").is_some());
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: Default::default(),
+                });
+                rt.frame(1. / 60.);
+                assert!(rt.find("quota-dialog").is_none());
+            }
         }
     }
 
@@ -9353,6 +9490,26 @@ mod tests {
             std::fs::create_dir_all(out_dir.join(&path)).unwrap();
             let shot =
                 |name: &str, state, size| render_shot(&format!("{folder}/{name}.png"), state, size);
+            if folder.starts_with("inbox-topbar") {
+                for (name, width, status, short) in [
+                    ("compact", 900., Status::Blocked, Some(86)),
+                    ("default", 1240., Status::Ready, None),
+                    ("wide", 1460., Status::Working, Some(86)),
+                    ("details", 900., Status::Ready, Some(86)),
+                ] {
+                    let (mut state, id) = build_demo_state();
+                    state.sessions[0].agent = Some((Agent::Codex, status));
+                    state.set_codex_home_for_test(id, Some(r"C:\Demo\.codex-account-c".into()));
+                    state.example_quota(id, short);
+                    if name == "details" {
+                        let mut quota = state.quota_label(&state.sessions[0]).unwrap();
+                        quota.update = format!("account-c · {}", quota.update);
+                        state.quota_details = Some(quota);
+                    }
+                    shot(name, state, (width, 560.));
+                }
+                return;
+            }
             if folder.starts_with("inbox-desk") {
                 use crate::app::desk::{Page, Risk};
                 for (name, w, h) in [
@@ -9369,7 +9526,7 @@ mod tests {
                     state.sessions[0].custom_name =
                         Some("检查工作台布局与终端标题栏窄窗表现".into());
                     state.set_codex_home_for_test(id, Some(r"C:\Demo\.codex-account-c".into()));
-                    state.example_quota(id);
+                    state.example_quota(id, Some(76));
                     state.show_desk(Page::Tasks);
                     for task in [
                         "补齐跨日重置时间测试",

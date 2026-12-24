@@ -598,6 +598,7 @@ pub struct State {
     next_session: u64,
     pub closing: Option<CloseTarget>,
     pub settings_open: bool,
+    pub quota_details: Option<QuotaLabel>,
     pub quit_dialog: bool,
     pub terminal_launcher: Option<TerminalLauncher>,
     pub history: History,
@@ -708,6 +709,7 @@ impl State {
             next_session: 1,
             closing: None,
             settings_open: false,
+            quota_details: None,
             quit_dialog: false,
             terminal_launcher: None,
             history: History::Empty,
@@ -1189,6 +1191,7 @@ impl State {
         self.resume_dialog = None;
         self.watch_popup = false;
         self.settings_open = false;
+        self.quota_details = None;
         self.pending_queue_open = false;
         self.work.open = false;
         self.quit_dialog = true;
@@ -1555,7 +1558,7 @@ impl State {
         self.quota.label(session.id, &session.quota_account()?)
     }
     #[cfg(test)]
-    pub fn example_quota(&mut self, id: u64) {
+    pub fn example_quota(&mut self, id: u64, short: Option<u8>) {
         let account = self
             .sessions
             .iter()
@@ -1563,7 +1566,7 @@ impl State {
             .unwrap()
             .quota_account()
             .unwrap();
-        self.quota.example(id, account);
+        self.quota.example(id, account, short);
     }
 
     pub fn project_expanded(&self, project: usize) -> bool {
@@ -3519,6 +3522,7 @@ impl State {
             && self.handover_fallback.is_none()
         {
             self.settings_open = false;
+            self.quota_details = None;
             self.pending_queue_open = false;
             self.terminal_launcher = None;
             self.work.open = false;

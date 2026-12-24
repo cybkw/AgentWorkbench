@@ -83,7 +83,13 @@ fn utc_seconds(value: &str) -> Option<u64> {
     let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
     (ticks / 10_000_000).checked_sub(EPOCH)
 }
-fn local_reset(epoch: u64) -> Option<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalReset {
+    pub full: String,
+    pub compact: String,
+}
+
+fn local_reset(epoch: u64, weekly: bool) -> Option<LocalReset> {
     use windows_sys::Win32::{
         Foundation::{FILETIME, SYSTEMTIME},
         System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
@@ -103,30 +109,68 @@ fn local_reset(epoch: u64) -> Option<String> {
             return None;
         }
     }
-    Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
-    ))
+    let time = format!("{:02}:{:02}", local.wHour, local.wMinute);
+    Some(LocalReset {
+        full: format!(
+            "{:04}-{:02}-{:02} {time}",
+            local.wYear, local.wMonth, local.wDay
+        ),
+        compact: if weekly {
+            format!("{:02}日 {time}", local.wDay)
+        } else {
+            time
+        },
+    })
+}
+
+#[derive(Clone)]
+pub struct QuotaPeriod {
+    pub name: String,
+    pub remaining: Option<u8>,
+    pub reset: Option<LocalReset>,
+}
+
+impl QuotaPeriod {
+    pub fn amount(&self) -> String {
+        self.remaining
+            .map_or_else(|| "—".into(), |n| format!("{n}%"))
+    }
+
+    pub fn summary(&self) -> String {
+        format!("{} {}", self.name, self.amount())
+    }
+
+    pub fn detail(&self) -> String {
+        match &self.reset {
+            Some(reset) => format!("本地重置时间 {}", reset.full),
+            None if self.remaining.is_none() => "未提供该周期额度".into(),
+            None => String::new(),
+        }
+    }
 }
 
 impl Quota {
-    fn labels(self) -> (String, String) {
+    fn labels(self) -> [QuotaPeriod; 2] {
         let minutes = self.short.map_or(FIVE_HOURS, |(minutes, _)| minutes);
         let period = if minutes.is_multiple_of(60) {
             format!("{}h", minutes / 60)
         } else {
             format!("{minutes}m")
         };
-        let percent = |remaining: Option<u8>| {
-            remaining.map_or_else(|| "—".to_owned(), |value| format!("{value}%"))
-        };
-        (
-            format!(
-                "{period} {}",
-                percent(self.short.map(|(_, remaining)| remaining))
-            ),
-            format!("7d {}", percent(self.week)),
-        )
+        let now = unix_now();
+        let [short, week] = self.resets.map(|t| t.filter(|t| *t > now));
+        [
+            QuotaPeriod {
+                name: period,
+                remaining: self.short.map(|(_, value)| value),
+                reset: short.and_then(|t| local_reset(t, false)),
+            },
+            QuotaPeriod {
+                name: "7d".into(),
+                remaining: self.week,
+                reset: week.and_then(|t| local_reset(t, true)),
+            },
+        ]
     }
 }
 
@@ -226,11 +270,31 @@ struct Entry {
     next_refresh: Option<f64>,
 }
 
+#[derive(Clone)]
 pub struct QuotaLabel {
-    pub resets: [Option<String>; 2],
-    pub short: String,
-    pub week: Option<String>,
-    pub help: String,
+    pub scope: &'static str,
+    pub periods: Option<[QuotaPeriod; 2]>,
+    pub update: String,
+}
+
+impl QuotaLabel {
+    pub fn help(&self) -> String {
+        let mut help = self.scope.to_owned();
+        if let Some(periods) = &self.periods {
+            for period in periods {
+                help.push('\n');
+                help.push_str(&period.summary());
+                let detail = period.detail();
+                if !detail.is_empty() {
+                    help.push_str("  ·  ");
+                    help.push_str(&detail);
+                }
+            }
+        }
+        help.push('\n');
+        help.push_str(&self.update);
+        help
+    }
 }
 
 impl Entry {
@@ -265,34 +329,16 @@ impl Entry {
             } else {
                 ""
             };
-            let (short, week) = quota.labels();
-            let now = unix_now();
-            let [a, b] = quota
-                .resets
-                .map(|t| t.filter(|t| *t > now).and_then(local_reset));
-            let period = short.split_whitespace().next().unwrap_or("5h");
-            let mut help = format!("{scope} · 更新于 {updated}{status}");
-            if let Some(v) = &a {
-                help.push_str(&format!("\n{period} 本地重置时间 {v}"))
-            }
-            if let Some(v) = &b {
-                help.push_str(&format!("\n7d 本地重置时间 {v}"))
-            }
             Some(QuotaLabel {
-                resets: [
-                    a.map(|v| format!("{period}-Reset（{}）", &v[11..])),
-                    b.map(|v| format!("7d-Reset（{}日 {}）", &v[8..10], &v[11..])),
-                ],
-                short,
-                week: Some(week),
-                help,
+                scope,
+                periods: Some(quota.labels()),
+                update: format!("更新于 {updated}{status}"),
             })
         } else if self.failed {
             Some(QuotaLabel {
-                short: "额度暂不可用".to_owned(),
-                resets: [None, None],
-                week: None,
-                help: "暂时无法读取账号额度".to_owned(),
+                scope: "额度暂不可用",
+                periods: None,
+                update: "暂时无法读取账号额度".to_owned(),
             })
         } else {
             None
@@ -329,14 +375,14 @@ impl Default for QuotaRefresh {
 
 impl QuotaRefresh {
     #[cfg(test)]
-    pub fn example(&mut self, id: u64, account: QuotaAccount) {
+    pub fn example(&mut self, id: u64, account: QuotaAccount, short: Option<u8>) {
         let now = unix_now();
         self.active = Some((id, account.clone()));
         self.entries.entry(account).or_default().finish(
             Some(Quota {
-                short: Some((300, 76)),
-                week: Some(42),
-                resets: [Some(now + 7500), Some(now + 180000)],
+                short: short.map(|value| (FIVE_HOURS, value)),
+                week: Some(73),
+                resets: [short.map(|_| now + 7500), Some(now + 180000)],
             }),
             0.,
         );
@@ -427,15 +473,15 @@ mod tests {
             }}
         }});
         assert_eq!(
-            parse_codex(&quotas).unwrap().labels(),
-            ("5h 10%".into(), "7d 12%".into())
+            parse_codex(&quotas).unwrap().labels().map(|p| p.summary()),
+            ["5h 10%", "7d 12%"]
         );
         let quotas = json!({"result": {"rateLimits": {
             "primary": {"windowDurationMins": 60, "usedPercent": 100}
         }}});
         assert_eq!(
-            parse_codex(&quotas).unwrap().labels(),
-            ("1h 0%".into(), "7d —".into())
+            parse_codex(&quotas).unwrap().labels().map(|p| p.summary()),
+            ["1h 0%", "7d —"]
         );
     }
 
@@ -452,8 +498,11 @@ mod tests {
             ]}
         ]}}});
         assert_eq!(
-            parse_antigravity(&usage).unwrap().labels(),
-            ("5h 10%".into(), "7d 12%".into())
+            parse_antigravity(&usage)
+                .unwrap()
+                .labels()
+                .map(|p| p.summary()),
+            ["5h 10%", "7d 12%"]
         );
         assert!(parse_antigravity(&json!({"status": "ERROR"})).is_none());
     }
@@ -480,8 +529,12 @@ mod tests {
         e.finish(Some(q), 0.);
         let account = QuotaAccount::Codex(CodexHome::Default);
         let labels = e.label(&account).unwrap();
-        assert!(labels.resets[0].as_ref().unwrap().starts_with("5h-Reset（"));
-        assert!(labels.resets[1].as_ref().unwrap().contains("日 "));
+        let [short, week] = labels.periods.as_ref().unwrap();
+        let a = short.reset.as_ref().unwrap();
+        let b = week.reset.as_ref().unwrap();
+        assert_eq!(a.compact, &a.full[11..]);
+        assert_eq!(b.compact, format!("{}日 {}", &b.full[8..10], &b.full[11..]));
+        assert!(labels.help().contains(&a.full) && labels.help().contains(&b.full));
         assert!(e.next_refresh.unwrap() <= 61.);
         e.finish(
             Some(Quota {
@@ -490,7 +543,37 @@ mod tests {
             }),
             0.,
         );
-        assert_eq!(e.label(&account).unwrap().resets, [None, None]);
+        assert_eq!(
+            e.label(&account).unwrap().periods.unwrap().map(|p| p.reset),
+            [None, None]
+        );
+    }
+
+    #[test]
+    fn missing_period_is_distinct_from_zero_and_unavailable() {
+        let account = QuotaAccount::Codex(CodexHome::Default);
+        let mut e = Entry::default();
+        e.finish(None, 0.);
+        assert!(e.label(&account).unwrap().periods.is_none());
+        e.finish(
+            Some(Quota {
+                short: None,
+                week: Some(0),
+                resets: [None; 2],
+            }),
+            1.,
+        );
+        let label = e.label(&account).unwrap();
+        assert_eq!(
+            label
+                .periods
+                .as_ref()
+                .unwrap()
+                .each_ref()
+                .map(QuotaPeriod::summary),
+            ["5h —", "7d 0%"]
+        );
+        assert!(label.help().contains("未提供该周期额度"));
     }
 
     #[test]
@@ -518,9 +601,16 @@ mod tests {
 
         refresh.active = Some((3, default.clone()));
         let label = refresh.label(3, &default).unwrap();
-        assert_eq!(label.short, "5h 10%");
-        assert_eq!(label.week.as_deref(), Some("7d 12%"));
-        assert!(label.help.contains("刷新失败"));
+        assert_eq!(
+            label
+                .periods
+                .as_ref()
+                .unwrap()
+                .each_ref()
+                .map(QuotaPeriod::summary),
+            ["5h 10%", "7d 12%"]
+        );
+        assert!(label.help().contains("刷新失败"));
         assert_eq!(
             refresh.entries[&default].next_refresh,
             Some(now + REFRESH_INTERVAL_SECS)
