@@ -13,7 +13,7 @@ use rune::{
 use crate::agent_status::{Agent, Status};
 use crate::app::{
     CloseTarget, ExternalProjectTarget, HISTORY_PAGE, History, LauncherHover, RecordingStatus,
-    Section, Session, State, TerminalLauncher, TerminalRename,
+    Section, Session, SidebarSort, State, TerminalLauncher, TerminalRename,
 };
 use crate::handover::{
     HandoverDialog, HandoverDocViewer, HandoverFallback, SessionWorkflow, same_codex_home,
@@ -83,8 +83,8 @@ const PARALLEL_WATCH_GAP: f32 = 8.0;
 const TRAIL_SIDE_MIN_WORKSPACE: f32 = 1060.0;
 const GROUP_HEADER_HEIGHT: f32 = 22.0;
 const GROUP_SECTION_GAP: f32 = 8.0;
-const PROJECT_ROW_HEIGHT: f32 = 40.0;
-const PROJECT_BRANCH_PB: f32 = 4.0;
+const PROJECT_ROW_HEIGHT: f32 = 34.0;
+const PROJECT_BRANCH_PB: f32 = 2.0;
 const AGENT_TREE_ML: f32 = 16.0;
 const AGENT_TREE_PL: f32 = 12.0;
 const AGENT_TREE_PR: f32 = 6.0;
@@ -100,7 +100,7 @@ const PROJECT_PILL_RADIUS: f32 = 8.0;
 const AGENT_PILL_RADIUS: f32 = 7.0;
 const BORDER_BEAM_WIDTH: f32 = 2.2;
 const BORDER_BEAM_PERIOD_SECS: f64 = 2.4;
-const TREE_GUIDE_TOP_OVERLAP: f32 = 8.0;
+const TREE_GUIDE_TOP_OVERLAP: f32 = 6.0;
 const TREE_GUIDE_TRUNK_X: f32 = 2.0;
 const TREE_GUIDE_END_X: f32 = 11.5;
 const TREE_GUIDE_RADIUS: f32 = 5.0;
@@ -144,6 +144,18 @@ static PROJECT_DISCLOSURE_CHEVRON: Icon = Icon {
     name: "project-disclosure-chevron",
     view: 16.0,
     body: r#"<path d="M6.25 4.25 L10.25 8 L6.25 11.75" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static CHEVRON_DOWN_ICON: Icon = Icon {
+    name: "chevron-down",
+    view: 16.0,
+    body: r#"<path d="M4.25 6.25 L8 10 L11.75 6.25" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static SORT_ARROWS_ICON: Icon = Icon {
+    name: "sort-arrows",
+    view: 16.0,
+    body: r#"<path d="M5.25 12.25 V3.75 M3 6 L5.25 3.75 L7.5 6 M10.75 3.75 V12.25 M8.5 10 L10.75 12.25 L13 10" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 static PROJECT_FOLDER_CLOSED: Icon = Icon {
@@ -396,6 +408,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .on_key(|s: &mut State, event, tx| {
             if event.mods.ctrl && !event.mods.alt && event.is_command('k') {
                 s.sidebar_collapsed = false;
+                s.project_filter.focused = true;
                 tx.focus_when_shown("project-search", true);
                 tx.instant();
                 return true;
@@ -1031,6 +1044,7 @@ struct SidebarBranchMetrics {
     agents: Vec<(u64, Status)>,
 }
 
+#[cfg(test)]
 fn sidebar_group_header_before(
     branches: &[SidebarBranchMetrics],
     idx: usize,
@@ -1151,8 +1165,13 @@ fn order_project_agents(agents: &[ProjectAgent]) -> Vec<ProjectAgent> {
     ordered
 }
 
-fn compute_sidebar_layout(
-    branches: &[SidebarBranchMetrics],
+enum SidebarLayoutEntry<'a> {
+    GroupHeader { has_gap: bool },
+    Branch(&'a SidebarBranchMetrics),
+}
+
+fn compute_sidebar_layout_entries(
+    entries: &[SidebarLayoutEntry<'_>],
     selected_project: Option<usize>,
     active_agent: Option<u64>,
     list_width: f32,
@@ -1160,62 +1179,88 @@ fn compute_sidebar_layout(
     let mut cursor_y = 0.0;
     let mut pill = None;
     let mut beam = None;
-    for (idx, branch) in branches.iter().enumerate() {
-        if let Some((_, has_gap, _)) = sidebar_group_header_before(branches, idx) {
-            if has_gap {
-                cursor_y += GROUP_SECTION_GAP;
+    for entry in entries {
+        match entry {
+            SidebarLayoutEntry::GroupHeader { has_gap } => {
+                if *has_gap {
+                    cursor_y += GROUP_SECTION_GAP;
+                }
+                cursor_y += GROUP_HEADER_HEIGHT;
             }
-            cursor_y += GROUP_HEADER_HEIGHT;
+            SidebarLayoutEntry::Branch(branch) => {
+                let show_agents = branch.expanded && !branch.agents.is_empty();
+                let agents_height = if show_agents {
+                    let count = branch.agents.len() as f32;
+                    count * AGENT_ROW_HEIGHT + (count - 1.0) * AGENT_ROW_GAP + PROJECT_EXPANDED_PB
+                } else {
+                    0.0
+                };
+                let card_h = PROJECT_ROW_HEIGHT + agents_height;
+                if selected_project == Some(branch.project_index) {
+                    let has_working = branch
+                        .agents
+                        .iter()
+                        .any(|&(_, status)| status == Status::Working);
+                    if should_show_project_border_beam(true, branch.expanded, has_working) {
+                        beam = Some(SidebarBorderBeamTarget {
+                            index: branch.project_index,
+                            y: cursor_y,
+                            w: list_width.max(0.0),
+                            h: card_h,
+                        });
+                    }
+                    let mut matched_agent = None;
+                    if show_agents
+                        && let Some(active_id) = active_agent
+                        && let Some((pos, &(_, status))) = branch
+                            .agents
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (id, _))| *id == active_id)
+                    {
+                        let y = cursor_y
+                            + PROJECT_ROW_HEIGHT
+                            + pos as f32 * (AGENT_ROW_HEIGHT + AGENT_ROW_GAP);
+                        matched_agent = Some(SidebarPillTarget {
+                            x: AGENT_TREE_INSET,
+                            y,
+                            w: (list_width - AGENT_TREE_INSET - AGENT_TREE_PR).max(0.0),
+                            h: AGENT_ROW_HEIGHT,
+                            radius: AGENT_PILL_RADIUS,
+                            blocked: status == Status::Blocked,
+                        });
+                    }
+                    pill = matched_agent.or(Some(SidebarPillTarget {
+                        x: 0.0,
+                        y: cursor_y + PROJECT_PILL_INSET_Y,
+                        w: list_width.max(0.0),
+                        h: PROJECT_ROW_HEIGHT - PROJECT_PILL_INSET_Y * 2.0,
+                        radius: PROJECT_PILL_RADIUS,
+                        blocked: false,
+                    }));
+                }
+                cursor_y += card_h + PROJECT_BRANCH_PB;
+            }
         }
-        let show_agents = branch.expanded && !branch.agents.is_empty();
-        let agents_height = if show_agents {
-            let count = branch.agents.len() as f32;
-            count * AGENT_ROW_HEIGHT + (count - 1.0) * AGENT_ROW_GAP + PROJECT_EXPANDED_PB
-        } else {
-            0.0
-        };
-        let card_h = PROJECT_ROW_HEIGHT + agents_height;
-        if selected_project == Some(branch.project_index) {
-            if should_show_project_border_beam(true, branch.expanded, !branch.agents.is_empty()) {
-                beam = Some(SidebarBorderBeamTarget {
-                    index: branch.project_index,
-                    y: cursor_y,
-                    w: list_width.max(0.0),
-                    h: card_h,
-                });
-            }
-            let mut matched_agent = None;
-            if show_agents
-                && let Some(active_id) = active_agent
-                && let Some((pos, &(_, status))) = branch
-                    .agents
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (id, _))| *id == active_id)
-            {
-                let y =
-                    cursor_y + PROJECT_ROW_HEIGHT + pos as f32 * (AGENT_ROW_HEIGHT + AGENT_ROW_GAP);
-                matched_agent = Some(SidebarPillTarget {
-                    x: AGENT_TREE_INSET,
-                    y,
-                    w: (list_width - AGENT_TREE_INSET - AGENT_TREE_PR).max(0.0),
-                    h: AGENT_ROW_HEIGHT,
-                    radius: AGENT_PILL_RADIUS,
-                    blocked: status == Status::Blocked,
-                });
-            }
-            pill = matched_agent.or(Some(SidebarPillTarget {
-                x: 0.0,
-                y: cursor_y + PROJECT_PILL_INSET_Y,
-                w: list_width.max(0.0),
-                h: PROJECT_ROW_HEIGHT - PROJECT_PILL_INSET_Y * 2.0,
-                radius: PROJECT_PILL_RADIUS,
-                blocked: false,
-            }));
-        }
-        cursor_y += card_h + PROJECT_BRANCH_PB;
     }
     (pill, beam)
+}
+
+#[cfg(test)]
+fn compute_sidebar_layout(
+    branches: &[SidebarBranchMetrics],
+    selected_project: Option<usize>,
+    active_agent: Option<u64>,
+    list_width: f32,
+) -> (Option<SidebarPillTarget>, Option<SidebarBorderBeamTarget>) {
+    let mut entries = Vec::with_capacity(branches.len() + 2);
+    for (idx, branch) in branches.iter().enumerate() {
+        if let Some((_, has_gap, _)) = sidebar_group_header_before(branches, idx) {
+            entries.push(SidebarLayoutEntry::GroupHeader { has_gap });
+        }
+        entries.push(SidebarLayoutEntry::Branch(branch));
+    }
+    compute_sidebar_layout_entries(&entries, selected_project, active_agent, list_width)
 }
 
 fn sidebar_glass_pill(target: SidebarPillTarget) -> El {
@@ -1253,96 +1298,140 @@ fn sidebar_glass_pill(target: SidebarPillTarget) -> El {
         .motion_intent(MotionIntent::OVERSHOOT)
 }
 
-fn should_show_project_border_beam(selected: bool, expanded: bool, has_agents: bool) -> bool {
-    selected && expanded && has_agents
+fn should_show_project_border_beam(
+    selected: bool,
+    expanded: bool,
+    has_working_agent: bool,
+) -> bool {
+    selected && expanded && has_working_agent
 }
 
-fn project_border_beam(target: SidebarBorderBeamTarget, working: bool) -> El {
+fn project_border_beam(target: SidebarBorderBeamTarget) -> El {
     let card_w = target.w.max(0.0);
     let card_h = target.h.max(0.0);
     let inner_w = (card_w - BORDER_BEAM_WIDTH * 2.0).max(0.0);
     let inner_h = (card_h - BORDER_BEAM_WIDTH * 2.0).max(0.0);
     let inner_radius = (PROJECT_PILL_RADIUS - BORDER_BEAM_WIDTH).max(0.0);
-    let mut frame = el()
-        .key(format!("project-border-beam-{}", target.index))
+    let diameter = card_w.hypot(card_h) + 24.0;
+    let offset_x = (card_w - diameter) * 0.5;
+    let offset_y = (card_h - diameter) * 0.5;
+    // Rune applies `LoopSpec::rotation` to the element's own quad, not child subtrees, so each
+    // opposing beam carries its own radial gradient and synchronized rotation loop.
+    let primary_rotor = el()
+        .key(format!("project-border-beam-rotor-{}", target.index))
+        .a11y_hidden()
+        .absolute(offset_x, offset_y)
+        .size(diameter, diameter)
+        .radial_gradient(
+            [0.74, 0.5],
+            [diameter * 0.36, diameter * 0.11],
+            [
+                (0.0, color_alpha(0xffffff, 1.0)),
+                (0.26, color_alpha(0x8ef7ff, 0.98)),
+                (0.58, color_alpha(0x5aa8ff, 0.76)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        )
+        .looping(LoopSpec::rotation(BORDER_BEAM_PERIOD_SECS));
+    let secondary_rotor = el()
+        .key(format!("project-border-beam-rotor-opp-{}", target.index))
+        .a11y_hidden()
+        .absolute(offset_x, offset_y)
+        .size(diameter, diameter)
+        .radial_gradient(
+            [0.26, 0.5],
+            [diameter * 0.34, diameter * 0.10],
+            [
+                (0.0, color_alpha(0xe8fdff, 0.98)),
+                (0.30, color_alpha(ACCENT_BRIGHT, 0.88)),
+                (0.62, color_alpha(WORKING, 0.52)),
+                (1.0, Color::TRANSPARENT),
+            ],
+        )
+        .looping(LoopSpec::rotation(BORDER_BEAM_PERIOD_SECS));
+    el().key(format!("project-border-beam-{}", target.index))
         .a11y_hidden()
         .paint_order(-2)
         .absolute(0.0, target.y)
         .size(card_w, card_h)
         .radius(PROJECT_PILL_RADIUS)
         .continuous_corners()
-        .clip_rounded(PROJECT_PILL_RADIUS);
-    if working {
-        let diameter = card_w.hypot(card_h) + 24.0;
-        let offset_x = (card_w - diameter) * 0.5;
-        let offset_y = (card_h - diameter) * 0.5;
-        // Rune applies `LoopSpec::rotation` to the element's own quad, not child subtrees, so each
-        // opposing beam carries its own radial gradient and synchronized rotation loop.
-        let primary_rotor = el()
-            .key(format!("project-border-beam-rotor-{}", target.index))
-            .a11y_hidden()
-            .absolute(offset_x, offset_y)
-            .size(diameter, diameter)
-            .radial_gradient(
-                [0.74, 0.5],
-                [diameter * 0.36, diameter * 0.11],
-                [
-                    (0.0, color_alpha(0xffffff, 1.0)),
-                    (0.26, color_alpha(0x8ef7ff, 0.98)),
-                    (0.58, color_alpha(0x5aa8ff, 0.76)),
-                    (1.0, Color::TRANSPARENT),
-                ],
-            )
-            .looping(LoopSpec::rotation(BORDER_BEAM_PERIOD_SECS));
-        let secondary_rotor = el()
-            .key(format!("project-border-beam-rotor-opp-{}", target.index))
-            .a11y_hidden()
-            .absolute(offset_x, offset_y)
-            .size(diameter, diameter)
-            .radial_gradient(
-                [0.26, 0.5],
-                [diameter * 0.34, diameter * 0.10],
-                [
-                    (0.0, color_alpha(0xe8fdff, 0.98)),
-                    (0.30, color_alpha(ACCENT_BRIGHT, 0.88)),
-                    (0.62, color_alpha(WORKING, 0.52)),
-                    (1.0, Color::TRANSPARENT),
-                ],
-            )
-            .looping(LoopSpec::rotation(BORDER_BEAM_PERIOD_SECS));
-        frame = frame
-            .fill(color_alpha(WORKING, 0.08))
-            .shadow(0.0, 10.0, color_alpha(WORKING, 0.16))
-            .child(primary_rotor)
-            .child(secondary_rotor);
-    } else {
-        frame = frame.border(1.0, color_alpha(ACCENT, 0.22));
-    }
-    frame.child(
-        el().key(format!("project-border-beam-inner-{}", target.index))
-            .a11y_hidden()
-            .absolute(BORDER_BEAM_WIDTH, BORDER_BEAM_WIDTH)
-            .size(inner_w, inner_h)
-            .radius(inner_radius)
-            .continuous_corners()
-            .fill(color(0x14161b))
-            .gradient(color_alpha(0xffffff, 0.02), Color::TRANSPARENT),
-    )
+        .clip_rounded(PROJECT_PILL_RADIUS)
+        .fill(color_alpha(WORKING, 0.08))
+        .shadow(0.0, 10.0, color_alpha(WORKING, 0.16))
+        .child(primary_rotor)
+        .child(secondary_rotor)
+        .child(
+            el().key(format!("project-border-beam-inner-{}", target.index))
+                .a11y_hidden()
+                .absolute(BORDER_BEAM_WIDTH, BORDER_BEAM_WIDTH)
+                .size(inner_w, inner_h)
+                .radius(inner_radius)
+                .continuous_corners()
+                .fill(color(0x14161b))
+                .gradient(color_alpha(0xffffff, 0.02), Color::TRANSPARENT),
+        )
 }
 
-fn sidebar_group_header(title: &str, count: usize, has_gap: bool) -> El {
-    let header = row()
-        .w_full()
-        .h(GROUP_HEADER_HEIGHT)
-        .px(6.0)
-        .center_y()
-        .justify_between()
-        .child(label(title, 10.5, 600.0, SUBTLE))
-        .child(
-            text(count.to_string())
-                .font(TextStyle::new(10.5, 500.0).mono())
-                .color(color(SUBTLE)),
-        );
+fn sidebar_group_header(
+    title: &str,
+    count: usize,
+    has_gap: bool,
+    collapsible: Option<(bool, bool)>,
+) -> El {
+    let header = if let Some((is_pinned, collapsed)) = collapsible {
+        let key = if is_pinned {
+            "sidebar-group-pinned"
+        } else {
+            "sidebar-group-other"
+        };
+        row()
+            .key(key)
+            .role("button")
+            .label(format!("{title}（{count}）"))
+            .expanded(!collapsed)
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .h(GROUP_HEADER_HEIGHT)
+            .px(6.0)
+            .radius(5.0)
+            .center_y()
+            .justify_between()
+            .hover(color_alpha(0xffffff, 0.035))
+            .child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(
+                        icon(&PROJECT_DISCLOSURE_CHEVRON, 10.0)
+                            .color(color(SUBTLE))
+                            .rotate(if collapsed { 0.0 } else { FRAC_PI_2 })
+                            .motion(DISCLOSURE_SPRING)
+                            .a11y_hidden(),
+                    )
+                    .child(label(title, 10.5, 600.0, SUBTLE)),
+            )
+            .child(
+                text(count.to_string())
+                    .font(TextStyle::new(10.5, 500.0).mono())
+                    .color(color(SUBTLE)),
+            )
+            .on_press(move |state: &mut State| state.toggle_sidebar_group_collapsed(is_pinned))
+    } else {
+        row()
+            .w_full()
+            .h(GROUP_HEADER_HEIGHT)
+            .px(6.0)
+            .center_y()
+            .justify_between()
+            .child(label(title, 10.5, 600.0, SUBTLE))
+            .child(
+                text(count.to_string())
+                    .font(TextStyle::new(10.5, 500.0).mono())
+                    .color(color(SUBTLE)),
+            )
+    };
     if has_gap {
         col()
             .w_full()
@@ -1382,15 +1471,19 @@ fn sidebar(
             *branch = order_project_agents(branch);
         }
     }
+    let active_project_count = agents.iter().filter(|branch| !branch.is_empty()).count();
     let active_agent = state
         .selected_session()
         .filter(|_| state.section == Section::Terminal)
         .map(|session| session.id);
     let mut first_match = None;
     let visible_projects = state
-        .catalog
-        .ordered()
+        .sidebar_ordered_projects()
+        .into_iter()
         .filter(|&(index, project)| {
+            if state.sidebar_active_only && agents[index].is_empty() {
+                return false;
+            }
             let project_matches = filter.is_empty()
                 || project.name().to_lowercase().contains(&filter)
                 || project
@@ -1433,27 +1526,120 @@ fn sidebar(
                 .collect(),
         })
         .collect::<Vec<_>>();
-    let (pill_target, border_beam) =
-        compute_sidebar_layout(&metrics, state.project, active_agent, list_width);
-    let mut projects = Vec::with_capacity(visible_projects.len() + 2);
-    for (idx, (index, project)) in visible_projects.into_iter().enumerate() {
-        if let Some((title, has_gap, count)) = sidebar_group_header_before(&metrics, idx) {
-            projects.push(sidebar_group_header(title, count, has_gap));
+
+    enum SidebarRenderItem {
+        Header {
+            title: &'static str,
+            count: usize,
+            has_gap: bool,
+            collapsible: Option<(bool, bool)>,
+        },
+        Branch(usize),
+    }
+
+    let mut render_items = Vec::with_capacity(visible_projects.len() + 2);
+    if !visible_projects.is_empty() {
+        match state.sidebar_sort {
+            SidebarSort::RecentActive => {
+                render_items.push(SidebarRenderItem::Header {
+                    title: "按最近活跃",
+                    count: visible_projects.len(),
+                    has_gap: false,
+                    collapsible: None,
+                });
+                for idx in 0..visible_projects.len() {
+                    render_items.push(SidebarRenderItem::Branch(idx));
+                }
+            }
+            SidebarSort::PinnedFirst => {
+                let pinned_indices: Vec<usize> = metrics
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.pinned)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                let other_indices: Vec<usize> = metrics
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| !m.pinned)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if pinned_indices.is_empty() {
+                    for idx in other_indices {
+                        render_items.push(SidebarRenderItem::Branch(idx));
+                    }
+                } else {
+                    let pinned_collapsed = state.sidebar_pinned_collapsed && filter.is_empty();
+                    render_items.push(SidebarRenderItem::Header {
+                        title: "已置顶",
+                        count: pinned_indices.len(),
+                        has_gap: false,
+                        collapsible: filter.is_empty().then_some((true, pinned_collapsed)),
+                    });
+                    if !pinned_collapsed {
+                        for idx in pinned_indices {
+                            render_items.push(SidebarRenderItem::Branch(idx));
+                        }
+                    }
+                    if !other_indices.is_empty() {
+                        let other_collapsed = state.sidebar_other_collapsed && filter.is_empty();
+                        render_items.push(SidebarRenderItem::Header {
+                            title: "其他项目",
+                            count: other_indices.len(),
+                            has_gap: true,
+                            collapsible: filter.is_empty().then_some((false, other_collapsed)),
+                        });
+                        if !other_collapsed {
+                            for idx in other_indices {
+                                render_items.push(SidebarRenderItem::Branch(idx));
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let expanded = metrics[idx].expanded;
-        let agent_has_pill = state.project == Some(index)
-            && expanded
-            && active_agent
-                .is_some_and(|active_id| agents[index].iter().any(|agent| agent.id == active_id));
-        projects.push(project_branch(
-            state,
-            index,
-            project,
-            &agents[index],
-            active_agent,
-            state.project == Some(index) && !agent_has_pill,
-            compact_status,
-        ));
+    }
+
+    let layout_entries: Vec<SidebarLayoutEntry<'_>> = render_items
+        .iter()
+        .map(|item| match *item {
+            SidebarRenderItem::Header { has_gap, .. } => {
+                SidebarLayoutEntry::GroupHeader { has_gap }
+            }
+            SidebarRenderItem::Branch(idx) => SidebarLayoutEntry::Branch(&metrics[idx]),
+        })
+        .collect();
+    let (pill_target, border_beam) =
+        compute_sidebar_layout_entries(&layout_entries, state.project, active_agent, list_width);
+
+    let mut projects = Vec::with_capacity(render_items.len());
+    for item in render_items {
+        match item {
+            SidebarRenderItem::Header {
+                title,
+                count,
+                has_gap,
+                collapsible,
+            } => projects.push(sidebar_group_header(title, count, has_gap, collapsible)),
+            SidebarRenderItem::Branch(idx) => {
+                let (index, project) = visible_projects[idx];
+                let expanded = metrics[idx].expanded;
+                let agent_has_pill = state.project == Some(index)
+                    && expanded
+                    && active_agent.is_some_and(|active_id| {
+                        agents[index].iter().any(|agent| agent.id == active_id)
+                    });
+                projects.push(project_branch(
+                    state,
+                    index,
+                    project,
+                    &agents[index],
+                    active_agent,
+                    state.project == Some(index) && !agent_has_pill,
+                    compact_status,
+                ));
+            }
+        }
     }
     let list = if projects.is_empty() && !filter.is_empty() {
         col()
@@ -1463,8 +1649,21 @@ fn sidebar(
             .child(label("没有匹配的项目或会话", 12.0, 450.0, MUTED))
             .child(button("clear-search", "清除搜索", false, |s, tx| {
                 s.project_filter = Default::default();
+                s.project_filter.focused = true;
                 tx.focus("project-search", true);
             }))
+    } else if projects.is_empty() && state.sidebar_active_only {
+        col()
+            .py(18.0)
+            .center()
+            .gap(10.0)
+            .child(label("当前没有活跃会话", 12.0, 450.0, MUTED))
+            .child(button(
+                "clear-active-filter",
+                "显示全部项目",
+                false,
+                |s, _| s.set_sidebar_active_only(false),
+            ))
     } else {
         col()
             .key("projects-list")
@@ -1477,28 +1676,27 @@ fn sidebar(
                     state.sidebar_list_width = Some(w);
                 }
             })
-            .children(border_beam.map(|target| {
-                let working = agents[target.index]
-                    .iter()
-                    .any(|agent| agent.status == Some(Status::Working));
-                project_border_beam(target, working)
-            }))
+            .children(border_beam.map(project_border_beam))
             .children(pill_target.map(sidebar_glass_pill))
             .children(projects)
+    };
+    let sort_label = match state.sidebar_sort {
+        SidebarSort::PinnedFirst => "置顶优先",
+        SidebarSort::RecentActive => "最近活跃",
     };
     col()
         .key("sidebar")
         .w(width)
         .min_w(width)
         .h_full()
-        .px(inset)
-        .py(12.0)
-        .gap(10.0)
+        .pt(12.0)
+        .gap(8.0)
         .fill(color(SIDEBAR))
         .child(
             row()
                 .key("sidebar-header")
                 .w_full()
+                .px(inset)
                 .justify_between()
                 .center_y()
                 .gap(6.0)
@@ -1518,38 +1716,45 @@ fn sidebar(
                         .gap(5.0)
                         .center_y()
                         .child(
-                            button_with_weight("new-project", "新建", true, 400.0, |state, _| {
-                                state.new_project()
-                            })
-                            .h(25.0)
-                            .px(8.0)
-                            .label("新建项目")
-                            .help("新建项目目录")
-                            .disabled(state.catalog_busy),
-                        )
-                        .child(
-                            button("add-project", "添加", false, State::choose_folder)
-                                .h(25.0)
-                                .px(8.0)
-                                .label("添加项目")
-                                .help("添加已有项目目录")
-                                .disabled(state.catalog_busy),
-                        )
-                        .child(
-                            el().key("open-settings")
+                            row()
+                                .key("add-project-menu")
                                 .role("button")
-                                .label("设置")
-                                .help("设置 · 功能介绍与版本信息")
+                                .label("添加项目")
+                                .help("选择已有项目目录或在当前目录新建终端")
                                 .focusable(true)
                                 .cursor(Cursor::Pointer)
-                                .size(25.0, 25.0)
-                                .center()
+                                .h(25.0)
+                                .px(8.0)
+                                .gap(4.0)
+                                .center_y()
                                 .radius(6.0)
-                                .hover(color(HOVER))
-                                .child(icon(&SETTINGS, 16.0).color(color(SECONDARY)).a11y_hidden())
+                                .continuous_corners()
+                                .fill(color_alpha(ACCENT, 0.065))
+                                .hover(color_alpha(ACCENT, 0.115))
+                                .border(1.0, color_alpha(ACCENT, 0.32))
+                                .disabled(state.catalog_busy)
+                                .child(label("＋ 添加", 12.0, 400.0, ACCENT_BRIGHT))
+                                .child(
+                                    icon(&CHEVRON_DOWN_ICON, 11.0)
+                                        .color(color_alpha(ACCENT_BRIGHT, 0.85))
+                                        .a11y_hidden(),
+                                )
                                 .on_press_tx(|state: &mut State, tx| {
-                                    state.settings_open = true;
-                                    tx.instant();
+                                    if state.catalog_busy {
+                                        return;
+                                    }
+                                    let menu = PopupMenu::new()
+                                        .item(PopupItem::new("add-project", "选择已有目录…"))
+                                        .item(PopupItem::new("new-project", "在当前目录开终端"));
+                                    tx.popup_menu(
+                                        menu,
+                                        "add-project-menu",
+                                        |s: &mut State, picked, tx| match picked {
+                                            Some("add-project") => s.choose_folder(tx),
+                                            Some("new-project") => s.new_project(),
+                                            _ => {}
+                                        },
+                                    );
                                 }),
                         )
                         .child(
@@ -1574,106 +1779,318 @@ fn sidebar(
                 ),
         )
         .child(
-            row()
+            col()
                 .w_full()
-                .h(30.0)
-                .px(9.0)
+                .px(inset)
                 .gap(7.0)
-                .center_y()
-                .radius(7.0)
-                .continuous_corners()
-                .fill(color(CANVAS))
-                .border(1.0, color(LINE))
                 .child(
-                    el().size(14.0, 14.0)
-                        .a11y_hidden()
+                    row()
+                        .w_full()
+                        .h(30.0)
+                        .px(9.0)
+                        .gap(7.0)
+                        .center_y()
+                        .radius(7.0)
+                        .continuous_corners()
+                        .fill(color(CANVAS))
+                        .border(1.0, color(LINE))
                         .child(
-                            el().size(9.0, 9.0)
-                                .absolute(1.0, 1.0)
-                                .radius(4.5)
-                                .border(1.25, color(SUBTLE)),
+                            el().size(14.0, 14.0)
+                                .a11y_hidden()
+                                .child(
+                                    el().size(9.0, 9.0)
+                                        .absolute(1.0, 1.0)
+                                        .radius(4.5)
+                                        .border(1.25, color(SUBTLE)),
+                                )
+                                .child(
+                                    canvas(Shape::new().stroke(
+                                        [[8.5, 8.5], [12.0, 12.0]],
+                                        1.25,
+                                        color(SUBTLE),
+                                    ))
+                                    .size(14.0, 14.0)
+                                    .absolute(0.0, 0.0),
+                                ),
                         )
                         .child(
-                            canvas(Shape::new().stroke(
-                                [[8.5, 8.5], [12.0, 12.0]],
-                                1.25,
-                                color(SUBTLE),
-                            ))
-                            .size(14.0, 14.0)
-                            .absolute(0.0, 0.0),
-                        ),
-                )
-                .child(
-                    text_input(&state.project_filter, TextStyle::new(12.0, 400.0))
-                        .key("project-search")
-                        .label("搜索项目或会话")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .py(3.0)
-                        .color(color(FOREGROUND))
-                        .placeholder("搜索项目或会话", color(MUTED))
-                        .help("搜索项目、目录、Agent、会话名或 #编号。终端聚焦时用 Ctrl+Shift+K。")
-                        .on_edit(|state: &mut State| &mut state.project_filter)
-                        .on_submit(move |s: &mut State, tx| {
-                            if let Some(id) = first_match {
-                                s.select_session(id, tx);
-                            } else if let Some(project) = first_project {
-                                s.project_filter = Default::default();
-                                s.select_project(project, tx);
-                            }
-                        })
-                        .on_input_key(|s: &mut State, event, tx| {
-                            if event.key != rune::Key::Escape {
-                                return false;
-                            }
-                            s.project_filter = Default::default();
-                            if let Some(session) = s
-                                .selected_session()
-                                .filter(|_| s.section == Section::Terminal)
-                            {
-                                tx.focus_when_shown(
-                                    crate::terminal_view::terminal_key(session.id),
-                                    false,
-                                );
-                            }
-                            true
+                            text_input(&state.project_filter, TextStyle::new(12.0, 400.0))
+                                .key("project-search")
+                                .label("搜索项目或会话")
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .py(3.0)
+                                .color(color(FOREGROUND))
+                                .placeholder("搜索项目或会话", color(MUTED))
+                                .help(
+                                    "搜索项目、目录、Agent、会话名或 #编号。终端聚焦时用 Ctrl+Shift+K。",
+                                )
+                                .on_edit(|state: &mut State| &mut state.project_filter)
+                                .on_submit(move |s: &mut State, tx| {
+                                    if let Some(id) = first_match {
+                                        s.select_session(id, tx);
+                                    } else if let Some(project) = first_project {
+                                        s.project_filter = Default::default();
+                                        s.select_project(project, tx);
+                                        if s.section != Section::Terminal
+                                            || s.selected_session().is_none()
+                                        {
+                                            tx.blur();
+                                        }
+                                    }
+                                })
+                                .on_input_key(|s: &mut State, event, tx| {
+                                    if event.key != rune::Key::Escape {
+                                        return false;
+                                    }
+                                    s.project_filter = Default::default();
+                                    if let Some(session) = s
+                                        .selected_session()
+                                        .filter(|_| s.section == Section::Terminal)
+                                    {
+                                        tx.focus_when_shown(
+                                            crate::terminal_view::terminal_key(session.id),
+                                            false,
+                                        );
+                                    } else {
+                                        tx.blur();
+                                    }
+                                    true
+                                }),
+                        )
+                        .children(if !filter.is_empty() {
+                            Some(
+                                button("reset-project-search", "×", false, |s, tx| {
+                                    s.project_filter = Default::default();
+                                    s.project_filter.focused = true;
+                                    tx.focus("project-search", true);
+                                })
+                                .h(20.0)
+                                .px(5.0)
+                                .label("清除搜索"),
+                            )
+                        } else if !state.project_filter.focused {
+                            let shortcut = if active_agent.is_some() {
+                                "Ctrl+Shift+K"
+                            } else {
+                                "Ctrl+K"
+                            };
+                            Some(
+                                row()
+                                    .h(17.0)
+                                    .px(5.0)
+                                    .center()
+                                    .radius(4.0)
+                                    .fill(color(RAISED))
+                                    .child(label(shortcut, 10.5, 430.0, MUTED))
+                                    .a11y_hidden(),
+                            )
+                        } else {
+                            None
                         }),
                 )
-                .child(if filter.is_empty() {
-                    let shortcut = if active_agent.is_some() {
-                        "Ctrl+Shift+K"
-                    } else {
-                        "Ctrl+K"
-                    };
+                .child(
                     row()
-                        .h(17.0)
-                        .px(5.0)
-                        .center()
-                        .radius(4.0)
-                        .fill(color(RAISED))
-                        .child(label(shortcut, 10.5, 430.0, MUTED))
-                        .a11y_hidden()
-                } else {
-                    button("reset-project-search", "×", false, |s, tx| {
-                        s.project_filter = Default::default();
-                        tx.focus("project-search", true);
-                    })
-                    .h(20.0)
-                    .px(5.0)
-                    .label("清除搜索")
-                }),
+                        .key("sidebar-controls")
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .padding(2.0)
+                                .gap(2.0)
+                                .center_y()
+                                .radius(6.0)
+                                .continuous_corners()
+                                .fill(color(CANVAS))
+                                .border(1.0, color(LINE))
+                                .child(
+                                    row()
+                                        .key("sidebar-filter-all")
+                                        .role("button")
+                                        .label("显示全部项目")
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .h(20.0)
+                                        .px(7.0)
+                                        .center()
+                                        .radius(4.0)
+                                        .fill(if !state.sidebar_active_only {
+                                            color(HOVER)
+                                        } else {
+                                            Color::TRANSPARENT
+                                        })
+                                        .hover(if !state.sidebar_active_only {
+                                            color(HOVER)
+                                        } else {
+                                            color_alpha(0xffffff, 0.04)
+                                        })
+                                        .child(label(
+                                            "全部",
+                                            11.0,
+                                            if !state.sidebar_active_only {
+                                                560.0
+                                            } else {
+                                                450.0
+                                            },
+                                            if !state.sidebar_active_only {
+                                                FOREGROUND
+                                            } else {
+                                                MUTED
+                                            },
+                                        ))
+                                        .on_press(|s: &mut State| {
+                                            s.set_sidebar_active_only(false)
+                                        }),
+                                )
+                                .child(
+                                    row()
+                                        .key("sidebar-filter-active")
+                                        .role("button")
+                                        .label(format!("仅显示活跃项目（{active_project_count}）"))
+                                        .focusable(true)
+                                        .cursor(Cursor::Pointer)
+                                        .h(20.0)
+                                        .px(7.0)
+                                        .gap(4.0)
+                                        .center()
+                                        .radius(4.0)
+                                        .fill(if state.sidebar_active_only {
+                                            color(HOVER)
+                                        } else {
+                                            Color::TRANSPARENT
+                                        })
+                                        .hover(if state.sidebar_active_only {
+                                            color(HOVER)
+                                        } else {
+                                            color_alpha(0xffffff, 0.04)
+                                        })
+                                        .child(label(
+                                            "活跃",
+                                            11.0,
+                                            if state.sidebar_active_only {
+                                                560.0
+                                            } else {
+                                                450.0
+                                            },
+                                            if state.sidebar_active_only {
+                                                FOREGROUND
+                                            } else {
+                                                MUTED
+                                            },
+                                        ))
+                                        .child(
+                                            text(active_project_count.to_string())
+                                                .font(TextStyle::new(10.5, 500.0).mono())
+                                                .color(color(if active_project_count > 0 {
+                                                    ACCENT_BRIGHT
+                                                } else {
+                                                    SUBTLE
+                                                })),
+                                        )
+                                        .on_press(|s: &mut State| s.set_sidebar_active_only(true)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .key("sidebar-sort-toggle")
+                                .role("button")
+                                .label(format!("切换项目排序（当前：{sort_label}）"))
+                                .help("切换排序：置顶优先 / 最近活跃")
+                                .focusable(true)
+                                .cursor(Cursor::Pointer)
+                                .h(22.0)
+                                .px(6.0)
+                                .gap(4.0)
+                                .center_y()
+                                .radius(5.0)
+                                .hover(color(HOVER))
+                                .child(
+                                    icon(&SORT_ARROWS_ICON, 11.5)
+                                        .color(color(if state.sidebar_sort == SidebarSort::RecentActive {
+                                            ACCENT_BRIGHT
+                                        } else {
+                                            MUTED
+                                        }))
+                                        .a11y_hidden(),
+                                )
+                                .child(label(
+                                    sort_label,
+                                    11.0,
+                                    460.0,
+                                    if state.sidebar_sort == SidebarSort::RecentActive {
+                                        SECONDARY
+                                    } else {
+                                        MUTED
+                                    },
+                                ))
+                                .on_press(State::toggle_sidebar_sort),
+                        ),
+                ),
         )
-        .children(blocked.map(|session| attention(state, pending, pending_index, session, waiting)))
+        .children(blocked.map(|session| {
+            el().w_full()
+                .px(inset)
+                .child(attention(state, pending, pending_index, session, waiting))
+        }))
         .child(
             col()
                 .key("projects")
                 .w_full()
+                .px(inset)
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
                 .child(list),
+        )
+        .child(
+            row()
+                .key("sidebar-footer")
+                .w_full()
+                .h(36.0)
+                .px(inset)
+                .center_y()
+                .justify_between()
+                .fill(color(0x0e1014))
+                .border_sides([1.0, 0.0, 0.0, 0.0], color(LINE))
+                .child(
+                    row()
+                        .key("open-settings")
+                        .role("button")
+                        .label("设置")
+                        .help("设置 · 功能介绍与版本信息")
+                        .focusable(true)
+                        .cursor(Cursor::Pointer)
+                        .h(26.0)
+                        .px(7.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover(color(HOVER))
+                        .child(icon(&SETTINGS, 14.5).color(color(MUTED)).a11y_hidden())
+                        .child(label("设置与介绍", 11.5, 450.0, SECONDARY))
+                        .on_press_tx(|state: &mut State, tx| {
+                            state.settings_open = true;
+                            tx.instant();
+                        }),
+                )
+                .child(
+                    row()
+                        .h(18.0)
+                        .px(6.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(color_alpha(ACCENT, 0.09))
+                        .a11y_hidden()
+                        .child(
+                            text(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .font(TextStyle::new(10.0, 520.0).mono())
+                                .color(color(ACCENT_BRIGHT)),
+                        ),
+                ),
         )
 }
 
@@ -1735,7 +2152,7 @@ fn sidebar_rail(state: &State, pending: usize) -> El {
     }
     let mut rail_items = Vec::new();
     let mut prev_had_sessions = false;
-    for (project_idx, project) in state.catalog.ordered() {
+    for (project_idx, project) in state.sidebar_ordered_projects() {
         let mut nodes = std::mem::take(&mut grouped[project_idx]);
         if nodes.is_empty() {
             continue;
@@ -1980,8 +2397,19 @@ fn project_branch(
 ) -> El {
     let selected = state.project == Some(index);
     let expanded = branch_expanded(state, index, agents);
-    let show_border_beam = should_show_project_border_beam(selected, expanded, !agents.is_empty());
+    let has_working = agents
+        .iter()
+        .any(|agent| agent.status == Some(Status::Working));
+    let has_blocked = agents
+        .iter()
+        .any(|agent| agent.status == Some(Status::Blocked));
+    let show_border_beam = should_show_project_border_beam(selected, expanded, has_working);
+    let launcher_open = state
+        .terminal_launcher
+        .as_ref()
+        .is_some_and(|launcher| launcher.project == index);
     let directory = project.path.display().to_string();
+    let heading_tip = format!("{}\n{}", project.name(), directory);
     let heading = row()
         .key(format!("project-{index}"))
         .role("button")
@@ -1991,7 +2419,7 @@ fn project_branch(
         .min_w(0.0)
         .h_full()
         .center_y()
-        .help(directory)
+        .help(heading_tip)
         .child(
             label(
                 project.name(),
@@ -2017,12 +2445,12 @@ fn project_branch(
             .expanded(expanded)
             .focusable(true)
             .cursor(Cursor::Pointer)
-            .size(20.0, 24.0)
+            .size(20.0, 22.0)
             .center()
             .radius(5.0)
             .hover(color_alpha(0xffffff, 0.06))
             .child(
-                icon(&PROJECT_DISCLOSURE_CHEVRON, 12.5)
+                icon(&PROJECT_DISCLOSURE_CHEVRON, 12.0)
                     .key(format!("project-toggle-icon-{index}"))
                     .color(if selected && expanded {
                         color(ACCENT_BRIGHT)
@@ -2047,6 +2475,10 @@ fn project_branch(
     let folder_open = expanded && !agents.is_empty();
     let folder_color = if selected {
         color(ACCENT_BRIGHT)
+    } else if has_blocked {
+        color(CONFIRM)
+    } else if has_working {
+        color(WORKING)
     } else {
         color(0x7d8594)
     };
@@ -2056,7 +2488,7 @@ fn project_branch(
         } else {
             &PROJECT_FOLDER_CLOSED
         },
-        16.0,
+        15.0,
     )
     .key(format!("project-folder-icon-{index}"))
     .color(folder_color)
@@ -2114,7 +2546,7 @@ fn project_branch(
                             .iter()
                             .filter(|agent| agent.status == Some(Status::Blocked))
                             .count();
-                        if !expanded && waiting > 0 {
+                        let meta = if !expanded && waiting > 0 {
                             row()
                                 .h(18.0)
                                 .px(5.0)
@@ -2124,10 +2556,35 @@ fn project_branch(
                                 .border(1.0, color_alpha(CONFIRM, 0.28))
                                 .child(label(format!("{waiting} 待确认"), 10.5, 600.0, CONFIRM))
                         } else {
-                            text(agents.len().to_string())
-                                .font(TextStyle::new(11.0, 450.0).mono())
-                                .color(color(SUBTLE))
-                        }
+                            let (tone, fill, border) = if has_working {
+                                (
+                                    WORKING,
+                                    color_alpha(WORKING, 0.10),
+                                    color_alpha(WORKING, 0.24),
+                                )
+                            } else if has_blocked {
+                                (
+                                    CONFIRM,
+                                    color_alpha(CONFIRM, 0.10),
+                                    color_alpha(CONFIRM, 0.24),
+                                )
+                            } else {
+                                (SUBTLE, color(RAISED), Color::TRANSPARENT)
+                            };
+                            row()
+                                .h(17.0)
+                                .px(5.0)
+                                .center()
+                                .radius(4.0)
+                                .fill(fill)
+                                .border(1.0, border)
+                                .child(
+                                    text(agents.len().to_string())
+                                        .font(TextStyle::new(10.5, 480.0).mono())
+                                        .color(color(tone)),
+                                )
+                        };
+                        meta.group_opacity(if launcher_open { 0.0 } else { 1.0 }, 0.0)
                     }),
                 )
                 .child({
@@ -2144,7 +2601,7 @@ fn project_branch(
                     .px(6.0)
                     .radius(5.0)
                     .fill(Color::TRANSPARENT)
-                    .hover(color_alpha(0xffffff, 0.08))
+                    .hover(color_alpha(0xffffff, 0.10))
                     .border(0.0, Color::TRANSPARENT)
                     .help("新建终端（选择 Agent CLI 或 PowerShell）")
                     .label(format!("在 {} 新建终端", project.name()))
@@ -2169,9 +2626,9 @@ fn project_branch(
                         .radius(5.0)
                         .continuous_corners()
                         .hover(if pinned {
-                            color_alpha(ACCENT, 0.10)
+                            color_alpha(ACCENT, 0.14)
                         } else {
-                            color_alpha(0xffffff, 0.04)
+                            color_alpha(0xffffff, 0.08)
                         })
                         .disabled(state.catalog_busy)
                         .child(
@@ -2187,14 +2644,34 @@ fn project_branch(
                             .color(if pinned {
                                 color(ACCENT_BRIGHT)
                             } else {
-                                color_alpha(MUTED, 0.45)
+                                color(MUTED)
                             })
                             .a11y_hidden(),
                         )
                         .on_press(move |state: &mut State| {
                             state.set_project_pinned(index, !pinned)
                         });
-                    row().gap(2.0).center_y().child(add_btn).child(pin_btn)
+                    let actions_h = PROJECT_ADD_BTN_HEIGHT + 2.0;
+                    row()
+                        .key(format!("project-actions-{index}"))
+                        .paint_order(2)
+                        .pin(
+                            None,
+                            Some((PROJECT_ROW_HEIGHT - actions_h) * 0.5),
+                            Some(4.0),
+                            None,
+                        )
+                        .h(actions_h)
+                        .px(2.0)
+                        .gap(2.0)
+                        .center_y()
+                        .radius(6.0)
+                        .continuous_corners()
+                        .fill(color(HOVER))
+                        .border(1.0, color(LINE_STRONG))
+                        .group_opacity(if launcher_open { 1.0 } else { 0.0 }, 1.0)
+                        .child(add_btn)
+                        .child(pin_btn)
                 }),
         );
     if expanded && !agents.is_empty() {
@@ -2429,10 +2906,9 @@ fn agent_node(
         ..
     } = *node;
     let name = node.title();
-    let display_name = node
-        .name
-        .clone()
-        .unwrap_or_else(|| agent.map_or("PowerShell", Agent::label).to_owned());
+    let has_title = node.name.is_some();
+    let agent_label = agent.map_or("PowerShell", Agent::label);
+    let display_name = node.name.clone().unwrap_or_else(|| agent_label.to_owned());
     let confirming = matches!(state.closing, Some(CloseTarget::Terminal(target)) if target == id);
     let successors = branch
         .iter()
@@ -2440,6 +2916,9 @@ fn agent_node(
         .map(ProjectAgent::title)
         .collect::<Vec<_>>();
     let mut detail = Vec::new();
+    if has_title {
+        detail.push(agent_label.to_owned());
+    }
     if let Some(acct) = account {
         detail.push(acct.label.clone());
     }
@@ -2463,7 +2942,7 @@ fn agent_node(
         .or_else(|| (!successors.is_empty()).then(|| ("已交接".into(), false)));
     let linked = badge.is_some();
     let review_badge = review_from.is_some() && badge.is_none();
-    let has_meta_row = account.is_some() || badge.is_some() || review_badge;
+    let has_meta_row = has_title || account.is_some() || badge.is_some() || review_badge;
     let hover_fill = if selected {
         color_alpha(0xeaf9ff, 0.03)
     } else {
@@ -2563,12 +3042,12 @@ fn agent_node(
                                             .truncate()
                                             .help_when_truncated(full_tip),
                                         )
-                                        .child(
+                                        .children((!has_title).then(|| {
                                             text(format!("#{id}"))
                                                 .font(TextStyle::new(10.5, 450.0).mono())
                                                 .color(color(SUBTLE))
-                                                .a11y_hidden(),
-                                        ),
+                                                .a11y_hidden()
+                                        })),
                                 )
                                 .child(
                                     sidebar_status_chip(status, compact_status)
@@ -2576,16 +3055,32 @@ fn agent_node(
                                 ),
                         )
                         .children(has_meta_row.then(|| {
+                            let account_max_w = if has_title && compact_status {
+                                60.0
+                            } else if has_title {
+                                84.0
+                            } else {
+                                112.0
+                            };
                             row()
                                 .w_full()
                                 .min_w(0.0)
                                 .gap(4.0)
                                 .center_y()
+                                .children(has_title.then(|| {
+                                    label(agent_label, 10.5, 450.0, MUTED).min_w(0.0).truncate()
+                                }))
+                                .children(has_title.then(|| {
+                                    text(format!("#{id}"))
+                                        .font(TextStyle::new(10.0, 450.0).mono())
+                                        .color(color(SUBTLE))
+                                        .a11y_hidden()
+                                }))
                                 .children(account.as_ref().map(|acct| {
                                     account_tag_pill(
                                         format!("account-badge-{id}"),
                                         acct,
-                                        112.0,
+                                        account_max_w,
                                         550.0,
                                     )
                                 }))
@@ -7393,20 +7888,15 @@ mod tests {
         assert_eq!(pill.radius, AGENT_PILL_RADIUS);
         assert!(pill.blocked);
 
-        // Selecting project 1 accounts for project 0's expanded card height.
+        // Selecting project 1 accounts for project 0's expanded card height; idle expanded
+        // branches omit the outer border beam so there is no double-nested frame.
         let (second, second_beam) = compute_sidebar_layout(&branches, Some(1), Some(12), 300.0);
         let second = second.unwrap();
-        let second_beam = second_beam.unwrap();
         let project0_total = project0_card_h + PROJECT_BRANCH_PB;
         assert_eq!(second.x, AGENT_TREE_INSET);
         assert_eq!(second.y, project0_total + PROJECT_ROW_HEIGHT);
         assert!(!second.blocked);
-        assert_eq!(second_beam.index, 1);
-        assert_eq!(second_beam.y, project0_total);
-        assert_eq!(
-            second_beam.h,
-            PROJECT_ROW_HEIGHT + AGENT_ROW_HEIGHT + PROJECT_EXPANDED_PB
-        );
+        assert!(second_beam.is_none());
     }
 
     #[test]
@@ -7455,7 +7945,7 @@ mod tests {
     }
 
     #[test]
-    fn border_beam_only_shows_for_selected_expanded_project_with_agents() {
+    fn border_beam_only_shows_for_selected_expanded_project_with_working_agent() {
         assert!(should_show_project_border_beam(true, true, true));
         assert!(!should_show_project_border_beam(false, true, true));
         assert!(!should_show_project_border_beam(true, false, true));
@@ -7508,7 +7998,7 @@ mod tests {
             col()
                 .w(300.0)
                 .fill(color(SIDEBAR))
-                .children(beam.map(|target| project_border_beam(target, true)))
+                .children(beam.map(project_border_beam))
                 .children(pill.map(sidebar_glass_pill))
                 .child(project_branch(
                     s,
@@ -7956,28 +8446,40 @@ mod tests {
         assert!(runtime.find("terminal-tabs").is_none());
         assert!(runtime.find("tabbar-new-terminal").is_none());
 
-        // All four actions fit in order even at SIDEBAR_MIN_WIDTH.
+        // Converged header actions fit in order even at SIDEBAR_MIN_WIDTH.
         let ([sh_x, sh_y, sh_w, sh_h], _) =
             runtime.presented("sidebar-header").expect("sidebar-header");
         assert!(sh_h <= 32.0);
         let mut right = sh_x;
-        for key in [
-            "new-project",
-            "add-project",
-            "open-settings",
-            "sidebar-collapse-toggle",
-        ] {
+        for key in ["add-project-menu", "sidebar-collapse-toggle"] {
             let ([x, y, w, h], _) = runtime.presented(key).expect(key);
             assert!(x >= right && x + w <= sh_x + sh_w + 0.5, "{key}");
             assert!((y + h * 0.5 - (sh_y + sh_h * 0.5)).abs() < 0.5, "{key}");
             right = x + w;
         }
-        assert!(runtime.find("sidebar-footer").is_none());
+        // Compact filter/sort bar fits on one row at SIDEBAR_MIN_WIDTH.
+        let ([sc_x, _, sc_w, _], _) = runtime
+            .presented("sidebar-controls")
+            .expect("sidebar-controls");
+        for key in [
+            "sidebar-filter-all",
+            "sidebar-filter-active",
+            "sidebar-sort-toggle",
+        ] {
+            let ([x, _, w, _], _) = runtime.presented(key).expect(key);
+            assert!(x >= sc_x - 0.5 && x + w <= sc_x + sc_w + 0.5, "{key}");
+        }
+        // Settings entry lives in the slim bottom footer.
+        let ([sf_x, sf_y, sf_w, sf_h], _) =
+            runtime.presented("sidebar-footer").expect("sidebar-footer");
+        let ([ox, oy, ow, oh], _) = runtime.presented("open-settings").expect("open-settings");
+        assert!(ox >= sf_x && ox + ow <= sf_x + sf_w + 0.5);
+        assert!(oy >= sf_y && oy + oh <= sf_y + sf_h + 0.5);
         assert!(runtime.find("sidebar-new-terminal").is_none());
         assert!(runtime.presented("new-terminal-0").is_some());
 
         let elements = runtime.elements();
-        for title in ["新建", "PowerShell"] {
+        for title in ["＋ 添加", "PowerShell"] {
             let label = elements
                 .iter()
                 .find(|el| {
@@ -9932,5 +10434,429 @@ mod tests {
         render_shot("watch-strip-900.png", state7, (900.0, 560.0));
         let (state8, _) = build_demo_state();
         render_shot("watch-default-1440.png", state8, (1440.0, 900.0));
+    }
+
+    #[test]
+    fn sidebar_add_menu_exposes_choose_folder_and_new_project_actions() {
+        let mut state = State::open();
+        state.catalog.projects.clear();
+        state.project = None;
+        let mut rt = rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let ([x, y, w, h], _) = rt.presented("add-project-menu").expect("add-project-menu");
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        rt.frame(1.0 / 60.0);
+
+        let menu = rt.popup_menu().expect("add-project popup menu");
+        assert!(menu.find("add-project").is_some());
+        assert!(menu.find("new-project").is_some());
+    }
+
+    #[test]
+    fn sidebar_active_filter_sort_and_group_collapse_keep_layout_consistent() {
+        let mut state = State::open();
+        let p0 = std::path::PathBuf::from(r"F:\8KW-Projects");
+        let p1 = std::path::PathBuf::from(r"F:\wx-writer-project");
+        let p2 = std::path::PathBuf::from(r"F:\hanzi-chaichai");
+        let p3 = std::path::PathBuf::from(r"F:\architecture-android-dev-1.5.12");
+        state.catalog.projects = vec![
+            Project {
+                path: p0,
+                pinned: true,
+                working_dir: None,
+            },
+            Project {
+                path: p1.clone(),
+                pinned: true,
+                working_dir: None,
+            },
+            Project {
+                path: p2,
+                pinned: false,
+                working_dir: None,
+            },
+            Project {
+                path: p3.clone(),
+                pinned: false,
+                working_dir: None,
+            },
+        ];
+        state.project = Some(3);
+        let s1 = state.add_session_for_test(1, p1.clone(), Some(p1));
+        let s2 = state.add_session_for_test(3, p3.clone(), Some(p3));
+        state.set_handover_agent_for_test(s1, Agent::Antigravity, Status::Ready);
+        state.set_handover_agent_for_test(s2, Agent::Codex, Status::Working);
+        state.select_project_session_for_test(3, s2);
+
+        let mut rt = rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        let click = |rt: &mut rune::Runtime<State>, key: &str| {
+            let ([x, y, w, h], _) = rt.presented(key).expect(key);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            for _ in 0..8 {
+                rt.frame(1.0 / 60.0);
+            }
+        };
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Collapse pinned group: pinned rows hide while unpinned active project stays aligned
+        // with its glass pill and working border beam once the liquid spring settles.
+        click(&mut rt, "sidebar-group-pinned");
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.sidebar_pinned_collapsed);
+        assert!(rt.find("project-0").is_none());
+        assert!(rt.find("project-1").is_none());
+        let ([_, py, _, _], _) = rt.presented("project-3").expect("project-3 visible");
+        let ([_, ay, _, _], _) = rt
+            .presented(&format!("agent-node-{s2}"))
+            .expect("agent-node visible");
+        let ([_, pill_y, _, _], _) = rt.presented("sidebar-glass-pill").expect("glass pill");
+        let ([_, beam_y, _, _], _) = rt
+            .presented("project-border-beam-3")
+            .expect("working border beam");
+        assert!((pill_y - ay).abs() < 1.0, "pill_y={pill_y} ay={ay}");
+        assert!((beam_y - py).abs() < 1.0, "beam_y={beam_y} py={py}");
+
+        // Expand pinned group, then switch to Active-only filter.
+        click(&mut rt, "sidebar-group-pinned");
+        assert!(!rt.state.sidebar_pinned_collapsed);
+        click(&mut rt, "sidebar-filter-active");
+        assert!(rt.state.sidebar_active_only);
+        assert!(rt.find("project-0").is_none());
+        assert!(rt.find("project-2").is_none());
+        assert!(rt.presented("project-1").is_some());
+        assert!(rt.presented("project-3").is_some());
+
+        // Toggle RecentActive sort: newer session project (p3, s2) bubbles above older (p1, s1).
+        click(&mut rt, "sidebar-filter-all");
+        click(&mut rt, "sidebar-sort-toggle");
+        assert_eq!(rt.state.sidebar_sort, SidebarSort::RecentActive);
+        let ([_, y3, _, _], _) = rt.presented("project-3").expect("project-3");
+        let ([_, y1, _, _], _) = rt.presented("project-1").expect("project-1");
+        let ([_, y0, _, _], _) = rt.presented("project-0").expect("project-0");
+        assert!(y3 < y1 && y1 < y0, "y3={y3} y1={y1} y0={y0}");
+    }
+
+    #[test]
+    fn sidebar_titled_session_displays_agent_meta_and_fits_narrow_width() {
+        let mut state = State::open();
+        let path = std::path::PathBuf::from(r"F:\AgentWorkbench");
+        state.catalog.projects = vec![Project {
+            path: path.clone(),
+            pinned: true,
+            working_dir: None,
+        }];
+        state.project = Some(0);
+        state.sidebar_width = Some(SIDEBAR_MIN_WIDTH);
+        let s1 = state.add_session_for_test(0, path.clone(), Some(path.clone()));
+        let s2 = state.add_session_for_test(0, path.clone(), Some(path));
+        state.set_handover_agent_for_test(s1, Agent::Antigravity, Status::Done);
+        state.set_handover_agent_for_test(s2, Agent::Codex, Status::Working);
+        state.sessions[1].custom_name = Some("对齐侧边栏悬停操作与布局单测".into());
+        state.sessions[1].handover_from = Some(s1);
+        state.sessions[1].handover_generation = Some(2);
+        state.set_codex_home_for_test(
+            s2,
+            Some(std::path::PathBuf::from(
+                r"C:\Users\Administrator\.codex-account-very-long-workspace-profile",
+            )),
+        );
+        state.select_project_session_for_test(0, s2);
+
+        let mut rt = rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        let ([nx, _, nw, _], _) = rt
+            .presented(&format!("agent-node-{s2}"))
+            .expect("titled agent node");
+        let ([ax, _, aw, _], _) = rt
+            .presented(&format!("account-badge-{s2}"))
+            .expect("account badge");
+        let ([hx, _, hw, _], _) = rt
+            .presented(&format!("handover-badge-{s2}"))
+            .expect("handover badge");
+        assert!(ax + aw <= nx + nw + 0.5, "account badge overflow");
+        assert!(hx + hw <= nx + nw + 0.5, "handover badge overflow");
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("Codex")),
+            "expected agent label on secondary metadata line"
+        );
+        // Idle expanded project omits outer border beam; working selected project shows it.
+        assert!(rt.presented("project-border-beam-0").is_some());
+        rt.update(|s, _| {
+            s.set_handover_agent_for_test(s2, Agent::Codex, Status::Ready);
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("project-border-beam-0").is_none());
+    }
+
+    #[test]
+    fn sidebar_search_focus_hides_shortcut_hint_and_pending_reveal_expands_collapsed_group() {
+        let mut state = State::open();
+        let p0 = std::path::PathBuf::from(r"F:\PinnedProj");
+        let p1 = std::path::PathBuf::from(r"F:\OtherProj");
+        state.catalog.projects = vec![
+            Project {
+                path: p0.clone(),
+                pinned: true,
+                working_dir: None,
+            },
+            Project {
+                path: p1.clone(),
+                pinned: false,
+                working_dir: None,
+            },
+        ];
+        state.project = Some(0);
+        let s0 = state.add_session_for_test(0, p0.clone(), Some(p0));
+        let s1 = state.add_session_for_test(1, p1.clone(), Some(p1));
+        state.set_handover_agent_for_test(s1, Agent::Claude, Status::Blocked);
+        state.select_project_session_for_test(0, s0);
+        state.sidebar_other_collapsed = true;
+
+        let mut rt = rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        rt.update(|_, tx| {
+            tx.focus_when_shown(crate::terminal_view::terminal_key(s0), false);
+        });
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("Ctrl+Shift+K"))
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('k'),
+            mods: rune::Mods {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            },
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.project_filter.focused);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("Ctrl+Shift+K"))
+        );
+        // Active search auto-expands collapsed groups and disables group toggle no-ops.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("Other".into()),
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("sidebar-group-other").is_none());
+        assert!(rt.presented("project-1").is_some());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.project_filter.focused);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("Ctrl+Shift+K"))
+        );
+
+        // Mouse-clicking the search box hides the shortcut chip immediately, and Esc in
+        // History mode (no active terminal) blurs the input and restores the shortcut chip.
+        rt.update(|s, _| s.section = Section::History);
+        rt.frame(1.0 / 60.0);
+        let ([sx, sy, sw, sh], _) = rt.presented("project-search").expect("project-search");
+        rt.pointer_down(sx + sw * 0.5, sy + sh * 0.5);
+        rt.pointer_up(sx + sw * 0.5, sy + sh * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.project_filter.focused);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("Ctrl+K"))
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.project_filter.focused);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|el| el.text.as_deref() == Some("Ctrl+K"))
+        );
+
+        // Selecting a session inside a collapsed group via search/switch expands that group.
+        rt.update(|s, _| s.section = Section::Terminal);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.sidebar_other_collapsed);
+        assert!(rt.find(&format!("select-agent-{s1}")).is_none());
+        let ([px, py, pw, ph], _) = rt.presented("pending-session").expect("pending-session");
+        rt.pointer_down(px + pw * 0.5, py + ph * 0.5);
+        rt.pointer_up(px + pw * 0.5, py + ph * 0.5);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.sidebar_other_collapsed);
+        assert!(rt.presented(&format!("select-agent-{s1}")).is_some());
+
+        // Collapse again and verify direct select_session also un-collapses the group.
+        rt.update(|s, tx| {
+            s.sidebar_other_collapsed = true;
+            s.select_session(s1, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(!rt.state.sidebar_other_collapsed);
+        assert!(rt.presented(&format!("select-agent-{s1}")).is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn render_sidebar_redesign_screenshots() {
+        use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+
+        let gpu = Gpu::headless();
+        let out_dir = std::path::PathBuf::from(".tmp/sidebar-rune-verify");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let build_state = || {
+            let mut state = State::open();
+            let (loaded, images) = std::sync::mpsc::channel();
+            state.agent_icons = Some(crate::agent_icons::AgentIcons::load(std::sync::Arc::new(
+                move || {
+                    let _ = loaded.send(());
+                },
+            )));
+            for _ in 0..=Agent::ALL.len() {
+                images
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+            let dirs = [
+                (r"F:\8KW-Projects", true),
+                (r"F:\wx-writer-project", true),
+                (r"F:\ai-design-project", true),
+                (r"F:\AgentWorkbench", true),
+                (r"F:\workspace\architecture-android-v1.5.45", true),
+                (r"F:\video-project", true),
+                (
+                    r"F:\workspace\architecture-android-clean_architecture",
+                    true,
+                ),
+                (r"F:\workspace\android-app-starter", true),
+                (r"F:\workspace\android-background-kit", true),
+                (r"F:\hanzi-chaichai", false),
+                (r"F:\workspace\architecture-android-dev-1.5.12", false),
+                (r"F:\AgentProjects", false),
+                (r"F:\ai_config_project", false),
+            ];
+            state.catalog.projects = dirs
+                .iter()
+                .map(|(p, pinned)| Project {
+                    path: std::path::PathBuf::from(p),
+                    pinned: *pinned,
+                    working_dir: None,
+                })
+                .collect();
+            let wx = state.catalog.projects[1].path.clone();
+            let design = state.catalog.projects[2].path.clone();
+            let awok = state.catalog.projects[3].path.clone();
+            let s1 = state.add_session_for_test(1, wx.clone(), Some(wx.clone()));
+            let s2 = state.add_session_for_test(1, wx.clone(), Some(wx));
+            let s3 = state.add_session_for_test(2, design.clone(), Some(design));
+            let s4 = state.add_session_for_test(3, awok.clone(), Some(awok.clone()));
+            let s5 = state.add_session_for_test(3, awok.clone(), Some(awok));
+            state.set_handover_agent_for_test(s1, Agent::Antigravity, Status::Ready);
+            state.set_handover_agent_for_test(s2, Agent::Codex, Status::Done);
+            state.set_handover_agent_for_test(s3, Agent::Claude, Status::Blocked);
+            state.set_handover_agent_for_test(s4, Agent::Antigravity, Status::Done);
+            state.set_handover_agent_for_test(s5, Agent::Codex, Status::Working);
+            state.sessions[1].custom_name = Some("四驱车两篇公众号排版与封面定稿".into());
+            state.set_codex_home_for_test(
+                s2,
+                Some(std::path::PathBuf::from(
+                    r"C:\Users\Administrator\.codex-account-b",
+                )),
+            );
+            state.sessions[2].custom_name = Some("同步暗色 Token 规范".into());
+            state.sessions[3].custom_name = Some("侧边栏现状诊断与原型校准".into());
+            state.sessions[4].custom_name = Some("对齐侧边栏悬停操作与布局单测".into());
+            state.sessions[4].handover_from = Some(s4);
+            state.sessions[4].handover_generation = Some(2);
+            state.set_codex_home_for_test(
+                s5,
+                Some(std::path::PathBuf::from(r"C:\Users\Administrator\.codex")),
+            );
+            state.toggle_project(2);
+            state.project = Some(1);
+            state.section = Section::Terminal;
+            state.select_project_session_for_test(1, s1);
+            state
+        };
+
+        let render_shot = |name: &str, mut runtime: rune::Runtime<State>, size: (f32, f32)| {
+            let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            let out = Offscreen::new(&gpu.device, size.0 as u32, size.1 as u32);
+            for _ in 0..35 {
+                runtime.frame(1.0 / 60.0);
+            }
+            renderer.upload_images(&gpu.device, &gpu.queue, &mut runtime.images);
+            renderer.prepare(
+                &gpu.device,
+                &gpu.queue,
+                &mut runtime.text.atlas,
+                &runtime.instances,
+                (out.width, out.height),
+            );
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &out.view, runtime.clear_color());
+            out.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            let rgba = out.read(&gpu.device);
+            write_png(&out_dir.join(name), out.width, out.height, &rgba).unwrap();
+        };
+
+        // 1. Default 1240x780 (idle expanded project selected -> zero double-nested frame)
+        let rt1 = rune::Runtime::new(
+            build_state(),
+            view,
+            (1240.0, 780.0),
+            rune::Env::new(true, 1.0),
+        );
+        render_shot("rune-sidebar-default-1240.png", rt1, (1240.0, 780.0));
+
+        // 2. Hover over long project row + working project selected (beam visible)
+        let mut st2 = build_state();
+        st2.project = Some(3);
+        let work_id = st2.sessions[4].id;
+        st2.select_project_session_for_test(3, work_id);
+        let mut rt2 = rune::Runtime::new(st2, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..10 {
+            rt2.frame(1.0 / 60.0);
+        }
+        if let Some(([x, y, w, h], _)) = rt2.presented("project-6") {
+            rt2.pointer_move(x + w * 0.5, y + h * 0.5);
+        }
+        render_shot("rune-sidebar-hover-working-1240.png", rt2, (1240.0, 780.0));
+
+        // 3. Compact 900x560 at SIDEBAR_MIN_WIDTH (236px)
+        let mut st3 = build_state();
+        st3.sidebar_width = Some(SIDEBAR_MIN_WIDTH);
+        let rt3 = rune::Runtime::new(st3, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        render_shot("rune-sidebar-compact-900.png", rt3, (900.0, 560.0));
     }
 }

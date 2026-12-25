@@ -56,6 +56,13 @@ pub enum Section {
     History,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarSort {
+    #[default]
+    PinnedFirst,
+    RecentActive,
+}
+
 #[derive(Default)]
 pub enum History {
     #[default]
@@ -561,6 +568,10 @@ pub struct State {
     pub sidebar_width: Option<f32>,
     pub sidebar_list_width: Option<f32>,
     pub sidebar_collapsed: bool,
+    pub sidebar_active_only: bool,
+    pub sidebar_sort: SidebarSort,
+    pub sidebar_pinned_collapsed: bool,
+    pub sidebar_other_collapsed: bool,
     pub window_width: f32,
     pub outline_open: Option<bool>,
     pub parallel_watch_open: bool,
@@ -668,6 +679,10 @@ impl State {
             sidebar_width: None,
             sidebar_list_width: None,
             sidebar_collapsed: false,
+            sidebar_active_only: false,
+            sidebar_sort: SidebarSort::PinnedFirst,
+            sidebar_pinned_collapsed: false,
+            sidebar_other_collapsed: false,
             window_width: 1240.0,
             outline_open: None,
             parallel_watch_open: true,
@@ -1164,6 +1179,15 @@ impl State {
         {
             self.previous_session = Some(previous.id);
         }
+        self.ensure_project_group_expanded(project);
+        if self.sidebar_active_only
+            && !self
+                .sessions
+                .iter()
+                .any(|session| session.project == project)
+        {
+            self.sidebar_active_only = false;
+        }
         self.watch_popup = false;
         self.cancel_history_fork();
         self.project = Some(project);
@@ -1633,6 +1657,60 @@ impl State {
     pub fn toggle_sidebar_collapsed(&mut self) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
         self.terminal_launcher = None;
+    }
+
+    pub fn set_sidebar_active_only(&mut self, active_only: bool) {
+        self.sidebar_active_only = active_only;
+        self.terminal_launcher = None;
+    }
+
+    pub fn toggle_sidebar_sort(&mut self) {
+        self.sidebar_sort = match self.sidebar_sort {
+            SidebarSort::PinnedFirst => SidebarSort::RecentActive,
+            SidebarSort::RecentActive => SidebarSort::PinnedFirst,
+        };
+        self.terminal_launcher = None;
+    }
+
+    pub fn toggle_sidebar_group_collapsed(&mut self, pinned: bool) {
+        if pinned {
+            self.sidebar_pinned_collapsed = !self.sidebar_pinned_collapsed;
+        } else {
+            self.sidebar_other_collapsed = !self.sidebar_other_collapsed;
+        }
+        self.terminal_launcher = None;
+    }
+
+    pub fn ensure_project_group_expanded(&mut self, project: usize) {
+        if let Some(entry) = self.catalog.projects.get(project) {
+            if entry.pinned {
+                self.sidebar_pinned_collapsed = false;
+            } else {
+                self.sidebar_other_collapsed = false;
+            }
+        }
+    }
+
+    pub fn sidebar_ordered_projects(&self) -> Vec<(usize, &Project)> {
+        let mut projects: Vec<(usize, &Project)> = self.catalog.ordered().collect();
+        if self.sidebar_sort == SidebarSort::RecentActive {
+            let mut activity: Vec<(bool, Option<Instant>, u64)> =
+                vec![(false, None, 0); self.catalog.projects.len()];
+            for session in &self.sessions {
+                if let Some(slot) = activity.get_mut(session.project) {
+                    slot.0 = true;
+                    if session.last_output_at > slot.1 {
+                        slot.1 = session.last_output_at;
+                    }
+                    if session.id > slot.2 {
+                        slot.2 = session.id;
+                    }
+                }
+            }
+            // Stable sort preserves catalog order among projects with identical activity rank.
+            projects.sort_by(|&(a, _), &(b, _)| activity[b].cmp(&activity[a]));
+        }
+        projects
     }
 
     pub fn toggle_parallel_watch(&mut self) {
@@ -2899,6 +2977,7 @@ impl State {
             }
             self.project_filter = TextEdit::default();
             self.collapsed_projects.remove(&project);
+            self.ensure_project_group_expanded(project);
             self.watch_popup = false;
             self.pending_session_reveal = None;
             self.pending_queue_open = false;
@@ -2930,6 +3009,7 @@ impl State {
         }
         self.pending_session_reveal = Some(id);
         self.collapsed_projects.remove(&project);
+        self.ensure_project_group_expanded(project);
         if !self.project_filter.text.is_empty() {
             self.project_filter = TextEdit::default();
         }
@@ -3406,11 +3486,13 @@ impl State {
                         index
                     };
                     self.project_filter = TextEdit::default();
+                    self.ensure_project_group_expanded(index);
                     let imported_path = self.catalog.projects[index].path.clone();
                     self.enqueue_recording(imported_path.clone(), false);
                     self.pump_recording_queue();
                     match action {
                         ImportAction::SelectOnly => {
+                            self.sidebar_active_only = false;
                             self.select_project(index, tx);
                         }
                         ImportAction::StartTerminal => {
