@@ -62,11 +62,11 @@ fn unique_temp_path(target: &Path) -> PathBuf {
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use crate::fs_util::extended_length_path;
     use std::ffi::c_void;
     use std::io::{Read, Seek};
     use std::mem::size_of;
     use std::os::windows::{
-        ffi::OsStrExt,
         fs::MetadataExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     };
@@ -395,26 +395,6 @@ mod windows {
             let slice = std::slice::from_raw_parts(ptr, len);
             String::from_utf16(slice).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
         }
-    }
-
-    fn extended_length_path(path: &Path) -> io::Result<Vec<u16>> {
-        let path = std::path::absolute(path)?;
-        let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
-        let mut extended =
-            if wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
-                || wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16])
-            {
-                wide
-            } else if wide.starts_with(&[b'\\' as u16, b'\\' as u16]) {
-                "\\\\?\\UNC\\"
-                    .encode_utf16()
-                    .chain(wide.into_iter().skip(2))
-                    .collect()
-            } else {
-                "\\\\?\\".encode_utf16().chain(wide).collect()
-            };
-        extended.push(0);
-        Ok(extended)
     }
 }
 

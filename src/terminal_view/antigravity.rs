@@ -130,3 +130,151 @@ fn compact(text: &str) -> String {
         .filter(|ch| !ch.is_whitespace() && !ch.is_control())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(text: &str, truncated: bool) -> Prompt {
+        Prompt::new(Submission {
+            conversation: "conv-1".into(),
+            turn: "turn-1".into(),
+            text: text.into(),
+            truncated,
+        })
+    }
+
+    #[test]
+    fn matches_echo_handles_plan_prefix_wrapping_whitespace_and_boundaries() {
+        assert!(matches_echo(
+            &compact("fix the parser"),
+            "fix the parser",
+            &[]
+        ));
+        assert!(matches_echo(
+            &compact("design the architecture"),
+            "/plan design the architecture",
+            &[]
+        ));
+        assert!(matches_echo(
+            &compact("/plan keep literal prefix"),
+            "/plan keep literal prefix",
+            &[]
+        ));
+        assert!(matches_echo(
+            &compact("please inspect the failing tests carefully"),
+            "please inspect the ",
+            &[
+                "  failing   tests".into(),
+                "\tcarefully  ".into(),
+                "Assistant reply".into(),
+            ]
+        ));
+        assert!(matches_echo(
+            &compact("a   b\tc\nd"),
+            "a b",
+            &[" c   d ".into()]
+        ));
+
+        // Reject if a new prompt marker or divider interrupts before completion.
+        assert!(!matches_echo(
+            &compact("hello world"),
+            "hello",
+            &["> world".into()]
+        ));
+        assert!(!matches_echo(&compact("> hello"), "> hello", &[]));
+        assert!(!matches_echo(
+            &compact("hello world"),
+            "hello",
+            &["────────".into(), "world".into()]
+        ));
+        assert!(!matches_echo(
+            &compact("hello──world"),
+            "hello",
+            &["──world".into()]
+        ));
+    }
+
+    #[test]
+    fn transcript_read_excludes_live_composer_and_keeps_earlier_lines() {
+        for footer in [
+            "? for shortcuts   auto · Gemini 4 Neon · high",
+            "esc to cancel   auto · Gemini 4 Neon · high",
+        ] {
+            let mut parser = vt100::Parser::new(10.try_into().unwrap(), 60.try_into().unwrap(), 50);
+            let frame = format!(
+                "> earlier prompt\r\nAssistant answer\r\n────────────────\r\n> earlier prompt\r\n────────────────\r\n{footer}"
+            );
+            parser.process(frame.as_bytes());
+
+            let transcript = Transcript::read(parser.screen_mut(), 20);
+            assert_eq!(transcript.end, 2);
+            assert_eq!(
+                transcript.lines[..transcript.end],
+                ["> earlier prompt", "Assistant answer"]
+            );
+            assert_eq!(
+                transcript.find(&prompt("earlier prompt", false), 0, 1),
+                Some(20)
+            );
+        }
+
+        // Scrollback rows are preserved ahead of live rows, and the viewer scrollback offset is restored.
+        let mut parser = vt100::Parser::new(6.try_into().unwrap(), 60.try_into().unwrap(), 50);
+        let frame = concat!(
+            "> oldest prompt\r\n",
+            "reply one\r\n",
+            "> second prompt\r\n",
+            "reply two\r\n",
+            "────────────────\r\n",
+            "> second prompt\r\n",
+            "────────────────\r\n",
+            "? for shortcuts   auto · Gemini 4 Neon · high",
+        );
+        parser.process(frame.as_bytes());
+        assert_eq!(parser.screen().scrollback_len(), 2);
+        parser.screen_mut().set_scrollback(1);
+
+        let transcript = Transcript::read(parser.screen_mut(), 100);
+        assert_eq!(parser.screen().scrollback(), 1);
+        assert_eq!(
+            transcript.find(&prompt("oldest prompt", false), 0, 1),
+            Some(100)
+        );
+        assert_eq!(
+            transcript.find(&prompt("second prompt", false), 0, 1),
+            Some(102)
+        );
+    }
+
+    #[test]
+    fn transcript_find_checks_truncation_emptiness_and_duplicate_counts() {
+        let transcript = Transcript {
+            first_line: 10,
+            lines: vec![
+                "> unique prompt".into(),
+                "reply".into(),
+                "> repeated".into(),
+                "reply 1".into(),
+                "> repeated".into(),
+                "reply 2".into(),
+            ],
+            end: 6,
+        };
+
+        assert_eq!(
+            transcript.find(&prompt("unique prompt", false), 0, 1),
+            Some(10)
+        );
+        assert_eq!(transcript.find(&prompt("unique prompt", true), 0, 1), None);
+        assert_eq!(transcript.find(&prompt("   \t\n  ", false), 0, 1), None);
+
+        let repeated = prompt("repeated", false);
+        assert_eq!(transcript.find(&repeated, 0, 2), Some(12));
+        assert_eq!(transcript.find(&repeated, 1, 2), Some(14));
+        // Mismatched recorded count (either too high or too low) returns None.
+        assert_eq!(transcript.find(&repeated, 0, 3), None);
+        assert_eq!(transcript.find(&repeated, 2, 3), None);
+        assert_eq!(transcript.find(&repeated, 0, 1), None);
+    }
+}

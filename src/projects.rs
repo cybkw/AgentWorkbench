@@ -1,11 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+pub use awok_core::fs_util::{
+    canonical_compatible_path, normalized_path_len, path_contains, same_path,
+};
+use awok_core::fs_util::{
+    lock_for_edit, normalize_path_key, process_compatible_path, read_optional, write_atomic,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::antigravity_history;
@@ -44,107 +49,6 @@ impl Project {
     pub fn contains_path(&self, candidate: &Path) -> bool {
         path_contains(&self.path, candidate)
     }
-}
-
-pub fn same_path(left: &Path, right: &Path) -> bool {
-    match (normalize_path_key(left), normalize_path_key(right)) {
-        (Some(a), Some(b)) => a == b,
-        _ => left == right,
-    }
-}
-
-pub fn path_contains(root: &Path, candidate: &Path) -> bool {
-    let (Some(root), Some(candidate)) = (normalize_path_key(root), normalize_path_key(candidate))
-    else {
-        return false;
-    };
-    if root == candidate {
-        return true;
-    }
-    let Some(rest) = candidate.strip_prefix(&root) else {
-        return false;
-    };
-    let sep = if cfg!(windows) { '\\' } else { '/' };
-    root.ends_with(sep) || rest.starts_with(sep)
-}
-
-pub fn normalized_path_len(path: &Path) -> usize {
-    normalize_path_key(path).map_or(0, |key| key.len())
-}
-
-fn normalize_path_key(path: &Path) -> Option<String> {
-    let text = path.to_str()?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        let mut normalized = text.replace('/', "\\").to_lowercase();
-        if let Some(rest) = normalized.strip_prefix(r"\\?\unc\") {
-            normalized = format!(r"\\{rest}");
-        } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
-            normalized = rest.to_owned();
-        }
-        if let Some(unc) = normalized.strip_prefix(r"\\") {
-            let mut parts = unc.split('\\').filter(|part| !part.is_empty());
-            let server = parts.next()?;
-            let share = parts.next()?;
-            let prefix = format!(r"\\{server}\{share}");
-            let rest = parts.collect::<Vec<_>>();
-            return fold_normalized_segments(&prefix, false, rest, '\\');
-        }
-        let bytes = normalized.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && bytes[2] == b'\\'
-        {
-            let prefix = format!("{}:\\", char::from(bytes[0]));
-            let rest = normalized[3..]
-                .split('\\')
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>();
-            return fold_normalized_segments(&prefix, true, rest, '\\');
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        if !text.starts_with('/') {
-            return None;
-        }
-        let rest = text[1..]
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>();
-        fold_normalized_segments("/", true, rest, '/')
-    }
-}
-
-fn fold_normalized_segments(
-    prefix: &str,
-    prefix_has_sep: bool,
-    segments: Vec<&str>,
-    sep: char,
-) -> Option<String> {
-    let mut stack: Vec<&str> = Vec::with_capacity(segments.len());
-    for segment in segments {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                stack.pop()?;
-            }
-            other => stack.push(other),
-        }
-    }
-    let mut out = prefix.to_owned();
-    if !stack.is_empty() {
-        if !prefix_has_sep {
-            out.push(sep);
-        }
-        out.push_str(&stack.join(&sep.to_string()));
-    }
-    Some(out)
 }
 
 #[derive(Default, Debug, Deserialize, Serialize)]
@@ -259,50 +163,6 @@ impl Catalog {
         });
         Ok(index)
     }
-}
-
-pub fn canonical_compatible_path(path: &Path) -> PathBuf {
-    path.canonicalize()
-        .map(process_compatible_path)
-        .unwrap_or_else(|_| path.to_path_buf())
-}
-
-#[cfg(windows)]
-fn process_compatible_path(path: PathBuf) -> PathBuf {
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Component, Prefix};
-
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return path;
-    };
-    let mut candidate = match prefix.kind() {
-        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
-        Prefix::VerbatimUNC(server, share) => {
-            let mut candidate = PathBuf::from(r"\\");
-            candidate.push(server);
-            candidate.push(share);
-            candidate
-        }
-        _ => return path,
-    };
-    candidate.push(components.as_path());
-    // Standard paths work with more CLI tools. Preserve the verbatim form when
-    // it is needed to address the original directory.
-    if candidate.as_os_str().encode_wide().count() < 260
-        && candidate
-            .canonicalize()
-            .is_ok_and(|reopened| reopened == path)
-    {
-        candidate
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-fn process_compatible_path(path: PathBuf) -> PathBuf {
-    path
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -935,95 +795,7 @@ fn materialize_history(mut snapshot: HistorySnapshot) -> io::Result<HistorySnaps
 }
 
 fn lock_file(file: &File, path: &Path, shared: bool) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        let result = if shared {
-            file.try_lock_shared()
-        } else {
-            file.try_lock()
-        };
-        match result {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(error)) => return Err(error),
-            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("文件正在使用，请稍后刷新：{}", path.display()),
-                ));
-            }
-            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
-}
-
-fn ensure_parent_dir(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn lock_for_edit(path: &Path) -> io::Result<File> {
-    ensure_parent_dir(path)?;
-    let lock_path = path.with_extension("lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    lock_file(&lock, &lock_path, false)?;
-    Ok(lock)
-}
-
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8], limit: u64) -> io::Result<()> {
-    if bytes.len() as u64 > limit {
-        return Err(limit_error(path, limit));
-    }
-    ensure_parent_dir(path)?;
-    // The temporary file must be a sibling so rename can replace the file atomically.
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let (staged, mut file) = loop {
-        let suffix = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let staged = path.with_extension(format!("{}.{}.tmp", std::process::id(), suffix));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-        {
-            Ok(file) => break (staged, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = result.and_then(|()| fs::rename(&staged, path));
-    if result.is_err() {
-        let _ = fs::remove_file(staged);
-    }
-    result
-}
-
-pub(crate) fn read_optional(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if file.metadata()?.len() > limit {
-        return Err(limit_error(path, limit));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(limit_error(path, limit));
-    }
-    Ok(Some(bytes))
-}
-
-fn limit_error(path: &Path, limit: u64) -> io::Error {
-    invalid(path, format!("文件超过 {limit} 字节"))
+    awok_core::fs_util::lock_file(file, path, shared, Duration::from_secs(1))
 }
 
 fn invalid(path: &Path, error: impl std::fmt::Display) -> io::Error {
@@ -1036,6 +808,8 @@ fn invalid(path: &Path, error: impl std::fmt::Display) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TestDirectory(PathBuf);
 

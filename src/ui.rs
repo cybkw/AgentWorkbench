@@ -563,18 +563,20 @@ fn topbar(
     working: bool,
     insets: rune::ChromeInsets,
 ) -> El {
-    let project_info = state.project.map(|index| {
-        let project = &state.catalog.projects[index];
-        let directory = match state.section {
-            Section::Terminal => current
-                .map(|session| session.working_dir())
-                .unwrap_or_else(|| project.working_dir()),
-            Section::History => &project.path,
-        }
-        .display()
-        .to_string();
-        (project.name(), directory)
-    });
+    let project_info = state
+        .project
+        .and_then(|index| state.catalog.projects.get(index))
+        .map(|project| {
+            let directory = match state.section {
+                Section::Terminal => current
+                    .map(|session| session.working_dir())
+                    .unwrap_or_else(|| project.working_dir()),
+                Section::History => &project.path,
+            }
+            .display()
+            .to_string();
+            (project.name(), directory)
+        });
     let terminal_count = state.project.map_or(0, |project| {
         state
             .sessions
@@ -1053,7 +1055,7 @@ fn sidebar_group_header_before(
     if !any_pinned {
         return None;
     }
-    let branch = &branches[idx];
+    let branch = branches.get(idx)?;
     if idx == 0 && branch.pinned {
         let count = branches.iter().filter(|item| item.pinned).count();
         return Some(("已置顶", false, count));
@@ -1454,7 +1456,10 @@ fn sidebar(
     let mut agents = vec![Vec::new(); state.catalog.projects.len()];
     for session in &state.sessions {
         let delivered = !state.handover_target_pending(session.id);
-        agents[session.project].push(ProjectAgent {
+        let Some(branch) = agents.get_mut(session.project) else {
+            continue;
+        };
+        branch.push(ProjectAgent {
             id: session.id,
             agent: session_agent(session),
             name: session.title().map(str::to_owned),
@@ -1481,7 +1486,8 @@ fn sidebar(
         .sidebar_ordered_projects()
         .into_iter()
         .filter(|&(index, project)| {
-            if state.sidebar_active_only && agents[index].is_empty() {
+            let branch = agents.get_mut(index);
+            if state.sidebar_active_only && branch.as_ref().is_none_or(|branch| branch.is_empty()) {
                 return false;
             }
             let project_matches = filter.is_empty()
@@ -1496,16 +1502,20 @@ fn sidebar(
                     .to_string_lossy()
                     .to_lowercase()
                     .contains(&filter);
-            if !project_matches {
-                agents[index].retain(|node| node.matches(&filter));
+            if let Some(branch) = branch {
+                if !project_matches {
+                    branch.retain(|node| node.matches(&filter));
+                }
+                if !filter.is_empty() && first_match.is_none() {
+                    first_match = branch
+                        .iter()
+                        .find(|node| node.matches(&filter))
+                        .map(|node| node.id);
+                }
+                project_matches || !branch.is_empty()
+            } else {
+                project_matches
             }
-            if !filter.is_empty() && first_match.is_none() {
-                first_match = agents[index]
-                    .iter()
-                    .find(|node| node.matches(&filter))
-                    .map(|node| node.id);
-            }
-            project_matches || !agents[index].is_empty()
         })
         .collect::<Vec<_>>();
     let first_project = visible_projects.first().map(|(index, _)| *index);
@@ -1516,14 +1526,17 @@ fn sidebar(
     let compact_status = list_width < SIDEBAR_COMPACT_STATUS_WIDTH;
     let metrics = visible_projects
         .iter()
-        .map(|&(index, project)| SidebarBranchMetrics {
-            project_index: index,
-            pinned: project.pinned,
-            expanded: branch_expanded(state, index, &agents[index]),
-            agents: agents[index]
-                .iter()
-                .map(|agent| (agent.id, agent.status.unwrap_or(Status::Ready)))
-                .collect(),
+        .map(|&(index, project)| {
+            let branch: &[ProjectAgent] = agents.get(index).map_or(&[], Vec::as_slice);
+            SidebarBranchMetrics {
+                project_index: index,
+                pinned: project.pinned,
+                expanded: branch_expanded(state, index, branch),
+                agents: branch
+                    .iter()
+                    .map(|agent| (agent.id, agent.status.unwrap_or(Status::Ready)))
+                    .collect(),
+            }
         })
         .collect::<Vec<_>>();
 
@@ -1623,17 +1636,17 @@ fn sidebar(
             } => projects.push(sidebar_group_header(title, count, has_gap, collapsible)),
             SidebarRenderItem::Branch(idx) => {
                 let (index, project) = visible_projects[idx];
-                let expanded = metrics[idx].expanded;
+                let expanded = metrics.get(idx).is_some_and(|metric| metric.expanded);
+                let branch: &[ProjectAgent] = agents.get(index).map_or(&[], Vec::as_slice);
                 let agent_has_pill = state.project == Some(index)
                     && expanded
-                    && active_agent.is_some_and(|active_id| {
-                        agents[index].iter().any(|agent| agent.id == active_id)
-                    });
+                    && active_agent
+                        .is_some_and(|active_id| branch.iter().any(|agent| agent.id == active_id));
                 projects.push(project_branch(
                     state,
                     index,
                     project,
-                    &agents[index],
+                    branch,
                     active_agent,
                     state.project == Some(index) && !agent_has_pill,
                     compact_status,
@@ -2138,7 +2151,10 @@ fn sidebar_rail(state: &State, pending: usize) -> El {
     let mut grouped = vec![Vec::new(); state.catalog.projects.len()];
     for session in &state.sessions {
         let delivered = !state.handover_target_pending(session.id);
-        grouped[session.project].push(ProjectAgent {
+        let Some(branch) = grouped.get_mut(session.project) else {
+            continue;
+        };
+        branch.push(ProjectAgent {
             id: session.id,
             agent: session_agent(session),
             name: session.title().map(str::to_owned),
@@ -2153,7 +2169,10 @@ fn sidebar_rail(state: &State, pending: usize) -> El {
     let mut rail_items = Vec::new();
     let mut prev_had_sessions = false;
     for (project_idx, project) in state.sidebar_ordered_projects() {
-        let mut nodes = std::mem::take(&mut grouped[project_idx]);
+        let Some(slot) = grouped.get_mut(project_idx) else {
+            continue;
+        };
+        let mut nodes = std::mem::take(slot);
         if nodes.is_empty() {
             continue;
         }
@@ -2516,7 +2535,10 @@ fn project_branch(
                     if state.catalog_busy {
                         return;
                     }
-                    let pinned = state.catalog.projects[index].pinned;
+                    let Some(project) = state.catalog.projects.get(index) else {
+                        return;
+                    };
+                    let pinned = project.pinned;
                     let menu = PopupMenu::new()
                         .item(PopupItem::new("new-terminal", "新建终端…"))
                         .separator()
@@ -3324,7 +3346,7 @@ fn attention(
 ) -> El {
     let id = session.id;
     let project_index = session.project;
-    let project = state.catalog.projects[project_index].name();
+    let project = session_project_name(state, session);
     let title = format!("{pending} 项待确认");
     let name = session_title(session_agent(session), id, session.title());
     let target = format!("{project} / {name}");
@@ -3784,8 +3806,10 @@ fn workspace(state: &State, workspace_avail: f32) -> El {
         .px(8.0)
         .py(if compact { 6.0 } else { 8.0 })
         .gap(8.0);
-    if let Some(CloseTarget::Project(index)) = state.closing {
-        body = body.child(project_close_confirmation(state, index));
+    if let Some(CloseTarget::Project(index)) = state.closing
+        && let Some(project) = state.catalog.projects.get(index)
+    {
+        body = body.child(project_close_confirmation(state, project));
     }
     body = body.children(
         state
@@ -3842,11 +3866,8 @@ fn workspace(state: &State, workspace_avail: f32) -> El {
     body
 }
 
-fn project_close_confirmation(state: &State, index: usize) -> El {
-    let prompt = format!(
-        "关闭「{}」并结束该项目的所有终端？",
-        state.catalog.projects[index].name()
-    );
+fn project_close_confirmation(state: &State, project: &Project) -> El {
+    let prompt = format!("关闭「{}」并结束该项目的所有终端？", project.name());
     row()
         .w_full()
         .center_y()
@@ -5867,7 +5888,7 @@ fn pending_strip(state: &State, sessions: &[&Session]) -> El {
             let snippet = latest_preview(s);
             let hint = format!(
                 "切换到 {} · {name} #{id}\n{}",
-                state.catalog.projects[s.project].name(),
+                session_project_name(state, s),
                 s.display.watch_preview()
             );
             row()
@@ -6061,7 +6082,7 @@ fn watch_card(state: &State, session: &Session) -> El {
     let name = session
         .title()
         .unwrap_or_else(|| agent.map_or("PowerShell", Agent::label));
-    let project = state.catalog.projects[session.project].name();
+    let project = session_project_name(state, session);
     let preview = session.display.watch_preview();
     let last = latest_preview(session);
     let before = preview
@@ -6223,6 +6244,21 @@ fn external_project_banner(state: &State, target: ExternalProjectTarget) -> El {
 
 fn session_agent(session: &Session) -> Option<Agent> {
     session.agent.map(|(agent, _)| agent)
+}
+
+fn session_project_name(state: &State, session: &Session) -> String {
+    state
+        .catalog
+        .projects
+        .get(session.project)
+        .map(Project::name)
+        .unwrap_or_else(|| {
+            let dir = session.working_dir();
+            dir.file_name()
+                .unwrap_or(dir.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        })
 }
 
 fn session_title(agent: Option<Agent>, id: u64, custom_name: Option<&str>) -> String {
@@ -6926,7 +6962,8 @@ fn conversation_detail(
         state
             .project
             .filter(|_| !limited)
-            .map(|index| state.catalog.projects[index].path.as_path())
+            .and_then(|index| state.catalog.projects.get(index))
+            .map(|project| project.path.as_path())
     });
     let messages = conversation
         .messages
@@ -7322,7 +7359,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn handover_menu_and_dialog_follow_the_clicked_agent() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -7415,7 +7452,7 @@ mod tests {
 
     #[test]
     fn sidebar_rename_targets_the_clicked_agent_and_can_reset_or_cancel() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -7533,7 +7570,7 @@ mod tests {
 
     #[test]
     fn handover_codex_account_picker_fits_and_preserves_selection() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -7659,7 +7696,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn handover_link_aligns_icon_centers_and_disappears_without_both_sessions() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -7720,7 +7757,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn sidebar_orders_sessions_newest_first_and_pulls_delayed_handover_adjacent() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: cwd.clone(),
@@ -7777,7 +7814,7 @@ mod tests {
         assert_eq!(joined, content);
 
         let cwd = std::env::temp_dir();
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects = vec![Project {
             path: cwd,
             pinned: false,
@@ -7954,7 +7991,7 @@ mod tests {
 
     #[test]
     fn expanded_project_tree_guides_keep_agent_rows_aligned() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects = vec![
             Project {
                 path: std::path::PathBuf::from(r"F:\8KW-Projects"),
@@ -8054,7 +8091,7 @@ mod tests {
 
     #[test]
     fn history_panel_renders_agy_conversation_and_recording_error_banner() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let project_path = std::path::PathBuf::from(r"F:\wx-writer-project");
         state.catalog.projects = vec![Project {
             path: project_path.clone(),
@@ -8156,7 +8193,7 @@ mod tests {
 
     #[test]
     fn external_project_banner_renders_and_switches_session_on_click() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let proj_a = std::path::PathBuf::from(r"F:\agents-go-cy");
         let proj_b = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![
@@ -8202,7 +8239,7 @@ mod tests {
 
     #[test]
     fn external_project_banner_stays_within_narrow_window_and_respects_catalog_busy() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let proj_a = std::path::PathBuf::from(r"F:\agents-go-cy");
         let long_new = std::path::PathBuf::from(
             r"F:\very-long-external-repository-directory-name-for-narrow-layout-check",
@@ -8243,7 +8280,7 @@ mod tests {
 
     #[test]
     fn topbar_pulses_follow_live_work_in_a_background_project() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
         state.catalog.projects = [cwd.clone(), cwd.join("src")]
             .into_iter()
@@ -8325,7 +8362,7 @@ mod tests {
             (1330., 0.),
             (1460., 0.),
         ] {
-            let mut state = State::open();
+            let mut state = State::for_test();
             let root = std::env::current_dir().unwrap();
             state.catalog.projects = vec![Project {
                 path: root.clone(),
@@ -8399,7 +8436,7 @@ mod tests {
 
     #[test]
     fn compact_chrome_merges_topbar_and_maximizes_terminal_space() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
         let terminal_dir = project_path.join("src");
         state.catalog.projects = vec![Project {
@@ -8534,7 +8571,7 @@ mod tests {
         assert_eq!(quota_bar_tone(Some(32)), CONFIRM);
         assert_eq!(quota_bar_tone(Some(10)), DANGER);
 
-        let mut state = State::open();
+        let mut state = State::for_test();
         let root = std::env::current_dir().unwrap();
         state.catalog.projects = vec![Project {
             path: root.clone(),
@@ -8582,7 +8619,7 @@ mod tests {
 
     #[test]
     fn work_inbox_can_archive_restore_and_close_with_no_live_terminal() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects.clear();
         state.project = None;
         state.add_session_for_test(0, ".".into(), None);
@@ -8626,7 +8663,7 @@ mod tests {
 
     #[test]
     fn settings_shows_build_version_and_returns_to_the_current_view() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects.clear();
         state.project = None;
         let mut rt = rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
@@ -8692,7 +8729,7 @@ mod tests {
 
     #[test]
     fn pending_shortcuts_reveal_a_sidebar_session_without_switching() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let current_path = std::env::current_dir().unwrap();
         let pending_path = current_path.join("Pending");
         state.catalog.projects = [current_path.clone(), pending_path.clone()]
@@ -8749,7 +8786,7 @@ mod tests {
         crate::projects::Catalog::import(&catalog_file, &proj_b).unwrap();
         crate::projects::Catalog::set_pinned(&catalog_file, &imported_a.path, true).unwrap();
 
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog = crate::projects::Catalog::load(&catalog_file).unwrap();
         state.set_catalog_path_for_test(Some(catalog_file.clone()));
         state.project = Some(0);
@@ -8817,7 +8854,7 @@ mod tests {
 
     #[test]
     fn session_search_reveals_matches_without_losing_expansion_or_other_sessions() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let path = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![Project {
             path: path.clone(),
@@ -8884,7 +8921,7 @@ mod tests {
 
     #[test]
     fn history_agent_filter_filters_conversations_and_resets_selection() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![Project {
             path: project_path.clone(),
@@ -8958,7 +8995,7 @@ mod tests {
 
     #[test]
     fn outline_toggle_and_compact_default_control_command_list_visibility() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![Project {
             path: project_path.clone(),
@@ -9048,7 +9085,7 @@ mod tests {
         };
 
         let build_rich_state = |section: Section| {
-            let mut state = State::open();
+            let mut state = State::for_test();
             let (loaded, images) = std::sync::mpsc::channel();
             state.agent_icons = Some(crate::agent_icons::AgentIcons::load(std::sync::Arc::new(
                 move || {
@@ -9400,7 +9437,7 @@ mod tests {
 
     #[test]
     fn terminal_launcher_wheel_accounts_and_badges_work_end_to_end() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![Project {
             path: project_path.clone(),
@@ -9601,7 +9638,7 @@ mod tests {
 
     #[test]
     fn narrow_sidebar_keeps_long_account_pill_and_handover_badge_within_bounds() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![Project {
             path: project_path.clone(),
@@ -9643,7 +9680,7 @@ mod tests {
 
     #[test]
     fn window_close_request_opens_quit_confirmation_with_two_actions() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let project_path = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![Project {
             path: project_path.clone(),
@@ -9697,7 +9734,7 @@ mod tests {
 
     #[test]
     fn pending_queue_bar_opens_modal_and_switches_to_selected_session() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let p0 = std::path::PathBuf::from(r"F:\AgentWorkbench");
         let p1 = std::path::PathBuf::from(r"F:\wx-writer-studio");
         state.catalog.projects = vec![
@@ -9774,7 +9811,7 @@ mod tests {
 
     #[test]
     fn sidebar_collapse_switches_to_rail_and_preserves_custom_width() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let p0 = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![Project {
             path: p0.clone(),
@@ -9827,7 +9864,7 @@ mod tests {
     fn monitor_default_and_compact_queue_do_not_send_input() {
         let path = std::path::PathBuf::from(r"F:\demo");
         for (width, height) in [(900.0, 560.0), (1240.0, 780.0), (1440.0, 900.0)] {
-            let mut s = State::open();
+            let mut s = State::for_test();
             s.catalog.projects = vec![Project {
                 path: path.clone(),
                 pinned: true,
@@ -9890,7 +9927,7 @@ mod tests {
 
     #[test]
     fn parallel_watch_orders_by_priority_switches_session_and_coexists_with_bottom_trail() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         // Exercise opening monitoring with a user-pinned trail, independent of the wide default.
         state.parallel_watch_open = false;
         state.outline_open = Some(true);
@@ -10011,7 +10048,7 @@ mod tests {
 
     #[test]
     fn collapsed_rail_close_popover_anchors_to_rail_session_and_quit_clears_pending_modal() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let p0 = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![Project {
             path: p0.clone(),
@@ -10098,7 +10135,7 @@ mod tests {
         };
 
         let build_demo_state = || {
-            let mut state = State::open();
+            let mut state = State::for_test();
             let (loaded, images) = std::sync::mpsc::channel();
             state.agent_icons = Some(crate::agent_icons::AgentIcons::load(std::sync::Arc::new(
                 move || {
@@ -10438,7 +10475,7 @@ mod tests {
 
     #[test]
     fn sidebar_add_menu_exposes_choose_folder_and_new_project_actions() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         state.catalog.projects.clear();
         state.project = None;
         let mut rt = rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
@@ -10457,7 +10494,7 @@ mod tests {
 
     #[test]
     fn sidebar_active_filter_sort_and_group_collapse_keep_layout_consistent() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let p0 = std::path::PathBuf::from(r"F:\8KW-Projects");
         let p1 = std::path::PathBuf::from(r"F:\wx-writer-project");
         let p2 = std::path::PathBuf::from(r"F:\hanzi-chaichai");
@@ -10546,7 +10583,7 @@ mod tests {
 
     #[test]
     fn sidebar_titled_session_displays_agent_meta_and_fits_narrow_width() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let path = std::path::PathBuf::from(r"F:\AgentWorkbench");
         state.catalog.projects = vec![Project {
             path: path.clone(),
@@ -10604,7 +10641,7 @@ mod tests {
 
     #[test]
     fn sidebar_search_focus_hides_shortcut_hint_and_pending_reveal_expands_collapsed_group() {
-        let mut state = State::open();
+        let mut state = State::for_test();
         let p0 = std::path::PathBuf::from(r"F:\PinnedProj");
         let p1 = std::path::PathBuf::from(r"F:\OtherProj");
         state.catalog.projects = vec![
@@ -10734,7 +10771,7 @@ mod tests {
         std::fs::create_dir_all(&out_dir).unwrap();
 
         let build_state = || {
-            let mut state = State::open();
+            let mut state = State::for_test();
             let (loaded, images) = std::sync::mpsc::channel();
             state.agent_icons = Some(crate::agent_icons::AgentIcons::load(std::sync::Arc::new(
                 move || {
@@ -10858,5 +10895,88 @@ mod tests {
         st3.sidebar_width = Some(SIDEBAR_MIN_WIDTH);
         let rt3 = rune::Runtime::new(st3, view, (900.0, 560.0), rune::Env::new(true, 1.0));
         render_shot("rune-sidebar-compact-900.png", rt3, (900.0, 560.0));
+    }
+
+    #[test]
+    fn out_of_bounds_project_indices_render_without_panicking() {
+        let mut state = State::for_test();
+        let orphan_dir = std::path::PathBuf::from(r"F:\orphan-workspace");
+        state.closing = Some(CloseTarget::Project(99));
+        let main_id = state.add_session_for_test(99, orphan_dir.clone(), None);
+        let wait_id = state.add_session_for_test(99, orphan_dir, None);
+        state.sessions[0].process = Some(crate::conpty::TerminalSession::from_test_events(
+            std::sync::mpsc::channel().1,
+        ));
+        state.sessions[0].agent = Some((Agent::Codex, Status::Working));
+        state.sessions[1].process = Some(crate::conpty::TerminalSession::from_test_events(
+            std::sync::mpsc::channel().1,
+        ));
+        state.sessions[1].agent = Some((Agent::Claude, Status::Blocked));
+        state.select_project_session_for_test(99, main_id);
+        state.work.open = true;
+
+        let mut wide = rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        for _ in 0..3 {
+            wide.frame(1.0 / 60.0);
+        }
+        assert!(wide.presented(&format!("work-wait-{wait_id}")).is_some());
+
+        wide.update(|s, _| {
+            s.work.open = false;
+            s.toggle_sidebar_collapsed();
+        });
+        for _ in 0..3 {
+            wide.frame(1.0 / 60.0);
+        }
+        assert!(wide.presented(&format!("watch-card-{wait_id}")).is_some());
+
+        wide.update(|s, _| {
+            s.section = Section::History;
+            s.conversation = Some(0);
+            s.history = History::Ready(HistorySnapshot {
+                conversations: vec![Conversation {
+                    agent: "codex".into(),
+                    session_id: "orphan".into(),
+                    cwd: None,
+                    body: None,
+                    messages: vec![Message {
+                        role: "assistant".into(),
+                        text: "ok".into(),
+                        seq: 1,
+                    }],
+                }],
+                limited: false,
+            });
+        });
+        wide.frame(1.0 / 60.0);
+
+        let mut narrow_state = State::for_test();
+        let narrow_dir = std::path::PathBuf::from(r"F:\orphan-narrow");
+        let narrow_main = narrow_state.add_session_for_test(99, narrow_dir.clone(), None);
+        let narrow_wait = narrow_state.add_session_for_test(99, narrow_dir, None);
+        narrow_state.sessions[0].process = Some(crate::conpty::TerminalSession::from_test_events(
+            std::sync::mpsc::channel().1,
+        ));
+        narrow_state.sessions[0].agent = Some((Agent::Codex, Status::Working));
+        narrow_state.sessions[1].process = Some(crate::conpty::TerminalSession::from_test_events(
+            std::sync::mpsc::channel().1,
+        ));
+        narrow_state.sessions[1].agent = Some((Agent::Claude, Status::Blocked));
+        narrow_state.select_project_session_for_test(99, narrow_main);
+
+        let mut narrow = rune::Runtime::new(
+            narrow_state,
+            view,
+            (900.0, 560.0),
+            rune::Env::new(true, 1.0),
+        );
+        for _ in 0..3 {
+            narrow.frame(1.0 / 60.0);
+        }
+        assert!(
+            narrow
+                .presented(&format!("pending-strip-{narrow_wait}"))
+                .is_some()
+        );
     }
 }

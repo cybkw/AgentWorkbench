@@ -1,5 +1,5 @@
 //! Read-only, on-demand preview of the current Git worktree, never inferred authorship.
-use crate::handover::git_output;
+use crate::git_cli::{git_output, git_root};
 use rune::{Image, ImageCache, Latest};
 use std::{
     io::Read,
@@ -24,6 +24,33 @@ impl Change {
         }
         let full = self.root.join(p).canonicalize().ok()?;
         (full.starts_with(self.root.canonicalize().ok()?) && full.is_file()).then_some(full)
+    }
+
+    pub fn allowed_open_path(&self) -> Result<PathBuf, &'static str> {
+        self.safe_path()
+            .filter(|path| {
+                matches!(
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "md" | "txt"
+                        | "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "webp"
+                        | "rs"
+                        | "toml"
+                        | "json"
+                        | "css"
+                        | "log"
+                        | "csv"
+                        | "yaml"
+                        | "yml"
+                )
+            })
+            .ok_or("仅支持打开项目内受支持的文档、源码或图片")
     }
 }
 pub enum Content {
@@ -79,13 +106,6 @@ impl Preview {
 }
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
-}
-pub(crate) fn git_root(cwd: &Path) -> Option<PathBuf> {
-    let root = PathBuf::from(
-        git_output(cwd, &["rev-parse", "--show-toplevel"], deadline())?
-            .trim_end_matches(['\r', '\n']),
-    );
-    root.is_absolute().then_some(root)
 }
 fn list(cwd: &Path) -> Option<Content> {
     changes(git_root(cwd)?)
@@ -191,6 +211,37 @@ fn read_file(f: &Change, wake: rune::Waker) -> Option<Content> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "awok-{prefix}-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn preview_reads_local_markdown_and_png_and_rejects_escaping_paths() {
         let mut file = Change {
@@ -209,21 +260,59 @@ mod tests {
             assert!(file.safe_path().is_none());
         }
     }
+
+    #[test]
+    fn allowed_open_path_permits_safe_types_and_rejects_scripts_traversal_and_ads() {
+        let dir = TestDir::new("preview-open");
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(dir.path().join("README.md"), "outside").unwrap();
+        for name in [
+            "README.md",
+            "lib.rs",
+            "SHOT.PNG",
+            "tool.exe",
+            "run.ps1",
+            "script.bat",
+            "shell.cmd",
+        ] {
+            std::fs::write(root.join(name), "sample").unwrap();
+        }
+        let change = |path: &str| Change {
+            root: root.clone(),
+            path: path.into(),
+            status: "??".into(),
+        };
+        for allowed in ["README.md", "lib.rs", "SHOT.PNG"] {
+            let path = change(allowed)
+                .allowed_open_path()
+                .expect("supported file type should be allowed");
+            assert_eq!(path, root.join(allowed).canonicalize().unwrap());
+        }
+        for rejected in [
+            "tool.exe",
+            "run.ps1",
+            "script.bat",
+            "shell.cmd",
+            r"..\README.md",
+            "README.md:stream",
+        ] {
+            assert_eq!(
+                change(rejected).allowed_open_path(),
+                Err("仅支持打开项目内受支持的文档、源码或图片"),
+                "{rejected} should be rejected"
+            );
+        }
+    }
+
     #[test]
     fn git_preview_covers_staged_unstaged_and_untracked_files() {
-        let root = std::env::current_dir().unwrap().join(".tmp").join(format!(
-            "preview-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let dir = TestDir::new("preview");
+        let root = dir.path();
         let git = |args: &[&str]| {
             assert!(
                 std::process::Command::new("git")
-                    .current_dir(&root)
+                    .current_dir(root)
                     .args(args)
                     .output()
                     .unwrap()
@@ -241,7 +330,7 @@ mod tests {
             .and_then(|mut f| std::io::Write::write_all(&mut f, b"added\n"))
             .unwrap();
         std::fs::write(root.join("other.md"), "other").unwrap();
-        let Some(Content::List(files)) = list(&root) else {
+        let Some(Content::List(files)) = list(root) else {
             panic!("worktree expected")
         };
         assert!(

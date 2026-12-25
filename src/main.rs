@@ -6,6 +6,7 @@ mod antigravity_history;
 mod app;
 mod codex_preflight;
 mod conpty;
+mod git_cli;
 mod handover;
 mod launch;
 #[cfg(windows)]
@@ -26,7 +27,12 @@ fn main() {
         min_size: Some((900.0, 560.0)),
         setup: Some(app::State::setup),
         poll: Some(app::State::poll),
-        ..rune::AppSpec::new(awok::APP_NAME, (1240.0, 780.0), app::State::open, ui::view)
+        ..rune::AppSpec::new(
+            awok_core::APP_NAME,
+            (1240.0, 780.0),
+            app::State::open,
+            ui::view,
+        )
     };
     let app = rune::App::new(spec).on_ime(app::State::ime);
     #[cfg(windows)]
@@ -34,6 +40,12 @@ fn main() {
         .titlebar(rune::Titlebar::new(ui::TITLEBAR_HEIGHT))
         .on_window(platform::install_window_controls)
         .keep_running()
-        .on_close(platform::confirm_rune_close);
+        .on_close(|state, tx| {
+            // Rune's accessibility action closes through its host without sending WM_CLOSE.
+            if !rune::quitting() {
+                state.request_quit(tx);
+                platform::show_main_window();
+            }
+        });
     app.run();
 }

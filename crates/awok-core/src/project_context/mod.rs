@@ -207,41 +207,7 @@ pub(crate) fn resume_text(
     output
 }
 
-#[cfg(windows)]
-pub(crate) fn process_compatible_path(path: PathBuf) -> PathBuf {
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Component, Prefix};
-
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return path;
-    };
-    let mut candidate = match prefix.kind() {
-        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:", char::from(drive))),
-        Prefix::VerbatimUNC(server, share) => {
-            let mut candidate = PathBuf::from(r"\\");
-            candidate.push(server);
-            candidate.push(share);
-            candidate
-        }
-        _ => return path,
-    };
-    candidate.push(components.as_path());
-    if candidate.as_os_str().encode_wide().count() < 260
-        && candidate
-            .canonicalize()
-            .is_ok_and(|reopened| reopened == path)
-    {
-        candidate
-    } else {
-        path
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn process_compatible_path(path: PathBuf) -> PathBuf {
-    path
-}
+pub(crate) use crate::fs_util::process_compatible_path;
 
 #[cfg(test)]
 mod tests {

@@ -1,10 +1,14 @@
 use std::{
     cell::RefCell,
+    ffi::c_void,
     io,
     mem::size_of,
-    os::windows::ffi::OsStrExt,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     ptr::{null, null_mut},
     sync::{
         Mutex,
@@ -12,9 +16,23 @@ use std::{
     },
 };
 
-use awok::APP_NAME;
-use rune::{Tx, Waker, WindowHandle, raw_window_handle::RawWindowHandle};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SYSTEMTIME, WPARAM};
+use awok_core::APP_NAME;
+use awok_core::fs_util::canonical_compatible_path;
+use rune::{Waker, WindowHandle, raw_window_handle::RawWindowHandle};
+use windows_sys::Win32::Foundation::{
+    FILETIME, HWND, LPARAM, LRESULT, LocalFree, POINT, SYSTEMTIME, WPARAM,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
+use windows_sys::Win32::System::Time::{
+    FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+};
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, RemoveWindowSubclass, SE_ERR_NOASSOC,
@@ -49,18 +67,204 @@ thread_local! {
     static MAIN_WINDOW: RefCell<Option<WindowHandle>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn local_timestamp() -> String {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLocalTime(time: *mut SYSTEMTIME);
+const WINDOWS_EPOCH_SECS: u64 = 11_644_473_600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LocalDateTime {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+}
+
+pub(crate) fn utc_iso_to_epoch(value: &str) -> Option<u64> {
+    let utc = value.strip_suffix('Z')?;
+    let (raw, fraction) = match utc.split_once('.') {
+        Some((raw, fraction)) => {
+            if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (raw, fraction)
+        }
+        None => (utc, ""),
+    };
+    let _ = fraction;
+    if raw.len() != 19
+        || !raw.bytes().zip(b"0000-00-00T00:00:00").all(|(c, mask)| {
+            if *mask == b'0' {
+                c.is_ascii_digit()
+            } else {
+                c == *mask
+            }
+        })
+    {
+        return None;
     }
-    let mut time = SYSTEMTIME::default();
-    // SAFETY: GetLocalTime writes a SYSTEMTIME to a valid, initialized buffer.
-    unsafe { GetLocalTime(&mut time) };
+    let input = SYSTEMTIME {
+        wYear: raw[..4].parse().ok()?,
+        wMonth: raw[5..7].parse().ok()?,
+        wDay: raw[8..10].parse().ok()?,
+        wHour: raw[11..13].parse().ok()?,
+        wMinute: raw[14..16].parse().ok()?,
+        wSecond: raw[17..19].parse().ok()?,
+        ..Default::default()
+    };
+    let mut ft = FILETIME::default();
+    // SAFETY: Both buffers have the Win32 layout and remain valid for the call.
+    if unsafe { SystemTimeToFileTime(&input, &mut ft) } == 0 {
+        return None;
+    }
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    (ticks / 10_000_000).checked_sub(WINDOWS_EPOCH_SECS)
+}
+
+pub(crate) fn epoch_to_local_datetime(epoch: u64) -> Option<LocalDateTime> {
+    let ticks = epoch
+        .checked_add(WINDOWS_EPOCH_SECS)?
+        .checked_mul(10_000_000)?;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: Null selects the current Windows time zone; all pointers refer to live buffers.
+    unsafe {
+        if FileTimeToSystemTime(&file, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) == 0
+        {
+            return None;
+        }
+    }
+    Some(LocalDateTime {
+        year: local.wYear,
+        month: local.wMonth,
+        day: local.wDay,
+        hour: local.wHour,
+        minute: local.wMinute,
+        second: local.wSecond,
+    })
+}
+
+pub(crate) fn local_timestamp() -> String {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Some(time) = epoch_to_local_datetime(unix_secs) {
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            time.year, time.month, time.day, time.hour, time.minute, time.second
+        );
+    }
+    let ticks = unix_secs
+        .saturating_add(WINDOWS_EPOCH_SECS)
+        .saturating_mul(10_000_000);
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    // SAFETY: Both buffers are validly initialized for the duration of the call.
+    unsafe {
+        FileTimeToSystemTime(&file, &mut utc);
+    }
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+        utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond
     )
+}
+
+struct LocalAllocGuard(*mut c_void);
+
+impl Drop for LocalAllocGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Pointer was allocated by Win32 DPAPI via LocalAlloc.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+// DPAPI keeps replies and queued prompts out of plaintext files, including staged files.
+pub(crate) fn dpapi_protect(bytes: &[u8], seal: bool) -> io::Result<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: bytes.len().try_into().map_err(io::Error::other)?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: DPAPI reads `input` only for this call and populates `out.pbData` via LocalAlloc.
+    unsafe {
+        let ok = if seal {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = LocalAllocGuard(out.pbData.cast());
+        if out.cbData == 0 {
+            return Ok(Vec::new());
+        }
+        if out.pbData.is_null() {
+            return Err(io::Error::other("DPAPI 返回空缓冲区"));
+        }
+        Ok(std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec())
+    }
+}
+
+pub(crate) fn create_kill_on_close_job() -> io::Result<OwnedHandle> {
+    // SAFETY: An unnamed job with default security needs no input pointers.
+    let handle = unsafe { CreateJobObjectW(null(), null()) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateJobObjectW returned a fresh handle owned by this job.
+    let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: The buffer is initialized, correctly sized, and alive for the call.
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(job)
+}
+
+pub(crate) fn assign_process_to_job(job: &OwnedHandle, child: &Child) -> io::Result<()> {
+    // SAFETY: Both handles are owned and live for the duration of the call.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(crate) fn register_window_waker(waker: Waker) {
@@ -134,42 +338,22 @@ pub(crate) fn minimize_to_tray() -> bool {
     unsafe { PostMessageW(hwnd, WM_AWB_MINIMIZE_TO_TRAY, 0, 0) != 0 }
 }
 
+fn should_open_as_text(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    const SCRIPT_EXTENSIONS: &[&str] = &[
+        "ahk", "bat", "cmd", "hta", "inf", "ins", "isp", "js", "jse", "pl", "ps1", "psm1", "py",
+        "pyw", "rb", "reg", "sct", "sh", "vb", "vbe", "vbs", "ws", "wsc", "wsf", "wsh",
+    ];
+    SCRIPT_EXTENSIONS
+        .iter()
+        .any(|ext| extension.eq_ignore_ascii_case(ext))
+}
+
 pub(crate) fn open_local_path(path: &Path) -> io::Result<()> {
-    let path = crate::projects::canonical_compatible_path(path);
-    let extension = path.extension().map(|ext| ext.to_ascii_lowercase());
-    let extension = extension.as_deref().and_then(|ext| ext.to_str());
-    if path.metadata()?.is_file()
-        && matches!(
-            extension,
-            Some(
-                "ahk"
-                    | "bat"
-                    | "cmd"
-                    | "hta"
-                    | "inf"
-                    | "ins"
-                    | "isp"
-                    | "js"
-                    | "jse"
-                    | "pl"
-                    | "ps1"
-                    | "psm1"
-                    | "py"
-                    | "pyw"
-                    | "rb"
-                    | "reg"
-                    | "sct"
-                    | "sh"
-                    | "vb"
-                    | "vbe"
-                    | "vbs"
-                    | "ws"
-                    | "wsc"
-                    | "wsf"
-                    | "wsh"
-            )
-        )
-    {
+    let path = canonical_compatible_path(path);
+    if path.metadata()?.is_file() && should_open_as_text(&path) {
         return open_as_text(&path);
     }
 
@@ -189,7 +373,14 @@ pub(crate) fn open_local_path(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     if result == SE_ERR_NOASSOC as usize
-        && matches!(extension, Some("log" | "markdown" | "md" | "txt"))
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["log", "markdown", "md", "txt"]
+                    .iter()
+                    .any(|plain| ext.eq_ignore_ascii_case(plain))
+            })
     {
         return open_as_text(&path);
     }
@@ -232,15 +423,9 @@ pub(crate) fn install_window_controls(window: &WindowHandle) {
     }
 }
 
-pub(crate) fn confirm_rune_close(state: &mut crate::app::State, tx: &mut Tx) {
-    // Rune's accessibility action closes through its host without sending WM_CLOSE.
-    if !rune::quitting() {
-        state.request_quit(tx);
-        MAIN_WINDOW.with_borrow(|window| {
-            if let Some(window) = window {
-                window.open();
-            }
-        });
+pub(crate) fn show_main_window() {
+    if let Some(window) = MAIN_WINDOW.with_borrow(Clone::clone) {
+        window.open();
     }
 }
 
@@ -420,13 +605,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn script_extensions_open_as_text_case_insensitively() {
+        for ext in [
+            "ahk", "bat", "cmd", "hta", "inf", "ins", "isp", "js", "jse", "pl", "ps1", "psm1",
+            "py", "pyw", "rb", "reg", "sct", "sh", "vb", "vbe", "vbs", "ws", "wsc", "wsf", "wsh",
+        ] {
+            let lower = PathBuf::from(format!("script.{ext}"));
+            let upper = PathBuf::from(format!("SCRIPT.{}", ext.to_ascii_uppercase()));
+            assert!(should_open_as_text(&lower), "{ext}");
+            assert!(should_open_as_text(&upper), "{ext}");
+        }
+        assert!(should_open_as_text(Path::new(r"C:\Work\deploy.Ps1")));
+
+        for safe in [
+            "README.md",
+            "src/main.rs",
+            "screenshot.png",
+            "screenshot.PNG",
+            "Makefile",
+            r"C:\dir.bat\notes.txt",
+        ] {
+            assert!(!should_open_as_text(Path::new(safe)), "{safe}");
+        }
+    }
+
+    #[test]
+    fn local_timestamp_uses_expected_format() {
+        let timestamp = local_timestamp();
+        let bytes = timestamp.as_bytes();
+        assert_eq!(bytes.len(), 19, "{timestamp}");
+        assert_eq!(bytes[4], b'-');
+        assert_eq!(bytes[7], b'-');
+        assert_eq!(bytes[10], b' ');
+        assert_eq!(bytes[13], b':');
+        assert_eq!(bytes[16], b':');
+
+        let year: u16 = timestamp[0..4].parse().unwrap();
+        let month: u8 = timestamp[5..7].parse().unwrap();
+        let day: u8 = timestamp[8..10].parse().unwrap();
+        let hour: u8 = timestamp[11..13].parse().unwrap();
+        let minute: u8 = timestamp[14..16].parse().unwrap();
+        let second: u8 = timestamp[17..19].parse().unwrap();
+        assert!(year >= 2000);
+        assert!((1..=12).contains(&month));
+        assert!((1..=31).contains(&day));
+        assert!(hour <= 23);
+        assert!(minute <= 59);
+        assert!(second <= 59);
+    }
+
+    #[test]
+    fn dpapi_round_trips_and_time_and_job_primitives_work() {
+        let plain = b"awok-dpapi-roundtrip-\xe6\xb5\x8b\xe8\xaf\x95";
+        let sealed = dpapi_protect(plain, true).unwrap();
+        assert_ne!(sealed, plain);
+        assert_eq!(dpapi_protect(&sealed, false).unwrap(), plain);
+
+        let epoch = utc_iso_to_epoch("2026-12-24T12:34:56.789Z").unwrap();
+        let local = epoch_to_local_datetime(epoch).unwrap();
+        assert!(local.year >= 2026);
+        assert!(utc_iso_to_epoch("2026-12-24T12:34:56.Z").is_none());
+        assert!(utc_iso_to_epoch("not-a-timestamp").is_none());
+
+        let _job = create_kill_on_close_job().unwrap();
+    }
+
+    #[test]
+    #[ignore = "invokes real ShellExecuteW"]
     fn opens_executable_path_from_terminal() {
         let system_root = std::env::var("SystemRoot").unwrap();
         // where.exe exits immediately when launched without arguments.
-        let path = format!("{system_root}/System32/where.exe").replace('\\', "/");
-        let resolved =
-            crate::terminal_links::resolve_local(Path::new(&path), Path::new("."), None).unwrap();
-
-        open_local_path(&resolved).unwrap();
+        let path = PathBuf::from(system_root)
+            .join("System32")
+            .join("where.exe");
+        open_local_path(&path).unwrap();
     }
 }

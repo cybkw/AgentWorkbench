@@ -46,43 +46,10 @@ struct Quota {
     resets: [Option<u64>; 2],
 }
 
-const EPOCH: u64 = 11_644_473_600;
 fn utc_seconds(value: &str) -> Option<u64> {
-    use windows_sys::Win32::{
-        Foundation::{FILETIME, SYSTEMTIME},
-        System::Time::SystemTimeToFileTime,
-    };
-    let utc = value.strip_suffix('Z')?;
-    let (raw, fraction) = utc.split_once('.').unwrap_or((utc, ""));
-    if raw.len() != 19
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-        || !raw.bytes().zip(b"0000-00-00T00:00:00").all(|(c, mask)| {
-            if *mask == b'0' {
-                c.is_ascii_digit()
-            } else {
-                c == *mask
-            }
-        })
-    {
-        return None;
-    }
-    let input = SYSTEMTIME {
-        wYear: raw[..4].parse().ok()?,
-        wMonth: raw[5..7].parse().ok()?,
-        wDay: raw[8..10].parse().ok()?,
-        wHour: raw[11..13].parse().ok()?,
-        wMinute: raw[14..16].parse().ok()?,
-        wSecond: raw[17..].parse().ok()?,
-        ..Default::default()
-    };
-    let mut ft = FILETIME::default();
-    // SAFETY: Both buffers have the Win32 layout and remain valid for the call.
-    if unsafe { SystemTimeToFileTime(&input, &mut ft) } == 0 {
-        return None;
-    }
-    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
-    (ticks / 10_000_000).checked_sub(EPOCH)
+    crate::platform::utc_iso_to_epoch(value)
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalReset {
     pub full: String,
@@ -90,33 +57,15 @@ pub struct LocalReset {
 }
 
 fn local_reset(epoch: u64, weekly: bool) -> Option<LocalReset> {
-    use windows_sys::Win32::{
-        Foundation::{FILETIME, SYSTEMTIME},
-        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
-    };
-    let ticks = epoch.checked_add(EPOCH)?.checked_mul(10_000_000)?;
-    let file = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let mut utc = SYSTEMTIME::default();
-    let mut local = SYSTEMTIME::default();
-    // SAFETY: null selects the current Windows time zone. All other pointers refer to live buffers.
-    unsafe {
-        if FileTimeToSystemTime(&file, &mut utc) == 0
-            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
-        {
-            return None;
-        }
-    }
-    let time = format!("{:02}:{:02}", local.wHour, local.wMinute);
+    let local = crate::platform::epoch_to_local_datetime(epoch)?;
+    let time = format!("{:02}:{:02}", local.hour, local.minute);
     Some(LocalReset {
         full: format!(
             "{:04}-{:02}-{:02} {time}",
-            local.wYear, local.wMonth, local.wDay
+            local.year, local.month, local.day
         ),
         compact: if weekly {
-            format!("{:02}日 {time}", local.wDay)
+            format!("{:02}日 {time}", local.day)
         } else {
             time
         },
