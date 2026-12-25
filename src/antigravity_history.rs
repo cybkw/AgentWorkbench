@@ -1,10 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use awok_core::antigravity_transcript::{
+    TRUNCATED_MESSAGE_NOTICE, TRUNCATED_REPLY_NOTICE, TranscriptRow, extract_user_request,
+    is_safe_session_id, logs_relpath,
+};
+use awok_core::fs_util::{normalize_path_key, read_capped, read_tail_complete_lines};
 use serde::Deserialize;
 
 use crate::projects::{Message, prompt_title};
@@ -67,16 +72,12 @@ pub fn list_conversations(
         collect_from_history_index(&bytes, &targets, &subagent_ids, &mut candidates);
     }
 
-    let brain = agy_root.join("brain");
     let mut conversations = Vec::new();
     for candidate in candidates.into_values() {
         if !is_safe_session_id(&candidate.session_id) || !include(&candidate.session_id) {
             continue;
         }
-        let logs = brain
-            .join(&candidate.session_id)
-            .join(".system_generated")
-            .join("logs");
+        let logs = agy_root.join(logs_relpath(&candidate.session_id));
         let full = logs.join("transcript_full.jsonl");
         let compact = logs.join("transcript.jsonl");
         let transcript_path = if full.is_file() {
@@ -108,33 +109,6 @@ pub fn list_conversations(
     conversations
 }
 
-fn read_capped(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds size limit",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds size limit",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn is_safe_session_id(id: &str) -> bool {
-    if id.is_empty() {
-        return false;
-    }
-    let mut components = Path::new(id).components();
-    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
-}
-
 fn normalized_targets(project: &Path) -> HashSet<String> {
     let mut targets = HashSet::new();
     if let Some(key) = normalize_path_key(project) {
@@ -160,31 +134,6 @@ fn matches_project(candidate: &Path, targets: &HashSet<String>) -> bool {
         return targets.contains(&key);
     }
     false
-}
-
-fn normalize_path_key(path: &Path) -> Option<String> {
-    let text = path.to_str()?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let mut normalized = text.replace('/', "\\");
-    if let Some(rest) = normalized.strip_prefix(r"\\?\UNC\") {
-        normalized = format!(r"\\{rest}");
-    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
-        normalized = rest.to_owned();
-    }
-    while normalized.ends_with('\\') && !is_drive_root(&normalized) && normalized != r"\\" {
-        normalized.pop();
-    }
-    if cfg!(windows) {
-        normalized = normalized.to_lowercase();
-    }
-    Some(normalized)
-}
-
-fn is_drive_root(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
@@ -492,56 +441,8 @@ fn collect_from_history_index(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type")]
-enum TranscriptRow {
-    #[serde(rename = "USER_INPUT")]
-    User(TranscriptStep),
-    #[serde(rename = "PLANNER_RESPONSE")]
-    Planner(TranscriptStep),
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-struct TranscriptStep {
-    step_index: u64,
-    source: String,
-    status: String,
-    content: Option<String>,
-    #[serde(default)]
-    truncated_fields: Vec<String>,
-    tool_calls: Option<Vec<serde::de::IgnoredAny>>,
-}
-
-impl TranscriptStep {
-    fn content_is_truncated(&self) -> bool {
-        self.truncated_fields.iter().any(|field| field == "content")
-    }
-}
-
 pub fn read_transcript(path: &Path) -> io::Result<Vec<Message>> {
-    let mut file = File::open(path)?;
-    let metadata = file.metadata()?;
-    let size = metadata.len();
-    let offset = size.saturating_sub(TRANSCRIPT_LIMIT);
-    let mut boundary = *b"\n";
-    if offset != 0 {
-        file.seek(SeekFrom::Start(offset - 1))?;
-        file.read_exact(&mut boundary)?;
-    }
-    let mut bytes = vec![0; (size - offset) as usize];
-    file.read_exact(&mut bytes)?;
-    drop(file);
-
-    let slice = if boundary[0] == b'\n' {
-        &bytes[..]
-    } else {
-        bytes
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(&[][..], |end| &bytes[end + 1..])
-    };
+    let slice = read_tail_complete_lines(path, TRANSCRIPT_LIMIT)?;
 
     let mut messages = Vec::new();
     let mut last_seq = 0u64;
@@ -564,20 +465,17 @@ pub fn read_transcript(path: &Path) -> io::Result<Vec<Message>> {
                     continue;
                 }
                 if step.content_is_truncated() {
-                    text.push_str("\n\n[Antigravity 日志已截断此消息]");
+                    text.push_str("\n\n");
+                    text.push_str(TRUNCATED_MESSAGE_NOTICE);
                 }
                 ("user", text, step.step_index)
             }
-            TranscriptRow::Planner(step)
-                if step.source == "MODEL"
-                    && step.status == "DONE"
-                    && step.tool_calls.as_ref().is_none_or(Vec::is_empty) =>
-            {
+            TranscriptRow::Planner(step) if step.is_final_planner_reply() => {
                 let Some(content) = step.content.as_deref().filter(|s| !s.trim().is_empty()) else {
                     continue;
                 };
                 let text = if step.content_is_truncated() {
-                    format!("{content}\n\n[Antigravity 日志已截断此回复]")
+                    format!("{content}\n\n{TRUNCATED_REPLY_NOTICE}")
                 } else {
                     content.to_owned()
                 };
@@ -604,41 +502,6 @@ pub fn read_transcript(path: &Path) -> io::Result<Vec<Message>> {
         messages.drain(..messages.len() - MESSAGE_LIMIT);
     }
     Ok(messages)
-}
-
-fn extract_user_request(content: &str) -> String {
-    let mut blocks = Vec::new();
-    let mut rest = content;
-    while let Some(start) = rest.find("<USER_REQUEST>") {
-        let mut after = &rest[start + "<USER_REQUEST>".len()..];
-        if let Some(stripped) = after.strip_prefix("\r\n") {
-            after = stripped;
-        } else if let Some(stripped) = after.strip_prefix('\n') {
-            after = stripped;
-        }
-        let Some(end) = after.find("</USER_REQUEST>") else {
-            let trimmed = after.trim();
-            if !trimmed.is_empty() {
-                blocks.push(trimmed);
-            }
-            break;
-        };
-        let mut block = &after[..end];
-        if let Some(stripped) = block.strip_suffix("\r\n") {
-            block = stripped;
-        } else if let Some(stripped) = block.strip_suffix('\n') {
-            block = stripped;
-        }
-        if !block.trim().is_empty() {
-            blocks.push(block);
-        }
-        rest = &after[end + "</USER_REQUEST>".len()..];
-    }
-    if blocks.is_empty() {
-        content.to_owned()
-    } else {
-        blocks.join("\n\n")
-    }
 }
 
 #[cfg(test)]

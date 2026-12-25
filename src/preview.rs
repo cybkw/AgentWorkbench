@@ -1,5 +1,5 @@
 //! Read-only, on-demand preview of the current Git worktree, never inferred authorship.
-use crate::handover::git_output;
+use crate::git_cli::{git_output, git_root};
 use rune::{Image, ImageCache, Latest};
 use std::{
     io::Read,
@@ -106,13 +106,6 @@ impl Preview {
 }
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
-}
-pub(crate) fn git_root(cwd: &Path) -> Option<PathBuf> {
-    let root = PathBuf::from(
-        git_output(cwd, &["rev-parse", "--show-toplevel"], deadline())?
-            .trim_end_matches(['\r', '\n']),
-    );
-    root.is_absolute().then_some(root)
 }
 fn list(cwd: &Path) -> Option<Content> {
     changes(git_root(cwd)?)

@@ -195,27 +195,27 @@ pub fn detect_installed_agents() -> Vec<Agent> {
 }
 
 fn detect_installed_agents_in_path(path: Option<&OsStr>) -> Vec<Agent> {
-    let Some(path) = path else {
-        return Vec::new();
-    };
-    let dirs = env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .collect::<Vec<_>>();
     Agent::ALL
         .into_iter()
-        .filter(|&agent| {
-            agent_command_candidates(agent)
-                .iter()
-                .any(|cmd| find_application_in_dirs(cmd, &dirs))
-        })
+        .filter(|&agent| find_application_on_path(path, agent_command_candidates(agent)).is_some())
         .collect()
 }
 
-fn find_application_in_dirs(command: &str, dirs: &[PathBuf]) -> bool {
-    dirs.iter().any(|dir| {
-        [".exe", ".cmd", ".bat", ".com"]
-            .iter()
-            .any(|ext| dir.join(format!("{command}{ext}")).is_file())
+pub(crate) fn find_application_on_path(
+    path: Option<&OsStr>,
+    candidates: &[&str],
+) -> Option<PathBuf> {
+    let path = path?;
+    let dirs = env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .collect::<Vec<_>>();
+    candidates.iter().find_map(|command| {
+        dirs.iter().find_map(|dir| {
+            [".exe", ".cmd", ".bat", ".com"]
+                .into_iter()
+                .map(|ext| dir.join(format!("{command}{ext}")))
+                .find(|program| program.is_file())
+        })
     })
 }
 
@@ -395,7 +395,7 @@ pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
             let program = program
                 .to_str()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Codex 程序路径无效"))?;
-            let literal = powershell_single_quote_escape(program);
+            let literal = awok_core::win_quote::powershell_single_quote_escape(program);
             writeln!(
                 script,
                 "\n& '{literal}' '{option}' '{id}' {permission_flag}"
@@ -435,19 +435,6 @@ pub fn powershell_for_agent(agent: Agent, codex_home: Option<PathBuf>) -> io::Re
         CodexHome::Inherit
     };
     powershell_launch(&script, codex_env)
-}
-
-fn powershell_single_quote_escape(text: &str) -> String {
-    // PowerShell's lexer treats ASCII ' as well as Unicode curly single quotes
-    // (U+2018..=U+201B) as single-quote string delimiters; double-escape all five.
-    let mut escaped = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            escaped.push(ch);
-        }
-        escaped.push(ch);
-    }
-    escaped
 }
 
 fn powershell_launch(script: &str, codex_home: CodexHome) -> io::Result<Launch> {
@@ -576,7 +563,9 @@ mod tests {
             "& 'F:\\Agent\u{2019}\u{2019}s CLI\\codex.cmd' 'fork' '{ID}' --dangerously-bypass-approvals-and-sandbox\n"
         )));
         assert_eq!(
-            powershell_single_quote_escape("a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f"),
+            awok_core::win_quote::powershell_single_quote_escape(
+                "a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}f",
+            ),
             "a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f"
         );
     }
@@ -714,6 +703,47 @@ mod tests {
         assert_eq!(custom.tag, "Codex-Work");
         assert_eq!(custom.badge, "C");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_application_on_path_prefers_cmd_over_bat_and_preserves_dotted_names() {
+        let root = std::env::temp_dir().join(format!(
+            "awok-find-app-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let dir_b = root.join("b");
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let bat = root.join("codex.bat");
+        let cmd = root.join("codex.cmd");
+        let exe_later_dir = dir_b.join("codex.exe");
+        let secondary = root.join("antigravity-cli.exe");
+        let primary_later_dir = dir_b.join("agy.cmd");
+        let dotted = root.join("my.tool.cmd");
+        std::fs::write(&bat, "").unwrap();
+        std::fs::write(&cmd, "").unwrap();
+        std::fs::write(&exe_later_dir, "").unwrap();
+        std::fs::write(&secondary, "").unwrap();
+        std::fs::write(&primary_later_dir, "").unwrap();
+        std::fs::write(&dotted, "").unwrap();
+
+        let path = env::join_paths([Path::new("relative-ignored"), &root, &dir_b]).unwrap();
+        // Earlier PATH directory wins over later directory even if later has .exe; within a dir .cmd beats .bat.
+        assert_eq!(find_application_on_path(Some(&path), &["codex"]), Some(cmd));
+        // Primary candidate beats secondary candidate across PATH directories.
+        assert_eq!(
+            find_application_on_path(Some(&path), &["agy", "antigravity-cli"]),
+            Some(primary_later_dir)
+        );
+        assert_eq!(
+            find_application_on_path(Some(&path), &["my.tool"]),
+            Some(dotted)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

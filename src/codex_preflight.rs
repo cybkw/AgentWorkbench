@@ -1,27 +1,19 @@
 use std::env;
-use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::mem::size_of;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::ptr::null;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
-};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::agent_status::Agent;
 use crate::conpty::CodexHome;
-use crate::launch::agent_command_candidates;
+use crate::launch::{agent_command_candidates, find_application_on_path};
+use crate::platform::{assign_process_to_job, create_kill_on_close_job};
 
 const TIMEOUT: Duration = Duration::from_secs(12);
 const OUTPUT_LIMIT: u64 = 2 * 1024 * 1024;
@@ -60,18 +52,20 @@ pub fn check_session(profile: &Path, cwd: &Path, id: &str) -> io::Result<PathBuf
         ));
     }
 
-    let codex = find_program(
+    let codex = find_application_on_path(
         env::var_os("PATH").as_deref(),
         agent_command_candidates(Agent::Codex),
     )
     .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "在 PATH 中找不到 Codex CLI"))?;
     run_cli(
+        "Codex 会话检查",
         &codex,
         BOOTSTRAP,
         &CodexHome::Custom(profile.to_owned()),
         cwd,
         |input, lines, deadline| {
             let response = request(
+                "Codex 会话检查",
                 input,
                 lines,
                 deadline,
@@ -89,26 +83,35 @@ pub fn check_session(profile: &Path, cwd: &Path, id: &str) -> io::Result<PathBuf
 
 pub fn read_rate_limits(home: &CodexHome, cwd: &Path) -> io::Result<Value> {
     let program = resolve_program(Agent::Codex)?;
-    run_cli(&program, BOOTSTRAP, home, cwd, |input, lines, deadline| {
-        request(
-            input,
-            lines,
-            deadline,
-            json!({"id": 2, "method": "account/rateLimits/read"}),
-        )
-    })
+    run_cli(
+        "Codex 额度查询",
+        &program,
+        BOOTSTRAP,
+        home,
+        cwd,
+        |input, lines, deadline| {
+            request(
+                "Codex 额度查询",
+                input,
+                lines,
+                deadline,
+                json!({"id": 2, "method": "account/rateLimits/read"}),
+            )
+        },
+    )
 }
 
 pub fn read_antigravity_usage(cwd: &Path) -> io::Result<Value> {
     let program = resolve_program(Agent::Antigravity)?;
     run_cli(
+        "Antigravity 额度查询",
         &program,
         USAGE_BOOTSTRAP,
         &CodexHome::Inherit,
         cwd,
         |_input, lines, deadline| {
             loop {
-                let line = receive(lines, deadline)?;
+                let line = receive("Antigravity 额度查询", lines, deadline)?;
                 if let Ok(response) = serde_json::from_slice::<Value>(&line)
                     && response.pointer("/command/name").and_then(Value::as_str) == Some("usage")
                 {
@@ -120,6 +123,7 @@ pub fn read_antigravity_usage(cwd: &Path) -> io::Result<Value> {
 }
 
 fn run_cli<T>(
+    probe: &'static str,
     program: &Path,
     bootstrap: &'static str,
     home: &CodexHome,
@@ -131,7 +135,8 @@ fn run_cli<T>(
         .filter(|root| root.is_absolute())
         .map(|root| root.join("System32").join("cmd.exe"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 Windows 命令解释器"))?;
-    let job = create_job()?;
+    let job =
+        create_kill_on_close_job().map_err(|_| io::Error::other(format!("无法创建{probe}作业")))?;
     let mut command = Command::new(cmd);
     command
         .args(["/D", "/Q", "/V:OFF", "/C"])
@@ -152,16 +157,15 @@ fn run_cli<T>(
     }
     let mut child = command
         .spawn()
-        .map_err(|error| io::Error::new(error.kind(), "无法启动 Codex 会话检查"))?;
-    // SAFETY: Both handles are owned and live. The child cannot pass the stdin gate yet.
-    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+        .map_err(|error| io::Error::new(error.kind(), format!("无法启动{probe}")))?;
+    if assign_process_to_job(&job, &child).is_err() {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(io::Error::other("无法隔离 Codex 会话检查进程"));
+        return Err(io::Error::other(format!("无法隔离{probe}进程")));
     }
 
-    let result = run_child(&mut child, request);
-    // Closing the job ends the wrapper, Codex, and any descendants. This also
+    let result = run_child(probe, &mut child, request);
+    // Closing the job ends the wrapper, target CLI, and any descendants. This also
     // unblocks the pipe reader on timeout without waiting on a child process.
     drop(job);
     let _ = child.wait();
@@ -169,66 +173,33 @@ fn run_cli<T>(
 }
 
 fn resolve_program(agent: Agent) -> io::Result<PathBuf> {
-    find_program(
+    find_application_on_path(
         env::var_os("PATH").as_deref(),
         agent_command_candidates(agent),
     )
     .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 Agent CLI"))
 }
 
-fn find_program(path: Option<&OsStr>, names: &[&str]) -> Option<PathBuf> {
-    let path = path?;
-    names.iter().find_map(|name| {
-        env::split_paths(path)
-            .filter(|dir| dir.is_absolute())
-            .flat_map(|dir| {
-                ["exe", "bat", "cmd", "com"].map(|ext| dir.join(name).with_extension(ext))
-            })
-            .find(|program| program.is_file())
-    })
-}
-
-fn create_job() -> io::Result<OwnedHandle> {
-    // SAFETY: An unnamed job with default security needs no input pointers.
-    let handle = unsafe { CreateJobObjectW(null(), null()) };
-    if handle.is_null() {
-        return Err(io::Error::other("无法创建 Codex 会话检查作业"));
-    }
-    // SAFETY: CreateJobObjectW returned a fresh handle owned by this job.
-    let job = unsafe { OwnedHandle::from_raw_handle(handle) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: The buffer is initialized, correctly sized, and alive for the call.
-    if unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::other("无法配置 Codex 会话检查作业"));
-    }
-    Ok(job)
-}
-
 fn run_child<T>(
+    probe: &'static str,
     child: &mut Child,
     query: impl FnOnce(std::process::ChildStdin, &Receiver<Vec<u8>>, Instant) -> io::Result<T>,
 ) -> io::Result<T> {
     let deadline = Instant::now() + TIMEOUT;
-    let mut input = child.stdin.take().ok_or_else(probe_pipe_error)?;
-    let output = child.stdout.take().ok_or_else(probe_pipe_error)?;
-    let lines = output_lines(output)?;
-    start(&mut input, &lines, deadline)?;
+    let mut input = child.stdin.take().ok_or_else(|| probe_pipe_error(probe))?;
+    let output = child.stdout.take().ok_or_else(|| probe_pipe_error(probe))?;
+    let lines = output_lines(probe, output)?;
+    start(probe, &mut input, &lines, deadline)?;
     query(input, &lines, deadline)
 }
 
-fn output_lines(output: impl Read + Send + 'static) -> io::Result<Receiver<Vec<u8>>> {
+fn output_lines(
+    probe: &'static str,
+    output: impl Read + Send + 'static,
+) -> io::Result<Receiver<Vec<u8>>> {
     let (sender, lines) = mpsc::sync_channel(8);
     thread::Builder::new()
-        .name("workbench-codex-probe-output".into())
+        .name("workbench-cli-probe-output".into())
         .spawn(move || {
             let mut reader = BufReader::new(output.take(OUTPUT_LIMIT));
             loop {
@@ -243,17 +214,22 @@ fn output_lines(output: impl Read + Send + 'static) -> io::Result<Receiver<Vec<u
                 }
             }
         })
-        .map_err(|_| io::Error::other("无法读取 Codex 会话检查结果"))?;
+        .map_err(|_| io::Error::other(format!("无法读取{probe}结果")))?;
     Ok(lines)
 }
 
-fn start(input: &mut impl Write, lines: &Receiver<Vec<u8>>, deadline: Instant) -> io::Result<()> {
+fn start(
+    probe: &'static str,
+    input: &mut impl Write,
+    lines: &Receiver<Vec<u8>>,
+    deadline: Instant,
+) -> io::Result<()> {
     input
         .write_all(b"start\r\n")
         .and_then(|()| input.flush())
-        .map_err(|_| probe_pipe_error())?;
+        .map_err(|_| probe_pipe_error(probe))?;
     loop {
-        let line = receive(lines, deadline)?;
+        let line = receive(probe, lines, deadline)?;
         if std::str::from_utf8(&line).is_ok_and(|line| line.trim() == READY) {
             return Ok(());
         }
@@ -261,51 +237,62 @@ fn start(input: &mut impl Write, lines: &Receiver<Vec<u8>>, deadline: Instant) -
 }
 
 fn request(
+    probe: &'static str,
     mut input: impl Write,
     lines: &Receiver<Vec<u8>>,
     deadline: Instant,
     query: Value,
 ) -> io::Result<Value> {
     send(
+        probe,
         &mut input,
         &json!({
             "id": 1,
             "method": "initialize",
-            "params": {"clientInfo": {"name": awok::APP_NAME, "version": env!("CARGO_PKG_VERSION")}}
+            "params": {"clientInfo": {"name": awok_core::APP_NAME, "version": env!("CARGO_PKG_VERSION")}}
         }),
     )?;
-    if reply(lines, deadline, 1)?.get("result").is_none() {
-        return Err(io::Error::other("Codex 无法初始化会话检查"));
+    if reply(probe, lines, deadline, 1)?.get("result").is_none() {
+        return Err(io::Error::other(format!("无法初始化{probe}")));
     }
-    send(&mut input, &json!({"method": "initialized"}))?;
-    send(&mut input, &query)?;
-    reply(lines, deadline, 2)
+    send(probe, &mut input, &json!({"method": "initialized"}))?;
+    send(probe, &mut input, &query)?;
+    reply(probe, lines, deadline, 2)
 }
 
-fn send(input: &mut impl Write, request: &Value) -> io::Result<()> {
-    serde_json::to_writer(&mut *input, request).map_err(|_| probe_pipe_error())?;
+fn send(probe: &'static str, input: &mut impl Write, request: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *input, request).map_err(|_| probe_pipe_error(probe))?;
     input
         .write_all(b"\n")
         .and_then(|()| input.flush())
-        .map_err(|_| probe_pipe_error())
+        .map_err(|_| probe_pipe_error(probe))
 }
 
-fn receive(lines: &Receiver<Vec<u8>>, deadline: Instant) -> io::Result<Vec<u8>> {
+fn receive(
+    probe: &'static str,
+    lines: &Receiver<Vec<u8>>,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
     let time_left = deadline
         .checked_duration_since(Instant::now())
-        .ok_or_else(timeout_error)?;
+        .ok_or_else(|| timeout_error(probe))?;
     lines.recv_timeout(time_left).map_err(|error| match error {
-        RecvTimeoutError::Timeout => timeout_error(),
+        RecvTimeoutError::Timeout => timeout_error(probe),
         RecvTimeoutError::Disconnected => io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "Codex 未返回有效的会话检查结果",
+            format!("{probe}未返回有效结果"),
         ),
     })
 }
 
-fn reply(lines: &Receiver<Vec<u8>>, deadline: Instant, id: u64) -> io::Result<Value> {
+fn reply(
+    probe: &'static str,
+    lines: &Receiver<Vec<u8>>,
+    deadline: Instant,
+    id: u64,
+) -> io::Result<Value> {
     loop {
-        let line = receive(lines, deadline)?;
+        let line = receive(probe, lines, deadline)?;
         if let Ok(response) = serde_json::from_slice::<Value>(&line)
             && response.get("id").and_then(Value::as_u64) == Some(id)
         {
@@ -334,12 +321,12 @@ fn verify_thread(response: &Value, id: &str) -> io::Result<()> {
     ))
 }
 
-fn timeout_error() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "等待 Codex 会话检查超时")
+fn timeout_error(probe: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("等待{probe}超时"))
 }
 
-fn probe_pipe_error() -> io::Error {
-    io::Error::new(io::ErrorKind::BrokenPipe, "无法与 Codex 会话检查进程通信")
+fn probe_pipe_error(probe: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, format!("无法与{probe}进程通信"))
 }
 
 #[cfg(test)]
@@ -359,8 +346,9 @@ mod tests {
             .unwrap();
         let mut input = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(1);
-        start(&mut input, &lines, deadline).unwrap();
+        start("Codex 会话检查", &mut input, &lines, deadline).unwrap();
         let response = request(
+            "Codex 会话检查",
             &mut input,
             &lines,
             deadline,

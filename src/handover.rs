@@ -1,20 +1,16 @@
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
-use std::io::{self, Read, Write};
-use std::os::windows::process::CommandExt;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rune::TextEdit;
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::agent_status::Agent;
+use crate::git_cli::git_output;
 use crate::launch::AgentAccount;
 use crate::{antigravity_history, projects};
 
@@ -475,7 +471,6 @@ pub fn validate_summary(raw: &str) -> Result<String, &'static str> {
 }
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
-const GIT_OUTPUT_LIMIT: u64 = 256 * 1024;
 
 fn collect_git_snapshot(cwd: &Path, workflow: SessionWorkflow) -> Option<String> {
     let deadline = Instant::now() + GIT_TIMEOUT;
@@ -517,68 +512,6 @@ fn collect_git_snapshot(cwd: &Path, workflow: SessionWorkflow) -> Option<String>
         }
     }
     Some(snapshot)
-}
-
-pub(crate) fn git_output(cwd: &Path, args: &[&str], deadline: Instant) -> Option<String> {
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let mut child = Command::new("git.exe")
-        .current_dir(cwd)
-        .args([
-            "--no-pager",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.quotepath=false",
-        ])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take().expect("Git stdout is piped");
-    let (sender, reader) = mpsc::channel();
-    let reader_started = thread::Builder::new()
-        .name("workbench-handover-git-output".into())
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            let result = (&mut stdout)
-                .take(GIT_OUTPUT_LIMIT)
-                .read_to_end(&mut bytes)
-                .and_then(|_| io::copy(&mut stdout, &mut io::sink()))
-                .map(|_| bytes);
-            let _ = sender.send(result);
-        });
-    if reader_started.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return None,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let bytes = reader
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()?
-        .ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl SessionDocumentRequest {

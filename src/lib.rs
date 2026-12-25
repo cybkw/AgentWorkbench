@@ -1,4 +1,3 @@
-pub mod project_context;
-pub mod prompt_trail;
-
-pub const APP_NAME: &str = "AWok";
+pub use awok_core::{
+    APP_NAME, antigravity_transcript, fs_util, project_context, prompt_trail, win_quote,
+};

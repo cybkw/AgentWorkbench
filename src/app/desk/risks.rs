@@ -85,7 +85,7 @@ impl Risks {
                 for (id, dir) in group {
                     if let Some(root) = dirs
                         .entry(dir.clone())
-                        .or_insert_with(|| preview::git_root(&dir))
+                        .or_insert_with(|| crate::git_cli::git_root(&dir))
                     {
                         roots.entry(root.clone()).or_default().push(id);
                     }

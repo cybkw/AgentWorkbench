@@ -2,69 +2,16 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::antigravity_transcript::{
+    TRUNCATED_REPLY_NOTICE, TranscriptRow, TranscriptStep as Step, cli_logs_suffix,
+    is_safe_session_id,
+};
 
 use super::journal;
 
 const TRANSCRIPT_BLOCK_SIZE: u64 = 64 * 1024;
-
-#[derive(Deserialize)]
-#[serde(tag = "type")]
-enum TranscriptRow {
-    #[serde(rename = "USER_INPUT")]
-    User(Step),
-    #[serde(rename = "PLANNER_RESPONSE")]
-    Planner(Step),
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-struct Step {
-    step_index: u64,
-    created_at: String,
-    source: String,
-    status: String,
-    content: Option<String>,
-    #[serde(default)]
-    truncated_fields: Vec<String>,
-    tool_calls: Option<Vec<serde::de::IgnoredAny>>,
-}
-
-impl Step {
-    fn id(&self) -> String {
-        format!("{}:{}", self.step_index, self.created_at)
-    }
-
-    fn content_is_truncated(&self) -> bool {
-        self.truncated_fields.iter().any(|field| field == "content")
-    }
-
-    fn matches_prompt(&self, prompt: &str) -> bool {
-        if self.status != "DONE" {
-            return false;
-        }
-        self.content.as_deref().is_some_and(|content| {
-            // The native transcript can wrap the raw prompt and add metadata.
-            if let Some(request) = content
-                .strip_prefix("<USER_REQUEST>\r\n")
-                .or_else(|| content.strip_prefix("<USER_REQUEST>\n"))
-            {
-                return request.strip_prefix(prompt).is_some_and(|suffix| {
-                    suffix.starts_with("\n</USER_REQUEST>")
-                        || suffix.starts_with("\r\n</USER_REQUEST>")
-                }) || (self.content_is_truncated()
-                    && !request.is_empty()
-                    && prompt.starts_with(request));
-            }
-            content == prompt
-                || (self.content_is_truncated()
-                    && !content.is_empty()
-                    && prompt.starts_with(content))
-        })
-    }
-}
 
 pub(super) fn capture(
     root: &Path,
@@ -94,16 +41,9 @@ pub(super) fn capture(
     let Some(dir) = path.parent() else {
         return Ok(None);
     };
-    let expected = Path::new("antigravity-cli")
-        .join("brain")
-        .join(session)
-        .join(".system_generated")
-        .join("logs");
+    let expected = cli_logs_suffix(session);
     if !path.is_absolute()
-        || Path::new(session)
-            .file_name()
-            .and_then(|name| name.to_str())
-            != Some(session)
+        || !is_safe_session_id(session)
         || !dir.ends_with(expected)
         || !matches!(
             path.file_name().and_then(|name| name.to_str()),
@@ -119,7 +59,7 @@ pub(super) fn capture(
         return Ok(None);
     };
 
-    let turn = user.id();
+    let turn = user.turn_id();
     crate::prompt_trail::publish("agy", session, &turn, prompt, false);
     let captured = journal::capture(
         root,
@@ -141,9 +81,7 @@ pub(super) fn capture(
     {
         return Ok(captured);
     }
-    let Some(assistant) = assistant
-        .filter(|step| step.status == "DONE" && step.tool_calls.as_ref().is_none_or(Vec::is_empty))
-    else {
+    let Some(assistant) = assistant.filter(|step| step.is_final_planner_reply()) else {
         return Ok(captured);
     };
     let Some(text) = assistant
@@ -154,7 +92,7 @@ pub(super) fn capture(
         return Ok(captured);
     };
     let text = if assistant.content_is_truncated() {
-        format!("{text}\n\n[Antigravity 日志已截断此回复]")
+        format!("{text}\n\n{TRUNCATED_REPLY_NOTICE}")
     } else {
         text.to_owned()
     };
@@ -166,7 +104,7 @@ pub(super) fn capture(
             "session_id": session,
             "cwd": cwd,
             "turn_id": turn,
-            "message_id": assistant.id(),
+            "message_id": assistant.turn_id(),
             "last_assistant_message": text,
         }),
     )?;

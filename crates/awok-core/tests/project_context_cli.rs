@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use awok::prompt_trail::{ENDPOINT_ENV, Endpoint, Inbox};
+use awok_core::prompt_trail::{ENDPOINT_ENV, Endpoint, Inbox};
 use serde_json::{Value, json};
 
 struct TestDir(PathBuf);

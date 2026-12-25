@@ -408,7 +408,7 @@ fn find_reparse_tag(path: &Path) -> Result<Option<u32>, ()> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
 
-    let mut wide = super::config_file::extended_length_path(path).map_err(|_| ())?;
+    let mut wide = crate::fs_util::extended_length_path(path).map_err(|_| ())?;
     // FindFirstFileW rejects trailing separators on non-root directory paths.
     if wide.last() == Some(&0) {
         wide.pop();
@@ -615,43 +615,7 @@ fn posix_quote(argument: &str) -> String {
     format!("'{}'", argument.replace('\'', "'\"'\"'"))
 }
 
-fn powershell_quote(argument: &str) -> String {
-    // PowerShell's lexer treats ASCII ' as well as Unicode curly single quotes
-    // (U+2018..=U+201B) as single-quote string delimiters; double-escape all five.
-    let mut quoted = String::with_capacity(argument.len() + 2);
-    quoted.push('\'');
-    for ch in argument.chars() {
-        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            quoted.push(ch);
-        }
-        quoted.push(ch);
-    }
-    quoted.push('\'');
-    quoted
-}
-
-/// Quote for a Win32 process argv, not for a shell. Always quoting also handles
-/// an empty argument and doubles trailing backslashes before the closing quote.
-fn windows_quote(argument: &str) -> String {
-    let mut quoted = String::from("\"");
-    let mut slashes = 0;
-    for character in argument.chars() {
-        if character == '\\' {
-            slashes += 1;
-        } else {
-            if character == '"' {
-                quoted.extend(std::iter::repeat_n('\\', slashes * 2 + 1));
-            } else {
-                quoted.extend(std::iter::repeat_n('\\', slashes));
-            }
-            slashes = 0;
-            quoted.push(character);
-        }
-    }
-    quoted.extend(std::iter::repeat_n('\\', slashes * 2));
-    quoted.push('"');
-    quoted
-}
+use crate::win_quote::{powershell_quote, windows_argv_quote as windows_quote};
 
 fn windows_command(executable: &str, args: &[&str]) -> String {
     let arguments = args

@@ -1,63 +1,15 @@
 use super::*;
 use crate::{
-    projects::{lock_for_edit, read_optional, write_atomic},
+    platform::dpapi_protect as protect,
     work::{Item, Outcome},
 };
+use awok_core::fs_util::{lock_for_edit, read_optional, write_atomic};
 use std::{
     fs::File,
     thread::{self, JoinHandle},
 };
 
 const LIMIT: u64 = 32 * 1024 * 1024;
-
-// DPAPI keeps replies and queued prompts out of plaintext files, including staged files.
-fn protect(bytes: &[u8], seal: bool) -> io::Result<Vec<u8>> {
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::Cryptography::{
-            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-        },
-    };
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len().try_into().map_err(io::Error::other)?,
-        pbData: bytes.as_ptr().cast_mut(),
-    };
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: DPAPI reads input for this call only and returns a LocalAlloc buffer.
-    unsafe {
-        let ok = if seal {
-            CryptProtectData(
-                &input,
-                null(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        } else {
-            CryptUnprotectData(
-                &input,
-                null_mut(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if out.pbData.is_null() {
-            return Err(io::Error::other("空工作现场"));
-        }
-        let data = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        LocalFree(out.pbData.cast());
-        Ok(data)
-    }
-}
 
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
 struct Layout {
