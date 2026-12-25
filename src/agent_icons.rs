@@ -25,7 +25,7 @@ impl AgentIcons {
     }
 
     pub fn workbench(&self) -> El {
-        el().size(26.0, 26.0)
+        el().size(20.0, 20.0)
             .pixels_fit(self.workbench.pixels(), SurfaceFit::Fit)
             .a11y_hidden()
     }

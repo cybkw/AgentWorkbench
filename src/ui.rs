@@ -51,20 +51,27 @@ const CONFIRM_FILL: u32 = 0x221b14;
 const CONFIRM_LINE: u32 = 0x6f5133;
 const ACCOUNT_TONE: u32 = 0xd2a8e8;
 const ACCOUNT_BG: u32 = 0x261d2e;
+const QUOTA_HEALTHY: u32 = 0xe2e8f0;
+const QUOTA_LABEL: u32 = 0x7d8594;
+const QUOTA_RESET_TEXT: u32 = 0x848b99;
+const QUOTA_RESET_ICON_TONE: u32 = 0x6e7585;
 const MODAL_BG: u32 = 0x13151b;
 const MESSAGE_PAGE: usize = 20;
 const MESSAGE_PREVIEW_BYTES: usize = 2 * 1024;
 const MESSAGE_DETAIL_BYTES: usize = 8 * 1024;
 pub const TITLEBAR_HEIGHT: f32 = 42.0;
-const TITLEBAR_TEXT_WEIGHT: f32 = 400.0;
-const TERMINAL_TAB_WIDTH: f32 = 90.0;
-const HISTORY_TAB_WIDTH: f32 = 112.0;
+// Optical baseline shifts compensate Rune's descender-inclusive line box on single-line topbar
+// text without descenders (CJK, digits, symbols), calibrated against rendered pixels.
+const TOPBAR_TEXT_OPTICAL_Y_SM: f32 = 1.0;
+const TOPBAR_TEXT_OPTICAL_Y_MD: f32 = 0.75;
+const TERMINAL_TAB_WIDTH: f32 = 76.0;
+const HISTORY_TAB_WIDTH: f32 = 104.0;
 const SECTION_SWITCH_GAP: f32 = 2.0;
-const SECTION_SWITCH_PAD: f32 = 3.0;
+const SECTION_SWITCH_PAD: f32 = 2.0;
 const SECTION_SWITCH_WIDTH: f32 =
     TERMINAL_TAB_WIDTH + HISTORY_TAB_WIDTH + SECTION_SWITCH_GAP + 2.0 * SECTION_SWITCH_PAD;
-const TOPBAR_PULSE_PERIOD_SECS: f64 = 2.8;
-const TOPBAR_PULSE_LENGTH: f32 = 56.0;
+const TOPBAR_PULSE_PERIOD_SECS: f64 = 3.2;
+const TOPBAR_PULSE_LENGTH: f32 = 108.0;
 const SIDEBAR_MIN_WIDTH: f32 = 236.0;
 const SIDEBAR_MAX_WIDTH: f32 = 600.0;
 const SIDEBAR_RAIL_WIDTH: f32 = 58.0;
@@ -112,7 +119,19 @@ const LAUNCHER_LEAVE_DELAY: Duration = Duration::from_millis(120);
 static QUOTA_RESET_ICON: Icon = Icon {
     name: "quota-reset",
     view: 24.0,
-    body: r#"<path d="M3 4v6h6 M3.5 10a8.8 8.8 0 1 1 0 5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    body: r#"<path d="M4 5v5h5 M4.6 10a7.8 7.8 0 1 1 0.6 5.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static TERMINAL_TAB_ICON: Icon = Icon {
+    name: "terminal-tab",
+    view: 16.0,
+    body: r#"<path d="M3.2 4.6 L6.8 8 L3.2 11.4 M8.6 11.4 H13" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+static CHECK_ICON: Icon = Icon {
+    name: "check-action",
+    view: 20.0,
+    body: r#"<path d="M4.5 10.5 L8.2 14.2 L15.5 6.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 static SETTINGS: Icon = Icon {
@@ -202,7 +221,7 @@ static LOCATE_ICON: Icon = Icon {
 static MESSAGES_ICON: Icon = Icon {
     name: "history-messages",
     view: 20.0,
-    body: r#"<path d="M2 4Q2 2 4 2H11Q13 2 13 4V9Q13 11 11 11H6L2 14Z M16 7Q18 7 18 9V18L14 15H9Q7 15 7 13" stroke="currentColor" fill="none" stroke-linejoin="round" stroke-width="1.5"/>"#,
+    body: r#"<path d="M2.5 4.5Q2.5 2.75 4.25 2.75H11.25Q13 2.75 13 4.5V9.25Q13 11 11.25 11H6.25L2.5 13.75Z M15.75 7.25Q17.5 7.25 17.5 9V17.25L13.75 14.5H9.25Q7.5 14.5 7.5 12.75" stroke="currentColor" fill="none" stroke-linejoin="round" stroke-width="1.55"/>"#,
 };
 
 static TRAIL_ICON: Icon = Icon {
@@ -559,40 +578,36 @@ fn topbar(
     let has_quota = quota.is_some();
     let project_title_max = if has_quota {
         match available as u32 {
-            0..=849 => 58.,
-            850..=1149 => 120.,
-            1150..=1400 => 168.,
-            _ => 200.,
+            0..=849 => 64.,
+            850..=1149 => 126.,
+            1150..=1400 => 176.,
+            _ => 210.,
         }
     } else if current.is_some() && state.window_width < 1040.0 {
         170.0
     } else {
         300.0
     };
+    let path_copied = state.topbar_path_copied();
     let left = match project_info {
         Some((name, directory)) => {
-            let title = if has_quota && available < 1150. {
-                name
-            } else {
-                format!("{APP_NAME} / {name}")
-            };
             let copy_dir = directory.clone();
             row()
                 .min_w(0.0)
-                .gap(9.0)
+                .gap(8.0)
                 .center_y()
                 .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
                 .child(
-                    row().max_w(project_title_max).child(
-                        label(title.clone(), 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)
+                    row().max_w(project_title_max).center_y().child(
+                        label(name.clone(), 13.0, 560.0, FOREGROUND)
                             .truncate()
-                            .help_when_truncated(title),
+                            .help_when_truncated(name),
                     ),
                 )
                 .child(
                     el().w(1.0)
-                        .h(13.0)
-                        .fill(color_alpha(0xffffff, 0.11))
+                        .h(12.0)
+                        .fill(color_alpha(0xffffff, 0.09))
                         .a11y_hidden(),
                 )
                 .child(
@@ -600,31 +615,61 @@ fn topbar(
                         .key("topbar-path")
                         .role("button")
                         .label("复制当前工作目录")
-                        .help("点击复制当前工作目录")
                         .focusable(true)
                         .cursor(Cursor::Pointer)
                         .shrink()
                         .h(24.0)
-                        .px(6.0)
+                        .px(7.0)
                         .center_y()
-                        .radius(5.0)
-                        .hover(color_alpha(0xffffff, 0.04))
-                        .gap(6.0)
-                        .children(
-                            (available >= if has_quota { 1170. } else { 1010. })
-                                .then(|| path_label(directory.clone()).shrink()),
+                        .radius(6.0)
+                        .fill(if path_copied {
+                            color_alpha(COMPLETE, 0.08)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .border(
+                            1.0,
+                            if path_copied {
+                                color_alpha(COMPLETE, 0.26)
+                            } else {
+                                Color::TRANSPARENT
+                            },
                         )
-                        .child(icon(&COPY_ICON, 13.0).color(color(MUTED)).a11y_hidden())
-                        .help(format!("复制工作目录 · {directory}"))
-                        .on_press_tx(move |_: &mut State, tx| tx.copy(copy_dir.clone())),
+                        .hover(if path_copied {
+                            color_alpha(COMPLETE, 0.10)
+                        } else {
+                            color_alpha(0xffffff, 0.04)
+                        })
+                        .gap(5.0)
+                        .children(
+                            (available >= if has_quota { 1120. } else { 1010. }).then(|| {
+                                path_label(directory.clone())
+                                    .color(color(if path_copied { COMPLETE } else { PATH_TONE }))
+                                    .shrink()
+                            }),
+                        )
+                        .child(
+                            icon(if path_copied { &CHECK_ICON } else { &COPY_ICON }, 12.5)
+                                .color(color(if path_copied { COMPLETE } else { SUBTLE }))
+                                .a11y_hidden(),
+                        )
+                        .help(if path_copied {
+                            format!("已复制工作目录 · {directory}")
+                        } else {
+                            format!("复制工作目录 · {directory}")
+                        })
+                        .on_press_tx(move |state: &mut State, tx| {
+                            tx.copy(copy_dir.clone());
+                            state.mark_topbar_path_copied(tx);
+                        }),
                 )
         }
         None => row()
             .min_w(0.0)
-            .gap(9.0)
+            .gap(8.0)
             .center_y()
             .children(state.agent_icons.as_ref().map(|icons| icons.workbench()))
-            .child(label(APP_NAME, 13.5, TITLEBAR_TEXT_WEIGHT, FOREGROUND)),
+            .child(label(APP_NAME, 13.0, 560.0, FOREGROUND)),
     };
     let mut left = row()
         .w(0.0)
@@ -670,6 +715,24 @@ fn topbar(
         .children(working.then(topbar_working_pulses))
 }
 
+fn quota_tone(remaining: Option<u8>) -> u32 {
+    match remaining {
+        None => SUBTLE,
+        Some(n) if n < 25 => DANGER,
+        Some(n) if n < 50 => CONFIRM,
+        Some(_) => QUOTA_HEALTHY,
+    }
+}
+
+fn quota_bar_tone(remaining: Option<u8>) -> u32 {
+    match remaining {
+        None => SUBTLE,
+        Some(n) if n < 25 => DANGER,
+        Some(n) if n < 50 => CONFIRM,
+        Some(_) => ACCENT_BRIGHT,
+    }
+}
+
 fn current_terminal_title(
     state: &State,
     session: &Session,
@@ -677,7 +740,7 @@ fn current_terminal_title(
     available: f32,
 ) -> El {
     let max_title = if quota.is_some() {
-        ((available - 840.) * 0.35).clamp(47., 185.)
+        ((available - 840.) * 0.35).clamp(44., 185.)
     } else {
         (available * 0.22).clamp(100., 260.)
     };
@@ -687,6 +750,7 @@ fn current_terminal_title(
         .unwrap_or_else(|| agent.map_or("PowerShell", Agent::label));
     let account = session.account();
     let compact = quota.is_some() && available < 1070.;
+    let has_quota = quota.is_some();
     let quota = quota.map(|mut quota| {
         if let Some(acct) = &account {
             quota.update = format!("{} · {}", acct.tag, quota.update);
@@ -694,21 +758,24 @@ fn current_terminal_title(
         topbar_quota(quota, available)
     });
     let identity = row()
-        .gap(7.)
+        .gap(6.)
         .center_y()
         .child(session_icon(state, agent, 16.))
         .child(
-            label(name, 12.5, 600., FOREGROUND)
+            label(name, 12.5, 560., FOREGROUND)
                 .min_w(0.)
                 .max_w(max_title)
                 .truncate()
+                .offset(0., 0.5)
                 .help_when_truncated(name),
         )
         .child(
-            text(format!("#{}", session.id))
-                .key("topbar-session-id")
-                .font(TextStyle::new(11., 400.).mono())
-                .color(color(SUBTLE)),
+            row().key("topbar-session-id").center_y().child(
+                text(format!("#{}", session.id))
+                    .font(TextStyle::new(11., 400.).mono().features("'tnum' 1"))
+                    .color(color(SUBTLE))
+                    .offset(0., TOPBAR_TEXT_OPTICAL_Y_SM),
+            ),
         )
         .children(account.map(|mut acct| {
             let max_width = if compact {
@@ -721,24 +788,37 @@ fn current_terminal_title(
             if compact {
                 acct.tag = acct.badge.clone();
             }
-            account_tag_pill("topbar-account-tag", &acct, max_width, TITLEBAR_TEXT_WEIGHT)
+            account_tag_pill("topbar-account-tag", &acct, max_width, 450.0)
         }));
     row()
         .key("current-terminal-title")
-        .gap(12.)
+        .h(26.)
+        .pl(9.)
+        .pr(if has_quota { 4. } else { 9. })
+        .gap(9.)
         .center_y()
+        .radius(7.)
+        .continuous_corners()
+        .fill(color_alpha(0xffffff, 0.020))
+        .border(1.0, color_alpha(0xffffff, 0.055))
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: color_alpha(0xffffff, 0.022),
+            inset: true,
+        })
         .child(identity)
-        .child(
-            session_status_chip(session_status(session), TITLEBAR_TEXT_WEIGHT).key("topbar-status"),
-        )
+        .child(topbar_status_chip(session_status(session)).key("topbar-status"))
         .children(quota.map(|quota| {
             row()
                 .center_y()
-                .gap(12.)
+                .gap(4.)
                 .child(
                     el().w(1.)
                         .h(12.)
-                        .fill(color_alpha(0xffffff, 0.12))
+                        .fill(color_alpha(0xffffff, 0.09))
                         .a11y_hidden(),
                 )
                 .child(quota)
@@ -753,26 +833,30 @@ fn topbar_quota(quota: crate::quota::QuotaLabel, available: f32) -> El {
         .focusable(true)
         .cursor(Cursor::Pointer)
         .help(quota.help())
-        .gap(14.)
-        .h(26.)
-        .center_y();
-    let period = |period: &crate::quota::QuotaPeriod, tone, key| {
+        .h(20.)
+        .pl(8.)
+        .pr(6.)
+        .gap(11.)
+        .center_y()
+        .radius(5.)
+        .hover(color_alpha(0xffffff, 0.045));
+    let period = |period: &crate::quota::QuotaPeriod, key| {
         let missing = period.remaining.is_none();
+        let value_tone = quota_tone(period.remaining);
         row()
-            .gap(5.)
+            .gap(4.)
             .center_y()
-            .child(label(
-                &period.name,
-                11.5,
-                400.,
-                if missing { SUBTLE } else { MUTED },
-            ))
-            .child(label(
-                period.amount(),
-                11.5,
-                500.,
-                if missing { SUBTLE } else { tone },
-            ))
+            .child(
+                text(&period.name)
+                    .font(TextStyle::new(11., 400.).mono())
+                    .color(color(if missing { SUBTLE } else { QUOTA_LABEL }))
+                    .offset(0., TOPBAR_TEXT_OPTICAL_Y_SM),
+            )
+            .child(
+                text(period.amount())
+                    .font(TextStyle::new(11.5, 550.).mono().features("'tnum' 1"))
+                    .color(color(value_tone)),
+            )
             .children(
                 period
                     .reset
@@ -782,22 +866,30 @@ fn topbar_quota(quota: crate::quota::QuotaLabel, available: f32) -> El {
                         row()
                             .key(key)
                             .center_y()
-                            .gap(4.)
+                            .gap(3.5)
                             .ml(2.)
                             .child(
-                                icon(&QUOTA_RESET_ICON, 11.)
-                                    .color(color(MUTED))
+                                icon(&QUOTA_RESET_ICON, 12.)
+                                    .color(color(QUOTA_RESET_ICON_TONE))
+                                    .offset(0., -0.25)
                                     .a11y_hidden(),
                             )
-                            .child(label(&time.compact, 11., 400., MUTED))
+                            .child(
+                                text(&time.compact)
+                                    .font(TextStyle::new(10.5, 400.).mono().features("'tnum' 1"))
+                                    .color(color(QUOTA_RESET_TEXT))
+                                    .offset(0., TOPBAR_TEXT_OPTICAL_Y_SM),
+                            )
                     }),
             )
     };
     let block = match &quota.periods {
         Some([short, week]) => block
-            .child(period(short, ACCENT_BRIGHT, "quota-reset-short"))
-            .child(period(week, ACCOUNT_TONE, "quota-reset-week")),
-        None => block.child(label(quota.scope, 11.5, 400., MUTED)),
+            .child(period(short, "quota-reset-short"))
+            .child(period(week, "quota-reset-week")),
+        None => {
+            block.child(label(quota.scope, 11., 400., SUBTLE).offset(0., TOPBAR_TEXT_OPTICAL_Y_SM))
+        }
     };
     block.on_press_tx(move |s: &mut State, tx| {
         s.quota_details = Some(quota.clone());
@@ -810,7 +902,7 @@ fn topbar_working_pulses() -> El {
     row()
         .key("topbar-working-pulses")
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
-        .h(3.0)
+        .h(1.5)
         .a11y_hidden()
         .transition(Transition::none())
         .child(topbar_pulse(true))
@@ -820,7 +912,7 @@ fn topbar_working_pulses() -> El {
 fn topbar_pulse(leftward: bool) -> El {
     let direction = if leftward { -1.0 } else { 1.0 };
     let angle = direction * FRAC_PI_2;
-    let (left_edge, right_edge) = if leftward { (80.0, 12.0) } else { (12.0, 80.0) };
+    let (left_edge, right_edge) = if leftward { (96.0, 16.0) } else { (16.0, 96.0) };
     let (left, right, keys) = if leftward {
         (
             Some(0.0),
@@ -855,30 +947,16 @@ fn topbar_pulse(leftward: bool) -> El {
                 .child(
                     el().key(key)
                         .pin(left, None, right, Some(0.0))
-                        .size(TOPBAR_PULSE_LENGTH, 3.0)
-                        .radius(1.5)
+                        .size(TOPBAR_PULSE_LENGTH, 1.5)
+                        .radius(0.75)
                         .linear_gradient(
                             angle,
                             [
                                 (0.0, Color::TRANSPARENT),
-                                (0.70, color_alpha(WORKING, 0.16)),
-                                (0.92, color_alpha(WORKING, 0.45)),
+                                (0.40, color_alpha(WORKING, 0.50)),
+                                (0.68, color_alpha(ACCENT_BRIGHT, 0.72)),
                                 (1.0, Color::TRANSPARENT),
                             ],
-                        )
-                        .child(
-                            el().pin(Some(0.0), None, Some(0.0), Some(0.0))
-                                .h(1.0)
-                                .linear_gradient(
-                                    angle,
-                                    [
-                                        (0.0, Color::TRANSPARENT),
-                                        (0.52, color_alpha(WORKING, 0.40)),
-                                        (0.84, color(WORKING)),
-                                        (0.93, color(0xdceaff)),
-                                        (1.0, Color::TRANSPARENT),
-                                    ],
-                                ),
                         ),
                 )
         }))
@@ -2306,7 +2384,6 @@ fn account_tag_pill(
         .key(key)
         .label(format!("账号 {}", account.tag))
         .help(account.label.clone())
-        .self_start()
         .shrink()
         .min_w(0.0)
         .max_w(max_width)
@@ -2315,11 +2392,11 @@ fn account_tag_pill(
         .gap(4.0)
         .center_y()
         .radius(4.0)
-        .fill(color_alpha(ACCOUNT_TONE, 0.13))
-        .border(1.0, color_alpha(ACCOUNT_TONE, 0.30))
+        .fill(color_alpha(ACCOUNT_TONE, 0.11))
+        .border(1.0, color_alpha(ACCOUNT_TONE, 0.26))
         .child(
-            el().size(4.5, 4.5)
-                .radius(2.25)
+            el().size(4.0, 4.0)
+                .radius(2.0)
                 .fill(color(ACCOUNT_TONE))
                 .a11y_hidden(),
         )
@@ -2328,7 +2405,8 @@ fn account_tag_pill(
                 .font(TextStyle::new(10.0, weight).mono())
                 .color(color(ACCOUNT_TONE))
                 .min_w(0.0)
-                .truncate(),
+                .truncate()
+                .offset(0.0, 0.5),
         )
 }
 
@@ -2605,16 +2683,41 @@ fn sidebar_status_chip(status: Option<Status>, icon_only: bool) -> El {
     status_chip(status, sidebar_status_label(status), 480.0)
 }
 
-fn session_status_chip(status: Option<Status>, weight: f32) -> El {
+fn topbar_status_chip(status: Option<Status>) -> El {
     let title = session_status_label(status);
     match status {
         Some(Status::Ready) => row()
-            .gap(5.)
+            .gap(5.0)
             .center_y()
             .child(agent_indicator(Status::Ready).border(1.2, color(MUTED)))
-            .child(label(title, 11., weight, MUTED)),
-        Some(status) => status_chip(status, title, weight),
-        None => label(title, 11.0, weight, MUTED),
+            .child(label(title, 11.0, 450.0, MUTED).offset(0.0, TOPBAR_TEXT_OPTICAL_Y_SM)),
+        Some(Status::Done) => row()
+            .gap(5.0)
+            .center_y()
+            .child(
+                el().size(6.5, 6.5)
+                    .radius(3.25)
+                    .fill(color(COMPLETE))
+                    .key("task-done")
+                    .a11y_hidden(),
+            )
+            .child(label(title, 11.0, 450.0, COMPLETE).offset(0.0, TOPBAR_TEXT_OPTICAL_Y_SM)),
+        Some(status) => {
+            let tone = match status {
+                Status::Blocked => CONFIRM,
+                Status::Working => WORKING,
+                Status::Done => COMPLETE,
+                Status::Ready => MUTED,
+            };
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(agent_indicator(status))
+                .child(label(title, 11.0, 450.0, tone).offset(0.0, TOPBAR_TEXT_OPTICAL_Y_SM))
+        }
+        None => row()
+            .center_y()
+            .child(label(title, 11.0, 450.0, MUTED).offset(0.0, TOPBAR_TEXT_OPTICAL_Y_SM)),
     }
 }
 
@@ -3051,7 +3154,7 @@ fn statusbar(state: &State, counts: [usize; 3], blocked: Option<&Session>) -> El
 }
 
 fn section_switch(section: Section, terminal_count: usize, history_count: Option<usize>) -> El {
-    const SEGMENT_H: f32 = 24.0;
+    const SEGMENT_H: f32 = 22.0;
     let (pill_x, pill_w) = match section {
         Section::Terminal => (SECTION_SWITCH_PAD, TERMINAL_TAB_WIDTH),
         Section::History => (
@@ -3063,16 +3166,16 @@ fn section_switch(section: Section, terminal_count: usize, history_count: Option
         .key("section-switch")
         .padding(SECTION_SWITCH_PAD)
         .gap(SECTION_SWITCH_GAP)
-        .radius(8.0)
+        .radius(7.0)
         .continuous_corners()
         .fill(color(CANVAS))
-        .border(1.0, color(LINE))
+        .border(1.0, color_alpha(0xffffff, 0.075))
         .box_shadow(Shadow {
             x: 0.0,
             y: 1.0,
-            blur: 3.0,
+            blur: 2.0,
             spread: 0.0,
-            color: color_alpha(0x000000, 0.42),
+            color: color_alpha(0x000000, 0.45),
             inset: true,
         })
         .child(
@@ -3081,25 +3184,24 @@ fn section_switch(section: Section, terminal_count: usize, history_count: Option
                 .paint_order(-1)
                 .absolute(pill_x, SECTION_SWITCH_PAD)
                 .size(pill_w, SEGMENT_H)
-                .radius(6.0)
+                .radius(5.0)
                 .continuous_corners()
                 .backdrop_blur(8.0)
-                .fill(color_alpha(ACCENT, 0.065))
-                .gradient(color_alpha(0xeefcff, 0.038), color_alpha(ACCENT, 0.015))
+                .fill(color_alpha(ACCENT, 0.11))
+                .gradient(color_alpha(0xeefcff, 0.055), color_alpha(ACCENT, 0.02))
                 .border_gradient(
                     1.0,
-                    color_alpha(ACCENT_BRIGHT, 0.34),
-                    color_alpha(ACCENT_LINE, 0.20),
+                    color_alpha(ACCENT_BRIGHT, 0.28),
+                    color_alpha(ACCENT_LINE, 0.16),
                 )
                 .box_shadow(Shadow {
                     x: 0.0,
                     y: 1.0,
-                    blur: 4.0,
+                    blur: 0.0,
                     spread: 0.0,
-                    color: color_alpha(0xffffff, 0.05),
+                    color: color_alpha(0xffffff, 0.10),
                     inset: true,
                 })
-                .shadow(2.0, 8.0, color_alpha(0x000000, 0.38))
                 .motion(LIQUID_LEAD)
                 .lead(LIQUID_LEAD, LIQUID_TRAIL)
                 .motion_intent(MotionIntent::OVERSHOOT),
@@ -3144,28 +3246,35 @@ fn mode_button(
         .h(height)
         .gap(5.0)
         .center()
-        .radius(6.0)
+        .radius(5.0)
         .continuous_corners()
         .fill(Color::TRANSPARENT)
         .hover(if selected {
-            color_alpha(0xeaf9ff, 0.03)
+            color_alpha(0xeaf9ff, 0.025)
         } else {
-            color_alpha(0xffffff, 0.04)
+            color_alpha(0xffffff, 0.035)
         })
         .child(if target == Section::Terminal {
-            terminal_mark(if selected { FOREGROUND } else { MUTED })
+            icon(&TERMINAL_TAB_ICON, 13.5)
+                .color(color(if selected { FOREGROUND } else { MUTED }))
+                .a11y_hidden()
         } else {
-            icon(&MESSAGES_ICON, 14.0)
+            icon(&MESSAGES_ICON, 13.5)
                 .color(color(if selected { FOREGROUND } else { MUTED }))
                 .a11y_hidden()
         })
         .child(label(
             title,
-            12.0,
-            TITLEBAR_TEXT_WEIGHT,
+            11.5,
+            450.0,
             if selected { FOREGROUND } else { MUTED },
         ))
-        .children(count.map(|n| count_chip(n.to_string(), selected, TITLEBAR_TEXT_WEIGHT)))
+        .children(count.map(|n| {
+            text(n.to_string())
+                .font(TextStyle::new(10.5, 500.0).mono().features("'tnum' 1"))
+                .color(color(if selected { ACCENT_BRIGHT } else { SUBTLE }))
+                .offset(0.0, TOPBAR_TEXT_OPTICAL_Y_MD)
+        }))
         .on_press_tx(move |state: &mut State, tx| state.set_section(target, tx))
 }
 
@@ -4268,12 +4377,41 @@ fn quota_dialog(quota: &crate::quota::QuotaLabel) -> El {
                     ),
             )
             .children(quota.periods.iter().flatten().map(|p| {
-                row()
+                let pct = p
+                    .remaining
+                    .map_or(0.0, |n| f32::from(n).clamp(0.0, 100.0) / 100.0);
+                col()
                     .w_full()
-                    .center_y()
-                    .justify_between()
-                    .child(label(p.summary(), 13., 550., FOREGROUND))
-                    .child(label(p.detail(), 11.5, 400., MUTED))
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .child(
+                                text(p.summary())
+                                    .font(TextStyle::new(13., 550.).mono().features("'tnum' 1"))
+                                    .color(color(FOREGROUND)),
+                            )
+                            .child(
+                                text(p.detail())
+                                    .font(TextStyle::new(11.5, 400.).features("'tnum' 1"))
+                                    .color(color(MUTED)),
+                            ),
+                    )
+                    .child(
+                        el().w_full()
+                            .h(4.0)
+                            .radius(2.0)
+                            .fill(color_alpha(0xffffff, 0.06))
+                            .a11y_hidden()
+                            .children((pct > 0.0).then(|| {
+                                el().h_full()
+                                    .w_frac(pct)
+                                    .radius(2.0)
+                                    .fill(color(quota_bar_tone(p.remaining)))
+                            })),
+                    )
             }))
             .child(el().w_full().h(1.).fill(color(LINE)))
             .child(label(&quota.update, 11.5, 400., MUTED).w_full()),
@@ -7879,6 +8017,65 @@ mod tests {
             clipboard.text().as_deref().map(String::as_str),
             project_path.to_str()
         );
+    }
+
+    #[test]
+    fn topbar_v2_dual_islands_align_and_show_copy_and_quota_semantics() {
+        assert_eq!(quota_tone(None), SUBTLE);
+        assert_eq!(quota_tone(Some(12)), DANGER);
+        assert_eq!(quota_tone(Some(24)), DANGER);
+        assert_eq!(quota_tone(Some(25)), CONFIRM);
+        assert_eq!(quota_tone(Some(49)), CONFIRM);
+        assert_eq!(quota_tone(Some(50)), QUOTA_HEALTHY);
+        assert_eq!(quota_tone(Some(90)), QUOTA_HEALTHY);
+        assert_eq!(quota_bar_tone(Some(63)), ACCENT_BRIGHT);
+        assert_eq!(quota_bar_tone(Some(32)), CONFIRM);
+        assert_eq!(quota_bar_tone(Some(10)), DANGER);
+
+        let mut state = State::open();
+        let root = std::env::current_dir().unwrap();
+        state.catalog.projects = vec![Project {
+            path: root.clone(),
+            working_dir: None,
+            pinned: false,
+        }];
+        let id = state.add_session_for_test(0, root, None);
+        state.select_project_session_for_test(0, id);
+        state.sessions[0].process = Some(crate::conpty::TerminalSession::from_test_events(
+            std::sync::mpsc::channel().1,
+        ));
+        state.set_handover_agent_for_test(id, Agent::Codex, Status::Ready);
+        state.set_codex_home_for_test(id, Some(r"C:\Demo\.codex-account-c".into()));
+        state.example_quota(id, Some(63));
+
+        let mut rt = rune::Runtime::new(state, view, (1460.0, 780.0), rune::Env::new(true, 1.0));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        // Dual islands share identical 26px height and sit centered inside 42px topbar.
+        let ([_, mid_y, _, mid_h], _) = rt.presented("current-terminal-title").unwrap();
+        let ([_, sw_y, _, sw_h], _) = rt.presented("section-switch").unwrap();
+        assert!((mid_h - 26.0).abs() < 0.5, "mid_h={mid_h}");
+        assert!((sw_h - 26.0).abs() < 0.5, "sw_h={sw_h}");
+        assert!((mid_y - sw_y).abs() < 0.5, "mid_y={mid_y} sw_y={sw_y}");
+
+        // Account pill sits vertically centered rather than hugging the topbar top edge.
+        let ([_, acct_y, _, acct_h], _) = rt.presented("topbar-account-tag").unwrap();
+        assert!(
+            (acct_y + acct_h * 0.5 - (mid_y + mid_h * 0.5)).abs() <= 0.6,
+            "acct_y={acct_y} acct_h={acct_h} mid_y={mid_y} mid_h={mid_h}"
+        );
+
+        // Clicking topbar-path triggers temporary copied feedback state.
+        assert!(!rt.state.topbar_path_copied());
+        let ([px, py, pw, ph], _) = rt.presented("topbar-path").unwrap();
+        rt.pointer_down(px + pw * 0.5, py + ph * 0.5);
+        rt.pointer_up(px + pw * 0.5, py + ph * 0.5);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.topbar_path_copied());
     }
 
     #[test]

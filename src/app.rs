@@ -599,6 +599,7 @@ pub struct State {
     pub closing: Option<CloseTarget>,
     pub settings_open: bool,
     pub quota_details: Option<QuotaLabel>,
+    pub topbar_path_copied_until: Option<Instant>,
     pub quit_dialog: bool,
     pub terminal_launcher: Option<TerminalLauncher>,
     pub history: History,
@@ -710,6 +711,7 @@ impl State {
             closing: None,
             settings_open: false,
             quota_details: None,
+            topbar_path_copied_until: None,
             quit_dialog: false,
             terminal_launcher: None,
             history: History::Empty,
@@ -744,6 +746,17 @@ impl State {
             notice,
             waker: None,
         }
+    }
+
+    pub fn topbar_path_copied(&self) -> bool {
+        self.topbar_path_copied_until
+            .is_some_and(|until| until > Instant::now())
+    }
+
+    pub fn mark_topbar_path_copied(&mut self, tx: &mut Tx) {
+        let ttl = Duration::from_millis(1400);
+        self.topbar_path_copied_until = Some(Instant::now() + ttl);
+        tx.wake_after(ttl);
     }
 
     pub fn setup(&mut self, waker: Waker) {
@@ -3347,6 +3360,15 @@ impl State {
                 tx,
             );
             changed = true;
+        }
+        if let Some(until) = self.topbar_path_copied_until {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.topbar_path_copied_until = None;
+                changed = true;
+            } else {
+                tx.wake_after(remaining);
+            }
         }
         if let Some(prepared) = &self.prepared_shell {
             let remaining = prepared.expires.saturating_duration_since(Instant::now());
