@@ -1,0 +1,10 @@
+<resources>
+    <color name="icon_background">#65E6CA</color>
+    <style name="Theme.AWok" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B1018</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#65E6CA</item>
+        <item name="android:statusBarColor">#0B1018</item>
+        <item name="android:navigationBarColor">#0B1018</item>
+    </style>
+</resources>

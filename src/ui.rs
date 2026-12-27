@@ -24,6 +24,7 @@ use crate::terminal_view::{TrailLayout, terminal_view_with_trail_layout};
 use awok::APP_NAME;
 mod desk;
 mod inbox;
+mod mobile;
 
 const CANVAS: u32 = 0x07080a;
 const INK: u32 = 0x0c0d10;
@@ -500,9 +501,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .children(state.history_deletion.as_ref().map(|deletion| {
             destructive_confirmation(
                 "history-delete",
-                "删除对话记录？".into(),
+                "删除会话历史？".into(),
                 format!(
-                    "「{}」将从本机 {APP_NAME} 的对话记录中移除。",
+                    "「{}」将从本机 {APP_NAME} 的会话历史中移除。",
                     deletion.title
                 ),
                 "删除",
@@ -760,9 +761,7 @@ fn current_terminal_title(
         (available * 0.22).clamp(100., 260.)
     };
     let agent = session_agent(session);
-    let name = session
-        .title()
-        .unwrap_or_else(|| agent.map_or("PowerShell", Agent::label));
+    let name = agent.map_or("PowerShell", Agent::label);
     let account = session.account();
     let compact = quota.is_some() && available < 1070.;
     let has_quota = quota.is_some();
@@ -3734,7 +3733,7 @@ fn section_switch(section: Section, terminal_count: usize, history_count: Option
         ))
         .child(mode_button(
             "history-page",
-            "对话记录",
+            "会话历史",
             history_count,
             HISTORY_TAB_WIDTH,
             SEGMENT_H,
@@ -4935,6 +4934,9 @@ fn quota_dialog(quota: &crate::quota::QuotaLabel) -> El {
 }
 
 fn settings_dialog(state: &State) -> El {
+    if state.remote.panel {
+        return mobile::panel(state);
+    }
     let close = |state: &mut State, tx: &mut Tx| {
         state.settings_open = false;
         if state.section == Section::Terminal
@@ -4961,8 +4963,8 @@ fn settings_dialog(state: &State) -> El {
             "右键空闲的 Agent 会话，将任务交给新会话或发起审查。",
         ),
         (
-            "对话记录",
-            "从顶栏打开「对话记录」，按 Agent 筛选并续接历史会话。",
+            "会话历史",
+            "从顶栏打开「会话历史」，按 Agent 筛选并续接历史会话。",
         ),
     ];
     let content = col()
@@ -5021,6 +5023,15 @@ fn settings_dialog(state: &State) -> El {
                         .map(|status| status_chip(status, status_label(status), 450.0)),
                 )
                 .child(el().grow(1.0))
+                .child(button(
+                    "settings-mobile",
+                    mobile::caption(state),
+                    false,
+                    |s, tx| {
+                        s.remote.open_panel();
+                        tx.instant();
+                    },
+                ))
                 .child(button("settings-close", "关闭", true, close).autofocus()),
         );
     dialog_overlay("settings", "工作台设置", 520.0, close, content)
@@ -6418,7 +6429,7 @@ fn history_filter_pill(key: &str, title: &str, active: bool, target: Option<Stri
 fn history(state: &State) -> El {
     let recording = state.selected_recording_status();
     let count = if state.history_delete_busy {
-        "正在删除对话记录…".to_owned()
+        "正在删除会话历史…".to_owned()
     } else if state.history_fork_busy {
         "正在核验目标 Codex 账号…".to_owned()
     } else if state.history_search.pending() {
@@ -6518,7 +6529,7 @@ fn history(state: &State) -> El {
                 .child(
                     label(
                         if count.is_empty() {
-                            "对话记录".to_owned()
+                            "会话历史".to_owned()
                         } else {
                             count
                         },
@@ -6583,9 +6594,9 @@ fn history(state: &State) -> El {
                 )
         }))
         .child(match &state.history {
-            History::Empty => empty_panel("暂无对话记录", empty_detail),
+            History::Empty => empty_panel("暂无会话历史", empty_detail),
             History::Loading => empty_panel("正在读取对话", ""),
-            History::Error(error) => empty_panel("无法读取项目对话记录", error),
+            History::Error(error) => empty_panel("无法读取项目会话历史", error),
             History::Ready(snapshot) if snapshot.conversations.is_empty() => empty_panel(
                 "近期范围内没有完整记录",
                 "原始记录仍保存在项目的历史文件中。",
@@ -6660,9 +6671,9 @@ fn history_body(state: &State, snapshot: &HistorySnapshot) -> El {
                 .child(
                     text_input(&state.history_search.query, TextStyle::new(12.0, 400.0))
                         .key("history-search")
-                        .label("搜索对话记录")
+                        .label("搜索会话历史")
                         .help("搜索会话编号、标题和消息正文")
-                        .placeholder("搜索对话记录", color(MUTED))
+                        .placeholder("搜索会话历史", color(MUTED))
                         .grow(1.0)
                         .min_w(0.0)
                         .color(color(FOREGROUND))
@@ -6887,7 +6898,7 @@ fn conversation_menu(state: &mut State, index: usize, anchor: PopupAnchor, tx: &
     }
     menu = menu
         .separator()
-        .item(PopupItem::new("delete-conversation", "删除对话记录…").enabled(deletion.is_some()));
+        .item(PopupItem::new("delete-conversation", "删除会话历史…").enabled(deletion.is_some()));
     if state.conversation != Some(index) {
         state.select_history_conversation(Some(index));
     }
@@ -10235,6 +10246,7 @@ mod tests {
                 ] {
                     let (mut state, id) = build_demo_state();
                     state.sessions[0].agent = Some((Agent::Codex, status));
+                    state.sessions[0].custom_name = Some("将对话记录改为会话历史".into());
                     state.set_codex_home_for_test(id, Some(r"C:\Demo\.codex-account-c".into()));
                     state.example_quota(id, short);
                     if name == "details" {

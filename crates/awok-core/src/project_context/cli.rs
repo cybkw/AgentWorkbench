@@ -99,7 +99,7 @@ fn execute(cmd: ContextCmd) -> Result<Option<String>, String> {
             let paths = super::enable(&root, &executable, &agents)?;
             let display_root = super::process_compatible_path(root);
             let mut output = format!(
-                "项目对话记录已启用：{}\n自动保存用户发言和每轮最终回复；上下文只在手动恢复时读取。\n",
+                "项目会话历史已启用：{}\n自动保存用户发言和每轮最终回复；上下文只在手动恢复时读取。\n",
                 display_root.display()
             );
             for path in paths {
@@ -161,7 +161,7 @@ fn execute(cmd: ContextCmd) -> Result<Option<String>, String> {
                 .map(Some)
                 .map_err(|err| format!("cannot encode project history: {err}"))
             } else if records.is_empty() {
-                Ok(Some("该项目暂无匹配的对话记录。".into()))
+                Ok(Some("该项目暂无匹配的会话历史。".into()))
             } else {
                 Ok(Some(journal::render_markdown(&records)))
             }

@@ -53,7 +53,7 @@ pub fn resolve_cli_executable() -> Result<PathBuf, String> {
 
 pub(super) fn validate_directory(directory: &Path) -> Result<(), String> {
     if directory.parent().is_none() {
-        return Err("磁盘根目录不自动启用对话记录，请打开具体项目。".into());
+        return Err("磁盘根目录不自动启用会话历史，请打开具体项目。".into());
     }
     let homes = ["HOME", "USERPROFILE"].into_iter().filter_map(|key| {
         std::env::var_os(key)
@@ -65,7 +65,7 @@ pub(super) fn validate_directory(directory: &Path) -> Result<(), String> {
         .filter_map(|home| home.canonicalize().ok())
         .any(|home| home == directory)
     {
-        return Err("用户目录不自动启用对话记录，避免修改全局 Agent 配置。请打开具体项目。".into());
+        return Err("用户目录不自动启用会话历史，避免修改全局 Agent 配置。请打开具体项目。".into());
     }
     Ok(())
 }

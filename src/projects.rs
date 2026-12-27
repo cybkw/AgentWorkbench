@@ -340,7 +340,7 @@ impl LedgerSource {
                     || record.session_id != session_id
                     || record.message.seq != location.seq
                 {
-                    return Err(invalid(&self.path, "对话记录已变更，请刷新后再试"));
+                    return Err(invalid(&self.path, "会话历史已变更，请刷新后再试"));
                 }
                 Ok(record.message)
             })

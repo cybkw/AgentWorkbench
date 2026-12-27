@@ -33,6 +33,7 @@ use crate::quota::{QuotaAccount, QuotaLabel, QuotaRefresh};
 use crate::terminal_links::{LinkTarget, resolve_local};
 use crate::terminal_view::{TerminalDisplay, terminal_key};
 pub mod desk;
+pub mod remote;
 
 const EXITED_TERMINAL_LIMIT: usize = 8;
 pub const HISTORY_PAGE: usize = 30;
@@ -271,6 +272,10 @@ impl Session {
         if !self.handover_can_submit(expected) {
             return Err(io::Error::other("Agent 输入框当前未就绪"));
         }
+        self.write_composer_bytes(expected, bytes)
+    }
+
+    fn write_composer_bytes(&mut self, expected: Agent, bytes: Vec<u8>) -> io::Result<()> {
         let submitted = bytes == b"\r";
         let process = self
             .process
@@ -558,6 +563,7 @@ fn after_removal(project: usize, removed: usize) -> Option<usize> {
 }
 
 pub struct State {
+    pub remote: remote::Remote,
     pub desk: desk::Desk,
     pub work: crate::work::Work,
     prompt_inbox: Option<Inbox>,
@@ -683,6 +689,7 @@ impl State {
         let (launch_sender, launch_receiver) = mpsc::channel();
         let (handover_worker_tx, handover_worker_rx) = mpsc::channel();
         Self {
+            remote: Default::default(),
             desk: Default::default(),
             work: Default::default(),
             prompt_inbox: None,
@@ -792,6 +799,7 @@ impl State {
 
     pub fn setup(&mut self, waker: Waker) {
         self.load_desk();
+        self.remote.probe.set_waker(waker.clone());
         self.desk.risks.request.set_waker(waker.clone());
         let wake = waker.clone();
         self.prompt_inbox = Inbox::open(move || wake()).ok();
@@ -3588,7 +3596,7 @@ impl State {
             match result {
                 Ok(()) if self.history_project(&path).is_some() => self.refresh_history(),
                 Ok(()) => {}
-                Err(error) => self.notice = Some(format!("无法删除对话记录：{error}")),
+                Err(error) => self.notice = Some(format!("无法删除会话历史：{error}")),
             }
             changed = true;
         }
@@ -3748,6 +3756,7 @@ impl State {
         }
         changed |= self.poll_handovers(tx);
         changed |= self.poll_tasks(tx);
+        changed |= self.poll_remote(tx);
         changed |= self.desk.risks.poll(&mut self.sessions, &self.catalog, tx);
         changed | self.checkpoint(now, tx)
     }

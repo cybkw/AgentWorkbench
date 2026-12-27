@@ -343,7 +343,7 @@ impl Work {
         }
         let turn = self.turns.entry(s.id).or_default();
         let text = if sub.truncated {
-            format!("{}\n…（回复截断，全文见对话记录）", sub.text)
+            format!("{}\n…（回复截断，全文见会话历史）", sub.text)
         } else {
             sub.text.clone()
         };

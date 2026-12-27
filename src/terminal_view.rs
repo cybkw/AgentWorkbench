@@ -1827,18 +1827,52 @@ impl TerminalDisplay {
     }
 
     pub fn live_screen(&mut self) -> String {
+        self.read_live_screen(false)
+    }
+
+    /// Match the live cursor to the input box, even when viewing scrollback.
+    /// Dim Codex chevrons belong to history or to a disabled composer.
+    pub fn live_input_row(&mut self, codex: bool) -> Option<usize> {
+        let screen = self.parser.screen_mut();
+        let (row, col) = screen.cursor_position();
+        if !codex {
+            return Some(usize::from(row));
+        }
+        let offset = screen.scrollback();
+        screen.set_scrollback(0);
+        let editable = col >= 2
+            && (0..=row).rev().find_map(|r| {
+                let marker = screen.cell(r, 0)?;
+                (!marker.contents().trim().is_empty())
+                    .then(|| marker.contents() == "›" && marker.bold() && !marker.dim())
+            }) == Some(true);
+        screen.set_scrollback(offset);
+        editable.then_some(usize::from(row))
+    }
+
+    /// A style-only change can move the selection in a terminal approval dialog.
+    pub fn live_formatted_screen(&mut self) -> String {
+        self.read_live_screen(true)
+    }
+
+    fn read_live_screen(&mut self, formatted: bool) -> String {
         let screen = self.parser.screen_mut();
         let offset = screen.scrollback();
         if offset != 0 {
             screen.set_scrollback(0);
         }
         // Some CLIs place the composer near the top with blank rows below it.
-        let cols = screen.size().1;
-        let mut text = String::new();
-        for line in screen.rows(0, cols.get()) {
-            text.push_str(&line);
-            text.push('\n');
-        }
+        let text = if formatted {
+            screen.contents_formatted()
+        } else {
+            let cols = screen.size().1;
+            let mut text = String::new();
+            for line in screen.rows(0, cols.get()) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+            text
+        };
         if offset != 0 {
             screen.set_scrollback(offset);
         }

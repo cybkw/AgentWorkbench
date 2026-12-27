@@ -2,6 +2,9 @@ use std::ops::Range;
 
 use crate::conpty::ProcessEvidence;
 
+mod followup;
+pub use followup::native_composer_matches;
+
 const LIVE_LINE_LIMIT: usize = 20;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

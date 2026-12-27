@@ -720,7 +720,7 @@ pub(super) fn dialog(state: &State, waiting: &[&Session]) -> El {
                     if work.archive {
                         "已归档的提醒和普通审查记录会显示在这里"
                     } else {
-                        "普通回复请在终端或对话记录中查看"
+                        "普通回复请在终端或会话历史中查看"
                     },
                     12.,
                     400.,

@@ -193,14 +193,17 @@ impl Desk {
 }
 
 impl State {
+    pub(in crate::app) fn valid_task(raw: &str) -> bool {
+        !raw.trim().is_empty()
+            && raw.len() <= 4096
+            && !raw.chars().any(char::is_control)
+            && !raw.trim().starts_with(['/', '!', '>'])
+    }
+
     pub fn add_task(&mut self) {
         let Some(id) = self.desk.target else { return };
         let raw = &self.desk.draft.text;
-        if raw.trim().is_empty()
-            || raw.len() > 4096
-            || raw.chars().any(char::is_control)
-            || raw.trim().starts_with(['/', '!', '>'])
-        {
+        if !Self::valid_task(raw) {
             self.desk.message =
                 Some("请输入单行任务，最多 4096 字节，不能以 /、! 或 > 开头".into());
             return;

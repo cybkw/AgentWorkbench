@@ -147,7 +147,7 @@ impl State {
                 .and_then(|c| ResumeSession::from_history(agent.history_key(), c))
             {
                 if !session.restore_profile(seat.home.as_deref()) {
-                    self.desk.message = Some("原账号配置不可用，请从对话记录手动续接".into());
+                    self.desk.message = Some("原账号配置不可用，请从会话历史手动续接".into());
                     return;
                 }
                 LaunchTarget::Resume(session, seat.title.clone())
