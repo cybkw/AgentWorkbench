@@ -412,6 +412,38 @@ pub fn powershell(resume: Option<ResumeSession>) -> io::Result<Launch> {
     powershell_launch(&script, selected_home)
 }
 
+fn agent_environment(agent: Agent, home: Option<PathBuf>) -> CodexHome {
+    if agent == Agent::Codex {
+        home.map_or(CodexHome::Default, CodexHome::Custom)
+    } else {
+        CodexHome::Inherit
+    }
+}
+
+/// Use the same absolute executable and privilege level for direct ConPTY
+/// and the PowerShell fallback (e.g. a .cmd under Program Files (x86)).
+pub fn mobile_agent_launch(
+    agent: Agent,
+    program: &Path,
+    home: Option<PathBuf>,
+    full_access: bool,
+) -> io::Result<(Launch, Vec<OsString>)> {
+    let program = program
+        .to_str()
+        .ok_or_else(|| io::Error::other("Agent 路径无效"))?;
+    let literal = awok_core::win_quote::powershell_single_quote_escape(program);
+    let mut script = format!("{PROMPT_SETUP}\n& '{literal}'");
+    let mut args = Vec::new();
+    if full_access {
+        let flag = full_access_flag(agent);
+        script.push(' ');
+        script.push_str(flag);
+        args.push(flag.into());
+    }
+    let launch = powershell_launch(&script, agent_environment(agent, home))?;
+    Ok((launch, args))
+}
+
 pub fn powershell_for_agent(agent: Agent, codex_home: Option<PathBuf>) -> io::Result<Launch> {
     let candidates = agent_command_candidates(agent);
     let permission_flag = full_access_flag(agent);
@@ -429,12 +461,7 @@ pub fn powershell_for_agent(agent: Agent, codex_home: Option<PathBuf>) -> io::Re
         agent.label(),
     )
     .expect("write to PowerShell script string");
-    let codex_env = if agent == Agent::Codex {
-        codex_home.map_or(CodexHome::Default, CodexHome::Custom)
-    } else {
-        CodexHome::Inherit
-    };
-    powershell_launch(&script, codex_env)
+    powershell_launch(&script, agent_environment(agent, codex_home))
 }
 
 fn powershell_launch(script: &str, codex_home: CodexHome) -> io::Result<Launch> {
@@ -568,6 +595,27 @@ mod tests {
             ),
             "a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}f"
         );
+    }
+
+    #[test]
+    fn mobile_agent_uses_only_the_checked_program_and_desktop_approved_flags() {
+        let program = PathBuf::from(r"C:\Agent's CLI\codex.cmd");
+        for agent in Agent::ALL {
+            for full_access in [false, true] {
+                let (shell, args) =
+                    mobile_agent_launch(agent, &program, None, full_access).unwrap();
+                let script = startup_script(&shell);
+                assert!(script.contains(r"& 'C:\Agent''s CLI\codex.cmd'"));
+                assert!(!script.contains("Get-Command"));
+                assert_eq!(script.contains("--"), full_access);
+                if full_access {
+                    assert_eq!(args, [OsString::from(full_access_flag(agent))]);
+                    assert!(script.contains(full_access_flag(agent)));
+                } else {
+                    assert!(args.is_empty());
+                }
+            }
+        }
     }
 
     #[test]

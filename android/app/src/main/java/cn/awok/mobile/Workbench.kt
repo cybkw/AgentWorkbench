@@ -25,6 +25,7 @@ import java.security.cert.CertificateException
 import java.security.cert.CertificateExpiredException
 import java.security.cert.CertificateNotYetValidException
 import java.security.cert.X509Certificate
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
@@ -68,6 +69,13 @@ internal data class WorkbenchState(
     val digits: String = "",
     val paired: Boolean = false,
     val online: Boolean = false,
+    val canCreate: Boolean? = null,
+    val fullAccess: Boolean? = null,
+    val showLaunch: Boolean = false,
+    val launchBusy: Boolean = false,
+    val launchOptions: LaunchOptions? = null,
+    val launchError: String = "",
+    val creation: Creation? = null,
     val sessions: List<Session> = emptyList(),
     val selected: Long? = null,
     val screen: String? = null,
@@ -78,7 +86,7 @@ internal data class WorkbenchState(
 ) {
     val current get() = sessions.firstOrNull { it.id == selected }
     val sending get() = sendingTo != null
-    val canAct get() = online && !sending && !refreshing && screen != null &&
+    val canAct get() = online && !sending && !launchBusy && !refreshing && screen != null &&
         !current?.revision.isNullOrBlank()
     val addressLabel get() = if (tailscaleAddress) "Tailscale · $host" else host
     val networkAdvice get() = if (tailscaleAddress) {
@@ -113,6 +121,129 @@ internal class Workbench(
     private var inFlight: String? = null
     private var pendingCheck: Pair<Session, JSONObject>? = null
     private var authenticated = false
+
+    // Share the single request slot with state polling. Only the first
+    // createSession writes to the desktop. Recovery uses its UUID for reads.
+    private var deferredLaunch: JSONObject? = null
+    private var launchOnWire: JSONObject? = null
+
+    fun openLaunch(): Boolean {
+        if (current.selected != null || current.sending) return false
+        if (current.creation != null) {
+            current = current.copy(showLaunch = true)
+            return true
+        }
+        if (!current.online || current.canCreate != true || current.launchBusy) return false
+        current = current.copy(showLaunch = true, launchError = "", launchOptions = null)
+        requestLaunch(JSONObject().put("type", "launchOptions"))
+        return true
+    }
+
+    fun closeLaunch() {
+        val unsent = deferredLaunch?.optString("type") == "createSession"
+        deferredLaunch = null
+        current = current.copy(showLaunch = false, launchOptions = null, launchError = "",
+            creation = current.creation.takeUnless { unsent }, launchBusy = launchOnWire != null,
+            notice = if (unsent) "已取消，创建请求未发送。" else current.notice)
+    }
+
+    fun dismissCreation() {
+        if (current.launchBusy || current.creation?.status == "starting") return
+        current = current.copy(showLaunch = false, creation = null)
+    }
+
+    fun createSession(projectId: String, agentId: String, accountId: String): Boolean {
+        val options = current.launchOptions ?: return false
+        if (!current.showLaunch || !current.online || current.launchBusy || current.creation != null ||
+            current.canCreate != true || current.fullAccess != options.fullAccess) return false
+        val project = options.projects.singleOrNull { it.id == projectId } ?: return false
+        val agent = options.agents.singleOrNull { it.id == agentId } ?: return false
+        val account = agent.accounts.singleOrNull { it.id == accountId }
+        if (account == null && (agent.accounts.isNotEmpty() || accountId.isNotEmpty())) return false
+        val request = UUID.randomUUID().toString()
+        val summary = listOfNotNull(project.descriptor, agent.label, account?.label).joinToString(" · ")
+        current = current.copy(creation = Creation(request, summary), launchError = "")
+        requestLaunch(JSONObject().put("type", "createSession").put("requestId", request)
+            .put("projectId", project.id).put("agentId", agent.id)
+            .put("accountId", accountId).put("fullAccess", options.fullAccess))
+        return true
+    }
+
+    fun refreshCreation() {
+        val creation = current.creation ?: return
+        if (!current.online || current.launchBusy || current.selected != null || current.sending) return
+        requestLaunch(JSONObject().put("type", "createStatus").put("requestId", creation.requestId))
+    }
+
+    private fun requestLaunch(frame: JSONObject) {
+        current = current.copy(launchBusy = true)
+        deferredLaunch = frame
+        poll()
+    }
+
+    private fun receiveOptions(json: JSONObject) {
+        if (launchOnWire?.optString("type") != "launchOptions") return
+        pollStarted = null
+        launchOnWire = null
+        current = current.copy(launchBusy = false)
+        if (!current.showLaunch) return
+        if (json.opt("ok") != true) {
+            current = current.copy(launchError = json.optString("message", "无法获取启动选项。"))
+            return
+        }
+        val options = LaunchOptions.parse(json)
+        current = if (current.canCreate == true && options.fullAccess == current.fullAccess) {
+            current.copy(launchOptions = options)
+        } else current.copy(launchError = "电脑端权限已变化，请刷新。")
+    }
+
+    private fun receiveCreation(json: JSONObject) {
+        val requestId = launchOnWire?.opt("requestId") as? String ?: return
+        if (json.opt("requestId") != requestId) return
+        pollStarted = null
+        launchOnWire = null
+        // The user can open a new terminal from the list before its status
+        // reply arrives. Release the wire slot without restoring the wizard.
+        val creation = current.creation
+        if (creation == null || creation.requestId != requestId) {
+            current = current.copy(launchBusy = false)
+            poll()
+            return
+        }
+        val id = (json.opt("id") as? Number)?.toString()?.toLongOrNull()?.takeIf { it > 0 }
+        val phase = json.optString("status")
+        val known = (json.opt("ok") == true || json.opt("ok") == false && phase == "failed") &&
+            phase in listOf("starting", "ready", "attention", "failed") &&
+            (phase != "ready" || id != null) &&
+            (creation.id == null || id == null || creation.id == id)
+        val next = creation.copy(
+            status = if (known) phase else "unknown",
+            id = if (known) id ?: creation.id else creation.id,
+            message = json.optString("message", "")
+        )
+        current = current.copy(creation = next, launchBusy = false, launchOptions = null)
+        // Do not start a tight state -> status -> state loop during startup.
+        if (next.status != "starting" || current.selected != null) poll()
+    }
+
+    private fun afterSnapshot() {
+        if (current.launchOptions != null &&
+            (current.canCreate != true || current.launchOptions?.fullAccess != current.fullAccess)) {
+            if (deferredLaunch?.optString("type") == "createSession") {
+                deferredLaunch = null
+                current = current.copy(creation = null, launchBusy = false)
+            }
+            current = current.copy(launchOptions = null, launchError = "电脑端权限已变化，未创建会话。")
+        }
+        val creation = current.creation
+        when {
+            deferredLaunch != null || current.selected != requestedSession -> poll()
+            current.selected != null || creation == null -> return
+            creation.status == "starting" -> refreshCreation()
+            creation.status == "ready" && current.showLaunch && creation.id != null &&
+                current.sessions.any { it.id == creation.id } -> select(creation.id)
+        }
+    }
 
     fun pair(value: String) {
         val target = Pairing.parse(value)
@@ -232,7 +363,8 @@ internal class Workbench(
                 loop = viewModelScope.launch {
                     while (authenticated) {
                         val now = nowMillis()
-                        if ((pollStarted?.let { now - it > 8_000 } == true) ||
+                        val budget = if (launchOnWire != null) 15_000 else 8_000
+                        if ((pollStarted?.let { now - it > budget } == true) ||
                             (inFlight != null && now - sentAt > 15_000)) {
                             retry("等待工作台响应超时。${current.networkAdvice}")
                             break
@@ -242,8 +374,11 @@ internal class Workbench(
                     }
                 }
             }
+            "launchOptions" -> receiveOptions(json)
+            "createStatus" -> receiveCreation(json)
             "state" -> {
                 check(authenticated)
+                if (pollStarted == null || launchOnWire != null) return
                 pollStarted = null
                 attempts = 0
                 val snapshot = Snapshot.parse(json)
@@ -253,6 +388,8 @@ internal class Workbench(
                 }
                 current = current.copy(
                     sessions = snapshot.sessions, selected = selected, online = true, connectionIssue = "",
+                    canCreate = json.opt("canCreate") as? Boolean,
+                    fullAccess = json.opt("fullAccess") as? Boolean,
                     notice = current.noticeFor(selected),
                     refreshing = false,
                     screen = snapshot.screen.takeIf {
@@ -265,7 +402,7 @@ internal class Workbench(
                     else current = current.copy(sendingTo = null, problem = true,
                         notice = "#${expected.id} 会话或画面已变化，操作未发送。")
                 }
-                if (current.selected != requestedSession) poll()
+                afterSnapshot()
             }
             "result" -> {
                 check(authenticated)
@@ -285,6 +422,13 @@ internal class Workbench(
     private fun poll() {
         if (!authenticated || pollStarted != null || inFlight != null) return
         pollStarted = nowMillis()
+        deferredLaunch?.let { frame ->
+            deferredLaunch = null
+            launchOnWire = frame
+            if (frame.getString("type") == "createSession") current = current.copy(launchOptions = null)
+            send(frame)
+            return
+        }
         requestedSession = current.selected
         send(JSONObject().put("type", "state").put("id", requestedSession))
     }
@@ -295,6 +439,8 @@ internal class Workbench(
 
     fun select(id: Long?) {
         if (id != null && current.sessions.none { it.id == id }) return
+        if (current.showLaunch) closeLaunch()
+        if (id != null && id == current.creation?.id) current = current.copy(creation = null)
         if (pendingCheck != null) {
             pendingCheck = null
             current = current.copy(sendingTo = null, problem = true,
@@ -329,6 +475,16 @@ internal class Workbench(
         socket = null
         authenticated = false
         pollStarted = null
+        val unsent = deferredLaunch?.optString("type") == "createSession"
+        val creation = current.creation.takeUnless { unsent }
+        current = current.copy(launchBusy = false, launchOptions = null, creation = creation,
+            launchError = when {
+                unsent -> "连接中断，创建请求未发送。"
+                current.showLaunch && creation == null -> "连接已中断，请刷新启动选项。"
+                else -> ""
+            })
+        deferredLaunch = null
+        launchOnWire = null
         val warning = when {
             inFlight != null -> "#${current.sendingTo} 未收到回执，请核对终端。未自动重发。"
             pendingCheck != null -> "#${current.sendingTo} 连接已中断，操作未发送。"

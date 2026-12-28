@@ -46,13 +46,13 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 
 private val Ink = Color(0xff0b1018)
-private val Panel = Color(0xff161f2c)
-private val Mint = Color(0xff65e6ca)
-private val Light = Color(0xffecf2fa)
-private val Muted = Color(0xffa5b4c8)
-private val Gold = Color(0xffffc675)
+internal val Panel = Color(0xff161f2c)
+internal val Mint = Color(0xff65e6ca)
+internal val Light = Color(0xffecf2fa)
+internal val Muted = Color(0xffa5b4c8)
+internal val Gold = Color(0xffffc675)
 private val Blue = Color(0xff86bfff)
-private val Rounded = RoundedCornerShape(18.dp)
+internal val Rounded = RoundedCornerShape(18.dp)
 private val Palette = darkColorScheme(
     primary = Mint, onPrimary = Ink, surface = Panel, onSurface = Light,
     background = Ink, onBackground = Light, onSurfaceVariant = Muted
@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
                     when {
                         state.host.isBlank() -> PairDevice(model)
                         !state.paired -> Pending(state, model)
+                        state.showLaunch -> LaunchScreen(state, model)
                         state.current == null -> Dashboard(state, model)
                         else -> key(state.selected) { Terminal(state, model) }
                     }
@@ -148,7 +149,7 @@ private fun Badge(label: String, color: Color) {
 }
 
 @Composable
-private fun Confirm(title: String, text: String, dismiss: () -> Unit, approve: () -> Unit) {
+internal fun Confirm(title: String, text: String, dismiss: () -> Unit, approve: () -> Unit) {
     AlertDialog(onDismissRequest = dismiss, title = { Text(title) }, text = { Text(text) },
         dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
         confirmButton = { Button(onClick = { dismiss(); approve() }) { Text("确认") } })
@@ -286,12 +287,29 @@ private fun SessionStatus(session: Session) {
 private fun Dashboard(state: WorkbenchState, model: Workbench) {
     LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
-            Text("工作台", color = Light, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("工作台", color = Light, fontSize = 28.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f))
+                if (state.canCreate == true && state.creation == null) {
+                    Button(enabled = state.online && !state.launchBusy && !state.sending,
+                        onClick = { model.openLaunch() }) { Text("新建会话") }
+                }
+            }
             Text("${state.addressLabel}  ·  ${state.sessions.size} 个会话", color = Muted, fontSize = 14.sp,
                 modifier = Modifier.padding(top = 6.dp))
         }
+        if (state.creation != null) item {
+            CreationCard(state.creation) { model.openLaunch() }
+        } else if (state.canCreate == false && state.online) item {
+            Text("如需新建会话，请在电脑端的「手机连接」中开启权限。", color = Gold, fontSize = 14.sp)
+        }
         if (state.sessions.isEmpty()) item {
-            Text(if (state.online) "当前没有活跃会话。请先在电脑上启动 Agent。" else "正在同步会话…",
+            Text(when {
+                !state.online -> "正在同步会话…"
+                state.creation != null -> "暂时没有活跃会话。"
+                state.canCreate == true -> "暂无活跃会话。点击「新建会话」启动 Agent。"
+                else -> "当前没有活跃会话。请先在电脑上启动 Agent。"
+            },
                 color = Muted, modifier = Modifier.padding(vertical = 24.dp))
         }
         state.sessions.groupBy { it.project }.forEach { (project, sessions) ->

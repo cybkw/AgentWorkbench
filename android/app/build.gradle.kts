@@ -11,8 +11,8 @@ android {
         applicationId = "cn.awok.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.0"
+        versionCode = 4
+        versionName = "0.3.0"
     }
     buildFeatures { compose = true }
     compileOptions {
@@ -22,6 +22,17 @@ android {
 }
 
 kotlin { jvmToolchain(17) }
+
+// AGP 8.9 exposes the APK filename only on the output implementation.
+// Keep Release marked unsigned until package-release.ps1 has signed it.
+androidComponents {
+    onVariants(selector().withBuildType("debug")) { variant ->
+        variant.outputs.forEach { output ->
+            val name = output.versionName.map { "AWok-Mobile-$it-debug.apk" }
+            (output as com.android.build.api.variant.impl.VariantOutputImpl).outputFileName.set(name)
+        }
+    }
+}
 
 dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")

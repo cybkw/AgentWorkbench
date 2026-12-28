@@ -4,6 +4,7 @@ pub use awok_remote::tailscale::Status as TailStatus;
 use awok_remote::{Request, Server};
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
+mod create;
 mod network;
 pub use network::{Address, Link};
 
@@ -27,6 +28,17 @@ pub struct Remote {
     serial: u64,
     accepted: HashSet<String>,
     pending: Option<(Request, Draft)>,
+    grant: Option<Arc<LaunchGrant>>,
+    option_keys: std::hash::RandomState,
+    awaiting_options: Option<Request>,
+    creations: HashMap<String, create::Creation>,
+}
+
+// Only Remote owns a strong reference. Revoking a pairing or changing its
+// permissions invalidates even a slow, still-pending launch on another thread.
+#[derive(Default)]
+pub(super) struct LaunchGrant {
+    pub(super) full_access: bool,
 }
 
 #[derive(Default, PartialEq, Eq, Clone, Copy)]
@@ -48,6 +60,26 @@ pub enum Phase {
 }
 
 impl Remote {
+    pub fn can_create(&self) -> bool {
+        self.grant.is_some()
+    }
+
+    pub fn full_access(&self) -> bool {
+        self.grant.as_ref().is_some_and(|g| g.full_access)
+    }
+
+    pub fn set_can_create(&mut self, allow: bool) {
+        if self.can_create() != allow {
+            self.grant = allow.then(Arc::default);
+        }
+    }
+
+    pub fn set_full_access(&mut self, allow: bool) {
+        if self.can_create() && self.full_access() != allow {
+            self.grant = Some(Arc::new(LaunchGrant { full_access: allow }));
+        }
+    }
+
     pub fn open_panel(&mut self) {
         self.panel = true;
         self.choose(self.mode);
@@ -122,6 +154,9 @@ impl Remote {
     }
 
     pub fn confirm(&mut self, digits: &str, allow: bool) {
+        if !allow {
+            self.set_can_create(false);
+        }
         if let Some(server) = &self.server {
             server.confirm(digits, allow);
         }
@@ -143,6 +178,11 @@ impl Remote {
             Phase::Expired
         };
         if phase != self.phase {
+            // confirm() consumes the one-shot sender before the network thread
+            // publishes Online. A brief Expired between those events is normal.
+            if matches!(phase, Phase::Scan(_) | Phase::Verify(_)) {
+                self.set_can_create(false);
+            }
             self.qr = match &phase {
                 Phase::Scan(uri) => {
                     qrcodegen::QrCode::encode_text(uri, qrcodegen::QrCodeEcc::Medium).ok()
@@ -343,14 +383,11 @@ impl State {
                 "revision": if id == Some(s.id) { self.remote.serial.to_string() } else { String::new() }
             }))
         }).collect::<Vec<_>>();
-        json!({"type":"state","sessions":sessions,"id":id,"screen":screen.trim_end()})
+        json!({"type":"state","sessions":sessions,"id":id,"screen":screen.trim_end(),
+               "canCreate": self.remote.can_create(), "fullAccess": self.remote.full_access()})
     }
 
-    fn remote_action(
-        &mut self,
-        body: &Value,
-        request_id: &str,
-    ) -> Result<Option<Draft>, &'static str> {
+    fn check_new_request(&self, request_id: &str) -> Result<(), &'static str> {
         if !(16..=64).contains(&request_id.len())
             || !request_id
                 .bytes()
@@ -365,6 +402,15 @@ impl State {
         if self.remote.accepted.len() >= 16384 {
             return Err("本次操作次数已达上限，请重新配对");
         }
+        Ok(())
+    }
+
+    fn remote_action(
+        &mut self,
+        body: &Value,
+        request_id: &str,
+    ) -> Result<Option<Draft>, &'static str> {
+        self.check_new_request(request_id)?;
         let id = body["id"].as_u64().ok_or("无效会话")?;
         let (view, screen) = self.remote_view(id).ok_or("会话已离线")?;
         if body["revision"]
@@ -533,6 +579,13 @@ impl State {
             return false;
         }
         let changed = self.remote.refresh();
+        if let Some(req) = self.remote.awaiting_options.take()
+            && req.active()
+            && self.remote.phase == Phase::Online
+        {
+            self.reply_launch_options(req);
+            return changed;
+        }
         if let Some((request, mut draft)) = self.remote.pending.take()
             && request.active()
             && self.remote.phase == Phase::Online
@@ -555,6 +608,19 @@ impl State {
         if req.body["type"] == "state" {
             let response = self.remote_state(req.body["id"].as_u64());
             req.reply(response);
+        } else if req.body["type"] == "launchOptions" {
+            if self.remote.can_create() {
+                self.refresh_launcher_discovery();
+            }
+            self.reply_launch_options(req);
+        } else if matches!(
+            req.body["type"].as_str(),
+            Some("createSession" | "createStatus")
+        ) {
+            let before = self.launching();
+            let response = self.remote_creation(&req.body);
+            req.reply(response);
+            return changed || before != self.launching();
         } else {
             let id = req.body["requestId"]
                 .as_str()
