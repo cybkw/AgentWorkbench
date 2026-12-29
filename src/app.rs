@@ -351,19 +351,20 @@ impl Session {
         let next = self.detected.and_then(|agent| {
             let screen = self.display.live_screen();
             let previous = self.agent.filter(|(current, _)| *current == agent);
-            if (new_shell_prompt || previous.is_none()) && agent_status::shell_is_at_prompt(&screen)
-            {
+            let at_shell_prompt = agent_status::shell_is_at_prompt(&screen);
+            if (new_shell_prompt || previous.is_none()) && at_shell_prompt {
                 return None;
             }
-            self.handover_observed = agent_status::handover_composer_status(agent, &screen);
-            if self.handover_observed == Some(Status::Ready) {
-                self.handover_empty = agent_status::handover_composer_empty(agent, &screen);
+            let observation = agent_status::observe(agent, &screen);
+            if !at_shell_prompt {
+                self.handover_observed = observation.status;
+                self.handover_empty = observation.composer_empty;
             }
             let previous_status = previous.map_or(Status::Ready, |(_, status)| status);
             if previous_status == Status::Ready {
                 self.saw_work = false;
             }
-            let mut status = agent_status::status(agent, previous_status, &screen);
+            let mut status = observation.next_status(previous_status);
             if previous.is_none()
                 && status == Status::Ready
                 && !self.handover_empty
@@ -578,6 +579,7 @@ pub struct State {
     pub sidebar_pinned_collapsed: bool,
     pub sidebar_other_collapsed: bool,
     pub window_width: f32,
+    pub window_focused: bool,
     pub outline_open: Option<bool>,
     pub parallel_watch_open: bool,
     pub watch_popup: bool,
@@ -705,6 +707,7 @@ impl State {
             sidebar_pinned_collapsed: false,
             sidebar_other_collapsed: false,
             window_width: 1240.0,
+            window_focused: false,
             outline_open: None,
             parallel_watch_open: true,
             watch_popup: false,
@@ -4314,6 +4317,30 @@ mod tests {
                 .unwrap();
             assert!(matches!(job.stage, HandoverStage::SubmittingTarget { .. }));
         }
+    }
+
+    #[test]
+    fn observing_a_shell_prompt_clears_handover_evidence_before_the_next_epoch() {
+        let mut state = State::for_test();
+        let id = state.add_session_for_test(0, PathBuf::new(), None);
+        let session = state.session_mut(id).unwrap();
+        session.detected = Some(Agent::Codex);
+        session.display.process("›\r\n? for shortcuts".as_bytes());
+        assert!(session.observe_agent());
+        assert!(session.handover_empty);
+
+        session.agent = Some((Agent::Codex, Status::Working));
+        session.display.process(b"\r\nPS F:\\workspace> ");
+        assert!(session.observe_agent());
+        assert_eq!(session.agent, Some((Agent::Codex, Status::Done)));
+        assert_eq!(session.handover_observed, None);
+        assert!(!session.handover_empty);
+
+        session.display.process(b"\x1b]9;9;F:\\workspace\x07");
+        assert!(session.observe_agent());
+        assert_eq!(session.agent, None);
+        assert!(!session.observe_agent());
+        assert_eq!(session.agent, None);
     }
 
     #[test]

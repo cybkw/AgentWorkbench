@@ -423,10 +423,12 @@ pub(crate) fn install_window_controls(window: &WindowHandle) {
     }
 }
 
-pub(crate) fn show_main_window() {
-    if let Some(window) = MAIN_WINDOW.with_borrow(Clone::clone) {
-        window.open();
-    }
+pub(crate) fn show_main_window() -> bool {
+    let Some(window) = MAIN_WINDOW.with_borrow(Clone::clone) else {
+        return false;
+    };
+    window.open();
+    true
 }
 
 unsafe fn tray_icon_handle(hwnd: HWND) -> HICON {
@@ -490,9 +492,11 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 unsafe fn restore_from_tray(hwnd: HWND) {
     unsafe {
         remove_tray_icon(hwnd);
-        ShowWindow(hwnd, SW_SHOW);
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
+        if !show_main_window() {
+            ShowWindow(hwnd, SW_SHOW);
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
     }
 }
 
@@ -550,7 +554,12 @@ unsafe extern "system" fn subclass(
     if message == WM_AWB_MINIMIZE_TO_TRAY {
         unsafe {
             if TRAY_ICON_ACTIVE.load(Ordering::Acquire) || add_tray_icon(hwnd) {
-                ShowWindow(hwnd, SW_HIDE);
+                // Hiding only the HWND leaves Rune presenting every terminal update.
+                if let Some(window) = MAIN_WINDOW.with_borrow(Clone::clone) {
+                    window.hide();
+                } else {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
             } else if PostMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE as WPARAM, 0) == 0 {
                 ShowWindow(hwnd, SW_MINIMIZE);
             }

@@ -48,6 +48,12 @@ pub enum TerminalEvent {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Default)]
+struct EventWaker {
+    callback: Mutex<Option<Wake>>,
+    pending: AtomicBool,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum CodexHome {
     Inherit,
@@ -59,7 +65,7 @@ pub struct TerminalSession {
     input: InputQueue,
     events: Receiver<TerminalEvent>,
     control: Arc<Control>,
-    waker: Arc<Mutex<Option<Wake>>>,
+    waker: Arc<EventWaker>,
     codex_home: CodexHome,
     prompt_endpoint: Option<Endpoint>,
 }
@@ -146,7 +152,7 @@ impl TerminalSession {
                 dimensions: AtomicU32::new(pack_size(80, 24)),
                 watch_processes: AtomicBool::new(false),
             }),
-            waker: Arc::new(Mutex::new(None)),
+            waker: Arc::default(),
             codex_home: CodexHome::Inherit,
             prompt_endpoint: None,
         };
@@ -204,7 +210,7 @@ impl TerminalSession {
         });
         let (input, input_rx) = InputQueue::new();
         let (output_tx, events) = mpsc::sync_channel(128);
-        let waker = Arc::new(Mutex::new(None));
+        let waker = Arc::new(EventWaker::default());
 
         let reader_waker = Arc::clone(&waker);
         let reader_output = output_tx.clone();
@@ -323,8 +329,13 @@ impl TerminalSession {
 
     pub fn set_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         let wake: Wake = Arc::new(wake);
-        *self.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&wake));
+        *self
+            .waker
+            .callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&wake));
         // Output may already be queued since this callback is set after startup.
+        self.waker.pending.swap(false, Ordering::Acquire);
         wake();
     }
 
@@ -365,9 +376,16 @@ impl TerminalSession {
         self.control.signal()
     }
 
-    /// Drain output for every running session to keep the ConPTY pipes flowing.
+    /// Drain through Empty or schedule another poll if the UI budget runs out.
     pub fn try_recv(&self) -> Result<TerminalEvent, TryRecvError> {
-        self.events.try_recv()
+        match self.events.try_recv() {
+            Err(TryRecvError::Empty) if self.waker.pending.swap(false, Ordering::Acquire) => {
+                // A send between the empty read and rearming may have skipped its wake.
+                // Recheck after acquiring that send. Later sends will wake us directly.
+                self.events.try_recv()
+            }
+            event => event,
+        }
     }
 }
 
@@ -378,7 +396,7 @@ impl Drop for TerminalSession {
     }
 }
 
-fn read_output(mut pipe: File, events: SyncSender<TerminalEvent>, waker: &Mutex<Option<Wake>>) {
+fn read_output(mut pipe: File, events: SyncSender<TerminalEvent>, waker: &EventWaker) {
     let mut buffer = [0; 8192];
     let mut receiver_alive = true;
     loop {
@@ -404,8 +422,16 @@ fn read_output(mut pipe: File, events: SyncSender<TerminalEvent>, waker: &Mutex<
     }
 }
 
-fn notify(waker: &Mutex<Option<Wake>>) {
-    let callback = waker.lock().unwrap_or_else(|e| e.into_inner()).clone();
+fn notify(waker: &EventWaker) {
+    // Publish every send, including those covered by an earlier wake.
+    if waker.pending.swap(true, Ordering::Release) {
+        return;
+    }
+    let callback = waker
+        .callback
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     if let Some(callback) = callback {
         callback();
     }
@@ -440,7 +466,7 @@ impl Control {
         child: &ChildProcess,
         include_root: bool,
         events: &SyncSender<TerminalEvent>,
-        waker: &Mutex<Option<Wake>>,
+        waker: &EventWaker,
     ) -> Option<COORD> {
         let process = child.process.as_raw_handle();
         let port = self.port.as_raw_handle();
@@ -597,7 +623,7 @@ impl EvidenceWatch {
         job: HANDLE,
         root_pid: u32,
         events: &SyncSender<TerminalEvent>,
-        waker: &Mutex<Option<Wake>>,
+        waker: &EventWaker,
     ) {
         if !self.next_check.is_some_and(|time| time <= Instant::now()) {
             return;
@@ -1170,6 +1196,83 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         assert_eq!(queue.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn event_wakes_coalesce_until_the_session_drains() {
+        let (sender, events) = mpsc::sync_channel(128);
+        let mut session = TerminalSession::from_test_events(events);
+        sender.send(TerminalEvent::Output(vec![])).unwrap();
+        notify(&session.waker);
+        let (wake, wakes) = mpsc::channel();
+        session.set_waker(move || wake.send(()).unwrap());
+        assert_eq!(wakes.try_iter().count(), 1);
+        assert!(matches!(session.try_recv(), Ok(TerminalEvent::Output(_))));
+
+        for byte in 0..128 {
+            sender.send(TerminalEvent::Output(vec![byte])).unwrap();
+            notify(&session.waker);
+        }
+        assert_eq!(wakes.try_iter().count(), 1);
+        for byte in 0..128 {
+            assert!(matches!(session.try_recv(), Ok(TerminalEvent::Output(b)) if b == [byte]));
+            if byte == 0 {
+                // A poll budget can run out with unread events still queued.
+                sender
+                    .send(TerminalEvent::Processes(Arc::default()))
+                    .unwrap();
+                notify(&session.waker);
+            }
+        }
+        assert!(matches!(
+            session.try_recv(),
+            Ok(TerminalEvent::Processes(_))
+        ));
+        assert!(matches!(session.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(wakes.try_iter().count(), 0);
+
+        sender.send(TerminalEvent::Exited).unwrap();
+        notify(&session.waker);
+        assert_eq!(wakes.try_iter().count(), 1);
+        assert!(matches!(session.try_recv(), Ok(TerminalEvent::Exited)));
+    }
+
+    #[test]
+    fn output_reader_wakes_across_empty_and_full_queue_boundaries() {
+        let (read, write) = pipe().unwrap();
+        let (sender, events) = mpsc::sync_channel(1);
+        let mut session = TerminalSession::from_test_events(events);
+        let (wake, wakes) = mpsc::channel();
+        session.set_waker(move || wake.send(()).unwrap());
+        let waker = Arc::clone(&session.waker);
+        let reader = thread::spawn(move || read_output(read.into(), sender, &waker));
+        let writer = thread::spawn(move || {
+            let mut pipe = File::from(write);
+            for byte in 0..=255 {
+                pipe.write_all(&[byte; 1024]).unwrap();
+                thread::yield_now();
+            }
+        });
+
+        let mut output = Vec::new();
+        'drain: loop {
+            wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+            loop {
+                match session.try_recv() {
+                    Ok(TerminalEvent::Output(bytes)) => output.extend(bytes),
+                    Ok(TerminalEvent::Exited) => break 'drain,
+                    Err(TryRecvError::Empty) => break,
+                    _ => panic!("unexpected pipe event or disconnect before exit"),
+                }
+            }
+        }
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert!(
+            output
+                .into_iter()
+                .eq((0u8..=255).flat_map(|byte| [byte; 1024]))
+        );
     }
 
     #[test]

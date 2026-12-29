@@ -53,99 +53,97 @@ pub fn visible_links(screen: &mut vt100::Screen) -> Vec<TerminalLink> {
     if !line.partial {
         for offset in (1..=wrapped_prefix).rev() {
             screen.set_scrollback(saved + offset);
-            line.push_row(screen, 0, -(offset as isize), cols);
+            line.append_row(screen, 0, cols, false);
         }
     }
     screen.set_scrollback(saved);
-    let visible_end = usize::from(rows) * usize::from(cols);
     for row in 0..rows {
-        line.push_row(screen, row, row as isize, cols);
+        if !line.partial {
+            line.append_row(screen, row, cols, true);
+        }
         if !screen.row_wrapped(row) {
-            line.finish(cols, visible_end, &mut links);
+            line.finish(cols, &mut links);
         }
     }
-    if screen.row_wrapped(rows - 1) {
-        if saved == 0 {
-            line.finish(cols, visible_end, &mut links);
-        } else {
-            for offset in 1..=saved.min(128) {
-                screen.set_scrollback(saved - offset);
-                line.push_row(
-                    screen,
-                    rows - 1,
-                    (usize::from(rows) - 1 + offset) as isize,
-                    cols,
-                );
-                if !screen.row_wrapped(rows - 1) || offset == saved {
-                    line.finish(cols, visible_end, &mut links);
-                    break;
-                }
+    if screen.row_wrapped(rows - 1) && !line.partial {
+        let mut complete = saved == 0;
+        for offset in 1..=saved.min(128) {
+            screen.set_scrollback(saved - offset);
+            line.append_row(screen, rows - 1, cols, false);
+            if !screen.row_wrapped(rows - 1) || offset == saved {
+                complete = true;
+                break;
             }
         }
+        screen.set_scrollback(saved);
+        if complete {
+            line.finish(cols, &mut links);
+        }
     }
-    screen.set_scrollback(saved);
     links
 }
 
 #[derive(Default)]
 struct LogicalLine {
     text: String,
-    glyphs: Vec<(usize, Range<isize>)>,
+    visible: Vec<VisibleRow>,
+    multibyte: Vec<MultibyteCell>,
     partial: bool,
 }
 
 impl LogicalLine {
-    fn push_row(&mut self, screen: &vt100::Screen, row: u16, logical_row: isize, cols: u16) {
-        if self.partial {
-            return;
-        }
-        let row_start = logical_row * cols as isize;
-        let Some(last) = (0..cols).rfind(|&col| {
-            screen
-                .cell(row, col)
-                .is_some_and(|cell| !cell.contents().is_empty())
-        }) else {
-            return;
-        };
-        for col in 0..=last {
-            let cell = screen.cell(row, col);
-            if cell.is_some_and(vt100::Cell::is_wide_continuation) {
+    fn append_row(&mut self, screen: &vt100::Screen, row: u16, cols: u16, visible: bool) {
+        let start = self.text.len();
+        let first = self.multibyte.len();
+        let mut next = 0;
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                break;
+            };
+            if !cell.has_contents() || cell.is_wide_continuation() {
                 continue;
             }
-            let start = row_start + col as isize;
-            let width = if cell.is_some_and(vt100::Cell::is_wide) {
-                2
-            } else {
-                1
-            };
-            self.glyphs.push((self.text.len(), start..start + width));
-            match cell
-                .map(vt100::Cell::contents)
-                .filter(|text| !text.is_empty())
-            {
-                Some(text) => self.text.push_str(text),
-                None => self.text.push(' '),
+            // Materialize gaps between cells, but leave trailing blanks out of soft wraps.
+            if col > next {
+                self.text
+                    .extend(std::iter::repeat_n(' ', usize::from(col - next)));
             }
+            let contents = cell.contents();
+            next = col + if cell.is_wide() { 2 } else { 1 };
+            if visible && contents.len() > 1 {
+                self.multibyte.push(MultibyteCell {
+                    start: self.text.len(),
+                    len: contents.len() as u16,
+                    end_col: next,
+                });
+            }
+            self.text.push_str(contents);
+        }
+        if visible && self.text.len() != start {
+            self.visible.push(VisibleRow {
+                row,
+                bytes: start..self.text.len(),
+                multibyte: first..self.multibyte.len(),
+            });
         }
     }
 
-    fn finish(&mut self, cols: u16, visible_end: usize, links: &mut Vec<TerminalLink>) {
+    fn finish(&mut self, cols: u16, links: &mut Vec<TerminalLink>) {
+        let cols = usize::from(cols);
         for (bytes, target) in targets(&self.text) {
-            let start = self.glyphs.partition_point(|(byte, _)| *byte < bytes.start);
-            let end = self.glyphs.partition_point(|(byte, _)| *byte < bytes.end);
-            let mut cells: Vec<Range<usize>> = Vec::new();
-            for (_, glyph) in &self.glyphs[start..end] {
-                if glyph.start < 0 || glyph.start >= visible_end as isize {
-                    continue;
+            let mut cells = Vec::new();
+            let first = self
+                .visible
+                .partition_point(|row| row.bytes.end <= bytes.start);
+            for row in &self.visible[first..] {
+                if row.bytes.start >= bytes.end {
+                    break;
                 }
-                let (start, end) = (glyph.start as usize, glyph.end as usize);
-                if let Some(prior) = cells.last_mut()
-                    && prior.end == start
-                    && start % usize::from(cols) != 0
-                {
-                    prior.end = end;
-                } else {
-                    cells.push(start..end);
+                let base = usize::from(row.row) * cols;
+                let start = row.column(&self.multibyte, bytes.start.max(row.bytes.start));
+                let end = row.column(&self.multibyte, bytes.end.min(row.bytes.end));
+                if start < end {
+                    cells.push(base + start..base + end);
                 }
             }
             if !cells.is_empty() {
@@ -153,31 +151,110 @@ impl LogicalLine {
             }
         }
         self.text.clear();
-        self.glyphs.clear();
+        self.visible.clear();
+        self.multibyte.clear();
         self.partial = false;
+    }
+}
+
+// ASCII runs map directly to columns. Only multi-byte cells change the
+// distance between a byte offset and its column in the terminal.
+struct MultibyteCell {
+    start: usize,
+    len: u16,
+    end_col: u16,
+}
+
+struct VisibleRow {
+    row: u16,
+    bytes: Range<usize>,
+    multibyte: Range<usize>,
+}
+
+impl VisibleRow {
+    fn column(&self, cells: &[MultibyteCell], byte: usize) -> usize {
+        let cells = &cells[self.multibyte.clone()];
+        let end = cells.partition_point(|cell| cell.start < byte);
+        if let Some(cell) = cells[..end].last() {
+            usize::from(cell.end_col) + byte.saturating_sub(cell.start + usize::from(cell.len))
+        } else {
+            byte - self.bytes.start
+        }
+    }
+}
+
+const MAX_TARGET_BYTES: usize = 8192;
+
+#[derive(Default)]
+struct Quote {
+    end: usize,
+    path_from: usize,
+    web_from: usize,
+}
+
+impl Quote {
+    fn target(&mut self, text: &str, start: usize) -> Option<LinkTarget> {
+        let candidate = &text[start..self.end];
+        if candidate.len() > MAX_TARGET_BYTES || candidate.starts_with(['/', '\\']) {
+            return None;
+        }
+        if start >= self.web_from && is_web(candidate) {
+            return Some(LinkTarget::Web(candidate.to_owned()));
+        }
+        if start < self.path_from {
+            return None;
+        }
+        if let Some(path) = local_path(candidate) {
+            return Some(LinkTarget::Local(path));
+        }
+
+        // Nested openers share this suffix. A URL cannot contain whitespace.
+        // A rejected relative path can only become valid by dropping an illegal
+        // character, or by exposing a drive letter immediately before a colon.
+        self.web_from = candidate
+            .rfind(char::is_whitespace)
+            .map_or(start, |i| start + i + 1);
+        self.path_from = strip_location(candidate)
+            .rfind(invalid_path_char)
+            .map_or(self.end, |i| start + i.saturating_sub(1));
+        None
     }
 }
 
 fn targets(text: &str) -> impl Iterator<Item = (Range<usize>, LinkTarget)> {
     let mut offset = 0;
+    let mut marker = 0;
+    // Cache the next closer for each opener. The end of the line also caches a miss.
+    let mut quotes = [
+        ('`', '`', Quote::default()),
+        ('"', '"', Quote::default()),
+        ('\'', '\'', Quote::default()),
+        ('“', '”', Quote::default()),
+        ('‘', '’', Quote::default()),
+        ('<', '>', Quote::default()),
+    ];
     std::iter::from_fn(move || {
         while let Some(first) = text[offset..].chars().next() {
+            // Every URL, qualified path or filename with an extension has one of these.
+            if marker <= offset {
+                marker = offset + text[offset..].find(['.', '/', '\\'])?;
+            }
             let start = offset;
             offset += first.len_utf8();
-            let closing = match first {
-                '`' | '"' | '\'' => Some(first),
-                '“' => Some('”'),
-                '‘' => Some('’'),
-                '<' => Some('>'),
-                _ => None,
-            };
-            if let Some(closing) = closing
-                && let Some(length) = text[offset..].find(closing)
+            if let Some((_, closing, quote)) = quotes.iter_mut().find(|(open, _, _)| *open == first)
             {
-                let inner = offset..offset + length;
-                if let Some(target) = parse_target(&text[inner.clone()]) {
-                    offset = inner.end + closing.len_utf8();
-                    return Some((inner, target));
+                if quote.end < offset {
+                    quote.end = text[offset..]
+                        .find(*closing)
+                        .map_or(text.len(), |n| offset + n);
+                }
+                if quote.end < text.len()
+                    && marker < quote.end
+                    && let Some(target) = quote.target(text, offset)
+                {
+                    let span = offset..quote.end;
+                    offset = quote.end + closing.len_utf8();
+                    return Some((span, target));
                 }
                 // A quote may delimit prose containing several independent links.
                 continue;
@@ -186,6 +263,9 @@ fn targets(text: &str) -> impl Iterator<Item = (Range<usize>, LinkTarget)> {
                 continue;
             }
             offset = start + token_len(&text[start..]);
+            if marker >= offset {
+                continue;
+            }
             let emphasis = text[..start]
                 .bytes()
                 .rev()
@@ -275,15 +355,16 @@ fn trim_token(text: &str, emphasis: usize) -> &str {
 }
 
 fn is_web(text: &str) -> bool {
-    text.split_once("://").is_some_and(|(scheme, rest)| {
-        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-            && rest.starts_with(|ch: char| ch.is_alphanumeric() || ch == '[')
-            && !rest.chars().any(char::is_whitespace)
+    ["http://", "https://"].into_iter().any(|scheme| {
+        text.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+            && text[scheme.len()..].starts_with(|ch: char| ch.is_alphanumeric() || ch == '[')
+            && !text[scheme.len()..].chars().any(char::is_whitespace)
     })
 }
 
 fn parse_target(text: &str) -> Option<LinkTarget> {
-    if text.len() > 8192 {
+    if text.len() > MAX_TARGET_BYTES {
         return None;
     }
     if is_web(text) {
@@ -298,8 +379,7 @@ fn looks_like_extension(text: &str) -> bool {
         && text.bytes().any(|ch| ch.is_ascii_alphabetic())
 }
 
-fn local_path(text: &str) -> Option<PathBuf> {
-    let mut path = text;
+fn strip_location(mut path: &str) -> &str {
     // A display location can end in :line or :line:column. Leave a drive colon intact.
     for _ in 0..2 {
         if let Some((base, position)) = path.rsplit_once(':')
@@ -309,14 +389,21 @@ fn local_path(text: &str) -> Option<PathBuf> {
             path = base;
         }
     }
+    path
+}
+
+fn invalid_path_char(ch: char) -> bool {
+    ch.is_control() || matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|')
+}
+
+fn local_path(text: &str) -> Option<PathBuf> {
+    let path = strip_location(text);
     let candidate = Path::new(path);
     let drive = matches!(candidate.components().next(), Some(Component::Prefix(prefix))
         if matches!(prefix.kind(), Prefix::Disk(_)));
     let tail = if drive { &path[2..] } else { path };
     if tail.is_empty()
-        || tail
-            .chars()
-            .any(|ch| ch.is_control() || matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        || tail.chars().any(invalid_path_char)
         || (drive && !candidate.is_absolute())
         || (!drive && candidate.has_root())
     {
@@ -334,6 +421,68 @@ fn local_path(text: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_delimiters_keep_the_last_link_and_its_byte_range() {
+        for opener in ['<', '“', '‘'] {
+            let prefix = opener.to_string().repeat(30_000);
+            let path = "目录/输出.rs";
+            let text = format!("{prefix} {path}:42");
+            let start = prefix.len() + 1;
+            assert_eq!(
+                targets(&text).collect::<Vec<_>>(),
+                [(
+                    start..start + path.len() + 3,
+                    LinkTarget::Local(path.into())
+                )]
+            );
+        }
+
+        let text = "<<<<https://example.org> 文字 “file name.md” ‘dir/a.txt’";
+        assert_eq!(
+            targets(text).map(|(r, _)| &text[r]).collect::<Vec<_>>(),
+            ["https://example.org", "file name.md", "dir/a.txt"]
+        );
+    }
+
+    #[test]
+    fn nested_quotes_preserve_valid_suffixes_and_quoted_filenames() {
+        let prefix = "“".repeat(2700);
+        assert!(targets(&format!("{prefix}x.rs?”")).next().is_none());
+        assert!(targets(&format!("{prefix}file.123”")).next().is_none());
+        for suffix in [r"C:\src\hello.rs:7:1", "HTTPS://example.org/a?b=1"] {
+            let line = format!("{prefix}{suffix}”");
+            assert_eq!(
+                targets(&line).map(|(r, _)| &line[r]).collect::<Vec<_>>(),
+                [suffix]
+            );
+        }
+        let line = "“目录/“笔记 一.md” “? “另一份 文件.rs:7”";
+        assert_eq!(
+            targets(line).map(|(r, _)| &line[r]).collect::<Vec<_>>(),
+            ["目录/“笔记 一.md", "另一份 文件.rs:7"]
+        );
+    }
+
+    #[test]
+    fn links_inside_and_after_quoted_prose_keep_distinct_ranges() {
+        let text =
+            "“无链接” “参考 https://a.test 和 docs/one.md” “two words.md” <https://b.test> /";
+        assert_eq!(
+            targets(text).map(|(r, _)| &text[r]).collect::<Vec<_>>(),
+            [
+                "https://a.test",
+                "docs/one.md",
+                "two words.md",
+                "https://b.test"
+            ]
+        );
+        assert!(
+            targets("plain words，中文内容及标点 ‘hello’ <nothing>")
+                .next()
+                .is_none()
+        );
+    }
 
     #[test]
     fn extracts_paths_and_websites_from_terminal_prose() {
@@ -411,6 +560,23 @@ mod tests {
             resolve_local(&directory, &cwd, Some(project)).unwrap(),
             directory
         );
+    }
+
+    #[test]
+    fn maps_multiple_links_after_wide_combining_and_unfilled_cells() {
+        let mut parser = vt100::Parser::new(2.try_into().unwrap(), 48.try_into().unwrap(), 100);
+        parser.process("中 a.rs e\u{301}.md 目录/b.txt\x1b[1;29Hend.rs".as_bytes());
+        let links = visible_links(parser.screen_mut());
+        assert_eq!(links.len(), 4);
+        for (link, (name, columns)) in links.iter().zip([
+            ("a.rs", 3..7),
+            ("e\u{301}.md", 8..12),
+            ("目录/b.txt", 13..23),
+            ("end.rs", 28..34),
+        ]) {
+            assert_eq!(link.target, LinkTarget::Local(name.into()));
+            assert_eq!(link.cells, [columns]);
+        }
     }
 
     #[test]

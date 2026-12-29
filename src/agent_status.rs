@@ -130,11 +130,40 @@ pub enum Status {
     Blocked,
 }
 
-pub fn status(agent: Agent, previous: Status, live_screen: &str) -> Status {
-    match (observe_status(agent, live_screen), previous) {
-        (Some(Status::Ready), Status::Working | Status::Blocked) => Status::Done,
-        (None | Some(Status::Ready), _) => previous,
-        (Some(status), _) => status,
+pub struct Observation {
+    pub status: Option<Status>,
+    pub composer_empty: bool,
+}
+
+impl Observation {
+    pub fn next_status(&self, previous: Status) -> Status {
+        match (self.status, previous) {
+            (Some(Status::Ready), Status::Working | Status::Blocked) => Status::Done,
+            (None | Some(Status::Ready), _) => previous,
+            (Some(status), _) => status,
+        }
+    }
+}
+
+/// Read one frame. A shell prompt can rule out handover even when the
+/// preceding agent output still establishes a state transition.
+pub fn observe(agent: Agent, live_screen: &str) -> Observation {
+    let mut tail = [""; LIVE_LINE_LIMIT];
+    let lines = live_lines(live_screen, &mut tail);
+    let composer = handover_composer_range(agent, lines);
+    let status = if login_or_trust_gate(agent, lines, composer.as_ref()) {
+        Some(Status::Blocked)
+    } else if agent == Agent::Antigravity {
+        antigravity_live_status(lines)
+    } else {
+        None
+    }
+    .or_else(|| status_from_text(agent, lines));
+    let composer_empty = status == Some(Status::Ready)
+        && composer.is_some_and(|range| empty_composer(agent, &lines[range]));
+    Observation {
+        status,
+        composer_empty,
     }
 }
 
@@ -143,7 +172,7 @@ pub fn handover_composer_status(agent: Agent, live_screen: &str) -> Option<Statu
     if shell_is_at_prompt(live_screen) {
         return None;
     }
-    observe_status(agent, live_screen)
+    observe(agent, live_screen).status
 }
 
 /// Confirm that the active input still contains the staged draft before a retry.
@@ -207,15 +236,11 @@ pub fn exact_draft(agent: Agent, screen: &str, expected: &str) -> bool {
 
 /// Require a fresh empty composer before writing an automated prompt.
 pub fn handover_composer_empty(agent: Agent, live_screen: &str) -> bool {
-    if handover_composer_status(agent, live_screen) != Some(Status::Ready) {
-        return false;
-    }
-    let mut tail = [""; LIVE_LINE_LIMIT];
-    let lines = live_lines(live_screen, &mut tail);
-    let Some(range) = handover_composer_range(agent, lines) else {
-        return false;
-    };
-    let Some((&first, rest)) = lines[range].split_first() else {
+    !shell_is_at_prompt(live_screen) && observe(agent, live_screen).composer_empty
+}
+
+fn empty_composer(agent: Agent, composer: &[&str]) -> bool {
+    let Some((&first, rest)) = composer.split_first() else {
         return false;
     };
     let Some(draft) = composer_first_line(agent, first) else {
@@ -345,22 +370,6 @@ fn live_lines<'a, 'b>(
     lines
 }
 
-fn observe_status(agent: Agent, live_screen: &str) -> Option<Status> {
-    let mut tail = [""; LIVE_LINE_LIMIT];
-    let lines = live_lines(live_screen, &mut tail);
-
-    if login_or_trust_gate(agent, lines) {
-        return Some(Status::Blocked);
-    }
-
-    if agent == Agent::Antigravity {
-        antigravity_live_status(lines)
-    } else {
-        None
-    }
-    .or_else(|| status_from_text(agent, lines))
-}
-
 fn handover_composer_range(agent: Agent, lines: &[&str]) -> Option<Range<usize>> {
     if agent == Agent::Kimi
         && let Some(range) = kimi_box_composer(lines)
@@ -410,10 +419,9 @@ fn handover_composer_range(agent: Agent, lines: &[&str]) -> Option<Range<usize>>
     }
 }
 
-fn login_or_trust_gate(agent: Agent, lines: &[&str]) -> bool {
+fn login_or_trust_gate(agent: Agent, lines: &[&str], composer: Option<&Range<usize>>) -> bool {
     let start = lines.len().saturating_sub(9);
-    let tail = &lines
-        [handover_composer_range(agent, lines).map_or(start, |range| start.max(range.start))..];
+    let tail = &lines[composer.map_or(start, |range| start.max(range.start))..];
     let trust = (has_any(
         tail,
         &[
@@ -925,6 +933,10 @@ fn has_any(lines: &[&str], needles: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status(agent: Agent, previous: Status, live_screen: &str) -> Status {
+        observe(agent, live_screen).next_status(previous)
+    }
 
     fn process(image: &str, command_line: Option<&str>) -> ProcessEvidence {
         ProcessEvidence {

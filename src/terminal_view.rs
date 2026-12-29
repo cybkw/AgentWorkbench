@@ -245,7 +245,6 @@ impl AltScroll {
 pub struct TerminalDisplay {
     parser: vt100::Parser<ShellMetadata>,
     rows: Vec<CachedRow>,
-    copy_text: Rc<str>,
     links: Vec<TerminalLink>,
     link_viewport: Option<LinkViewport>,
     pressed_link: Option<LinkTarget>,
@@ -905,7 +904,6 @@ impl TerminalDisplay {
         let mut display = Self {
             parser: vt100::Parser::new_with_callbacks(rows, cols, 2_000, ShellMetadata::default()),
             rows: Vec::new(),
-            copy_text: Rc::from(""),
             links: Vec::new(),
             link_viewport: None,
             pressed_link: None,
@@ -1332,9 +1330,6 @@ impl TerminalDisplay {
         }
         if selection_changed {
             self.clear_selection();
-        }
-        if changed {
-            self.copy_text = self.text().into();
         }
         if changed || self.link_viewport != Some(viewport) || wraps_below {
             let screen = if let Some(context) = &mut self.context {
@@ -2172,7 +2167,6 @@ pub fn terminal_view_with_trail_layout<S: 'static>(
     let cell_width = (rune::text::advance("MMMM", FONT) / 4.0).max(1.0);
     let app_cursor = screen.application_cursor();
     let bracketed_paste = screen.bracketed_paste();
-    let copy_text = Rc::clone(&display.copy_text);
     let projected = display.rows.iter().map(|row| Rc::clone(&row.row)).collect();
     let mut terminal = grid(cols, cell_width, ROW_HEIGHT, projected)
         .key(terminal_key(id))
@@ -2234,16 +2228,17 @@ pub fn terminal_view_with_trail_layout<S: 'static>(
                 return false;
             }
             if ctrl && !event.mods.alt && event.is_command('c') {
-                if let Some(selected) = display_mut(s).and_then(|display| display.selected_text()) {
-                    if !selected.is_empty() {
-                        tx.copy(selected);
-                        return true;
+                if let Some(display) = display_mut(s) {
+                    match display.selected_text() {
+                        Some(selected) if !selected.is_empty() => {
+                            tx.copy(selected);
+                            return true;
+                        }
+                        None if shift => tx.copy(display.text()),
+                        _ => {}
                     }
-                    if shift {
-                        return true;
-                    }
-                } else if shift {
-                    tx.copy(copy_text.as_ref());
+                }
+                if shift {
                     return true;
                 }
             }
@@ -3415,7 +3410,6 @@ mod tests {
         assert_eq!(display.text(), "second\nthird");
         display.scroll(1);
         assert_eq!(display.text(), "first\nsecond");
-        assert_eq!(&*display.copy_text, "first\nsecond");
         display.scroll(0);
         assert_eq!(display.text(), "second\nthird");
         display.resize(14, 4);
@@ -4118,6 +4112,60 @@ mod tests {
         display.process(b"\x1b[1;2HB");
         display.refresh();
         assert_eq!(display.selected_text(), None);
+    }
+
+    #[test]
+    fn ctrl_shift_c_copies_the_current_viewport_or_selection_without_sending_input() {
+        let mut display = TerminalDisplay::new(20, 2);
+        display.process("first\r\n第二行\r\nthird".as_bytes());
+        display.refresh();
+        let clipboard = rune::clipboard::memory();
+        let mut runtime = rune::Runtime::new(
+            display,
+            |display: &TerminalDisplay, _| {
+                terminal_view(
+                    display,
+                    1,
+                    |_, _| panic!("copy must not send terminal input"),
+                    |_, _, _| {},
+                    |_, _| {},
+                    |d| Some(d),
+                )
+            },
+            (400.0, 160.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.use_clipboard(&clipboard);
+        runtime.frame(0.0);
+        runtime.update(|_, tx| tx.focus(terminal_key(1), false));
+        let copy = || KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                ctrl: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        runtime.frame(0.1);
+        runtime.key(copy());
+        runtime.frame(0.2);
+        assert_eq!(clipboard.text().unwrap().as_str(), "第二行\nthird");
+
+        runtime.update(|d, _| d.scroll(1));
+        runtime.frame(0.3);
+        runtime.key(copy());
+        runtime.frame(0.4);
+        assert_eq!(clipboard.text().unwrap().as_str(), "first\n第二行");
+
+        runtime.update(|d, _| {
+            d.selection = Some(Selection {
+                anchor: (0, 1),
+                end: (0, 4),
+            });
+        });
+        runtime.key(copy());
+        runtime.frame(0.5);
+        assert_eq!(clipboard.text().unwrap().as_str(), "irs");
     }
 
     #[test]

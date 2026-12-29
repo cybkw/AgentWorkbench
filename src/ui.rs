@@ -349,6 +349,10 @@ fn count_chip(count: impl Into<String>, active: bool, weight: f32) -> El {
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     cx.caption_color(color(SECONDARY));
+    // Keep live status and output visible without running decorative loops in the background.
+    if !state.window_focused {
+        cx.reduced_motion(true);
+    }
     let current = state
         .selected_session()
         .filter(|_| state.section == Section::Terminal);
@@ -406,6 +410,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     };
     col()
         .key("workbench")
+        .on_window_focus(|s: &mut State, focused, _| s.window_focused = focused)
         .on_key(|s: &mut State, event, tx| {
             if event.mods.ctrl && !event.mods.alt && event.is_command('k') {
                 s.sidebar_collapsed = false;
@@ -8290,6 +8295,47 @@ mod tests {
     }
 
     #[test]
+    fn working_pulses_pause_without_window_focus_and_follow_system_motion() {
+        let mut state = State::for_test();
+        state.add_session_for_test(0, std::path::PathBuf::new(), None);
+        state.sessions[0].process = Some(crate::conpty::TerminalSession::from_test_events(
+            std::sync::mpsc::channel().1,
+        ));
+        state.sessions[0].agent = Some((Agent::Codex, Status::Working));
+        let mut rt = rune::Runtime::new(state, view, (1240.0, 780.0), rune::Env::new(true, 1.0));
+        let moving = |rt: &mut rune::Runtime<State>| {
+            let position =
+                |rt: &rune::Runtime<State>| rt.presented("topbar-pulse-left").unwrap().0[0];
+            rt.frame(0.0);
+            let start = position(rt);
+            for _ in 0..20 {
+                rt.frame(1.0 / 60.0);
+            }
+            (position(rt) - start).abs() > 1.0
+        };
+
+        // A window launched in the background may get no initial focus notification.
+        assert!(!moving(&mut rt));
+        rt.window_focus(true);
+        assert!(moving(&mut rt));
+        rt.window_focus(false);
+        assert!(!moving(&mut rt));
+        assert_eq!(rt.wake_deadline(), None);
+        rt.update(|state, _| state.sessions[0].agent = Some((Agent::Codex, Status::Done)));
+        rt.frame(0.0);
+        assert!(rt.find("topbar-working-pulses").is_none());
+        rt.update(|state, _| state.sessions[0].agent = Some((Agent::Codex, Status::Working)));
+        assert!(!moving(&mut rt));
+        rt.window_focus(true);
+        assert!(moving(&mut rt));
+        rt.set_system_reduced_motion(true);
+        rt.window_focus(false);
+        assert!(!moving(&mut rt));
+        rt.window_focus(true);
+        assert!(!moving(&mut rt));
+    }
+
+    #[test]
     fn topbar_pulses_follow_live_work_in_a_background_project() {
         let mut state = State::for_test();
         let cwd = std::env::current_dir().unwrap();
@@ -8310,6 +8356,7 @@ mod tests {
 
         let mut runtime =
             rune::Runtime::new(state, view, (900.0, 560.0), rune::Env::new(true, 1.0));
+        runtime.window_focus(true);
         runtime.frame(0.0);
         assert!(runtime.find("topbar-working-pulses").is_none());
 
@@ -9074,6 +9121,7 @@ mod tests {
         std::fs::create_dir_all(&out_dir).unwrap();
         let render_shot = |name: &str, state: State, size: (f32, f32)| {
             let mut runtime = rune::Runtime::new(state, view, size, rune::Env::new(true, 1.0));
+            runtime.window_focus(true);
             let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
             let out = Offscreen::new(&gpu.device, size.0 as u32, size.1 as u32);
             for _ in 0..35 {
@@ -9251,6 +9299,7 @@ mod tests {
                 (1240.0, 780.0),
                 rune::Env::new(true, 1.0),
             );
+            runtime.window_focus(true);
             let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
             let out = Offscreen::new(&gpu.device, 1240, 780);
             // One extra sidebar rotation lets both topbar pulse pairs enter the frame.
