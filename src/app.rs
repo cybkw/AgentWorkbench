@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use awok::prompt_trail::Inbox;
@@ -514,6 +514,94 @@ enum LaunchTarget {
         agent: Agent,
         codex_home: Option<PathBuf>,
     },
+    Mobile {
+        agent: Agent,
+        codex_home: Option<PathBuf>,
+        root: PathBuf,
+        grant: Weak<remote::LaunchGrant>,
+    },
+}
+
+impl LaunchTarget {
+    fn spawn(
+        self,
+        cwd: &mut PathBuf,
+        size: (u16, u16),
+        prompt_port: Option<u16>,
+    ) -> io::Result<TerminalSession> {
+        let mut permission = None;
+        let revoked = || io::Error::other("手机新建权限已变更");
+        let (direct, launch) = match self {
+            Self::Shell => (None, powershell(None)?),
+            Self::Resume(session, _) => (session.direct_command(), powershell(Some(session))?),
+            Self::Agent { agent, codex_home } => (
+                agent_direct_command(agent),
+                powershell_for_agent(agent, codex_home)?,
+            ),
+            Self::Mobile {
+                agent,
+                codex_home,
+                root,
+                grant,
+            } => {
+                // Filesystem checks belong on the launch worker. Resolve junctions
+                // before trusting a saved working directory or a Codex profile.
+                let actual = cwd.canonicalize()?;
+                if !root.is_absolute()
+                    || !actual.is_dir()
+                    || !crate::projects::path_contains(&root.canonicalize()?, &actual)
+                {
+                    return Err(io::Error::other("项目工作目录已失效或越界"));
+                }
+                *cwd = awok_core::fs_util::process_compatible_path(actual);
+                if let Some(home) = &codex_home
+                    && !agent_accounts(agent)
+                        .iter()
+                        .any(|a| a.config_dir.as_ref() == Some(home))
+                {
+                    return Err(io::Error::other("Agent 账号已失效"));
+                }
+                let program = crate::launch::find_application_on_path(
+                    std::env::var_os("PATH").as_deref(),
+                    crate::launch::agent_command_candidates(agent),
+                )
+                .ok_or_else(|| io::Error::other("找不到选定的 Agent"))?;
+                let full_access = grant.upgrade().ok_or_else(revoked)?.full_access;
+                permission = Some(grant);
+                let (launch, args) =
+                    crate::launch::mobile_agent_launch(agent, &program, codex_home, full_access)?;
+                (Some((program, args)), launch)
+            }
+        };
+        let allowed = || permission.as_ref().is_none_or(|g| g.strong_count() > 0);
+        if let Some((program, args)) = direct
+            && let Ok(shell) = powershell(None)
+            && allowed()
+            && let Ok(process) = TerminalSession::spawn_agent(
+                &program,
+                &args,
+                &shell,
+                cwd,
+                size,
+                &launch.codex_home,
+                prompt_port,
+            )
+        {
+            return Ok(process);
+        }
+        if !allowed() {
+            return Err(revoked());
+        }
+        TerminalSession::spawn(
+            &launch.program,
+            &launch.args,
+            cwd,
+            size.0,
+            size.1,
+            &launch.codex_home,
+            prompt_port,
+        )
+    }
 }
 
 struct SessionHandoverMeta {
@@ -526,6 +614,7 @@ struct SessionHandoverMeta {
 
 struct PendingLaunch {
     project: usize,
+    mobile_grant: Option<Weak<remote::LaunchGrant>>,
     codex_home: Option<PathBuf>,
     handover: Option<SessionHandoverMeta>,
     auto_name: Option<String>,
@@ -1890,7 +1979,7 @@ impl State {
     fn start_terminal(
         &mut self,
         project: usize,
-        cwd: PathBuf,
+        mut cwd: PathBuf,
         target: LaunchTarget,
         handover: Option<SessionHandoverMeta>,
     ) -> Option<u64> {
@@ -1900,9 +1989,15 @@ impl State {
         let sender = self.launch_sender.clone();
         let wake = self.waker.clone();
         let prompt_port = self.prompt_inbox.as_ref().map(Inbox::port);
+        let mobile_grant = match &target {
+            LaunchTarget::Mobile { grant, .. } => Some(grant.clone()),
+            _ => None,
+        };
         let codex_home = match &target {
             LaunchTarget::Resume(session, _) => session.profile().map(Path::to_owned),
-            LaunchTarget::Agent { codex_home, .. } => codex_home.clone(),
+            LaunchTarget::Agent { codex_home, .. } | LaunchTarget::Mobile { codex_home, .. } => {
+                codex_home.clone()
+            }
             LaunchTarget::Shell => None,
         };
         let auto_name = match &target {
@@ -1926,6 +2021,7 @@ impl State {
                 id,
                 PendingLaunch {
                     project,
+                    mobile_grant,
                     codex_home,
                     handover,
                     auto_name,
@@ -1942,43 +2038,7 @@ impl State {
         let worker = std::thread::Builder::new()
             .name("workbench-pty-launch".into())
             .spawn(move || {
-                let direct = match &target {
-                    LaunchTarget::Shell => None,
-                    LaunchTarget::Resume(session, _) => session.direct_command(),
-                    LaunchTarget::Agent { agent, .. } => agent_direct_command(*agent),
-                };
-                let launch = match target {
-                    LaunchTarget::Shell => powershell(None),
-                    LaunchTarget::Resume(session, _) => powershell(Some(session)),
-                    LaunchTarget::Agent { agent, codex_home } => {
-                        powershell_for_agent(agent, codex_home)
-                    }
-                };
-                let process = launch.and_then(|launch| {
-                    if let Some((program, args)) = direct
-                        && let Ok(shell) = powershell(None)
-                        && let Ok(process) = TerminalSession::spawn_agent(
-                            &program,
-                            &args,
-                            &shell,
-                            &cwd,
-                            size,
-                            &launch.codex_home,
-                            prompt_port,
-                        )
-                    {
-                        return Ok(process);
-                    }
-                    TerminalSession::spawn(
-                        &launch.program,
-                        &launch.args,
-                        &cwd,
-                        size.0,
-                        size.1,
-                        &launch.codex_home,
-                        prompt_port,
-                    )
-                });
+                let process = target.spawn(&mut cwd, size, prompt_port);
                 let result = LaunchResult {
                     id,
                     size,
@@ -1993,17 +2053,21 @@ impl State {
             });
         match worker {
             Ok(_) => {
+                let background = mobile_grant.is_some();
                 self.pending_launches.insert(
                     id,
                     PendingLaunch {
                         project,
+                        mobile_grant,
                         codex_home,
                         handover,
                         auto_name,
                     },
                 );
-                self.focus_on_launch = Some(id);
-                self.notice = None;
+                if !background {
+                    self.focus_on_launch = Some(id);
+                    self.notice = None;
+                }
                 Some(id)
             }
             Err(error) => {
@@ -2023,6 +2087,7 @@ impl State {
         } = result;
         let Some(PendingLaunch {
             project,
+            mobile_grant,
             codex_home,
             handover,
             auto_name,
@@ -2030,6 +2095,13 @@ impl State {
         else {
             return;
         };
+        if mobile_grant
+            .as_ref()
+            .is_some_and(|grant| grant.strong_count() == 0)
+        {
+            return;
+        }
+        let background = mobile_grant.is_some();
         let requested_focus = self.focus_on_launch == Some(id);
         if requested_focus {
             self.focus_on_launch = None;
@@ -2099,7 +2171,8 @@ impl State {
                 if requested_focus {
                     *selected = id;
                 }
-                if *selected == id
+                if !background
+                    && *selected == id
                     && self.project == Some(project)
                     && self.section == Section::Terminal
                 {
@@ -2107,7 +2180,11 @@ impl State {
                 }
             }
             Err(error) => {
-                let reason = format!("无法启动 PowerShell：{error}");
+                let reason = if background {
+                    format!("手机新建会话失败：{error}")
+                } else {
+                    format!("无法启动 PowerShell：{error}")
+                };
                 if let Some(index) = self
                     .handovers
                     .iter()
@@ -4526,6 +4603,7 @@ mod tests {
             target,
             PendingLaunch {
                 project: 0,
+                mobile_grant: None,
                 codex_home: None,
                 handover: None,
                 auto_name: None,
@@ -5151,6 +5229,7 @@ mod tests {
                     id,
                     PendingLaunch {
                         project,
+                        mobile_grant: None,
                         codex_home: None,
                         handover: None,
                         auto_name: None,

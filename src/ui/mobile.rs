@@ -20,6 +20,110 @@ fn note(content: &str) -> El {
     label(content, 12.5, 420., SECONDARY).w_full().wrap()
 }
 
+fn permission_row(
+    key: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    enabled: bool,
+    checked: bool,
+    accent: u32,
+    toggle: fn(&mut State),
+) -> El {
+    let switch = el()
+        .key(key)
+        .role("switch")
+        .label(title)
+        .description(hint)
+        .checked(checked)
+        .disabled(!enabled)
+        .focusable(enabled)
+        .size(48., 36.)
+        .center()
+        .child(
+            el().size(38., 22.)
+                .radius(11.)
+                .fill(color(if checked { accent } else { LINE_STRONG }))
+                .child(
+                    el().absolute(if checked { 18. } else { 2. }, 2.)
+                        .size(18., 18.)
+                        .radius(9.)
+                        .fill(color(if checked {
+                            INK
+                        } else if enabled {
+                            SECONDARY
+                        } else {
+                            MUTED
+                        })),
+                ),
+        );
+    let switch = if enabled {
+        switch.cursor(Cursor::Pointer).on_press_tx(move |s, tx| {
+            toggle(s);
+            tx.instant();
+        })
+    } else {
+        switch
+    };
+    row()
+        .w_full()
+        .center_y()
+        .gap(12.)
+        .child(
+            col()
+                .w(0.)
+                .grow(1.)
+                .gap(5.)
+                .child(label(
+                    title,
+                    13.5,
+                    560.,
+                    if enabled { FOREGROUND } else { MUTED },
+                ))
+                .child(
+                    label(hint, 12., 430., if checked { accent } else { SECONDARY })
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(switch)
+}
+
+fn permissions(state: &State) -> El {
+    let create = state.remote.can_create();
+    col()
+        .w_full()
+        .gap(10.)
+        .child(
+            col()
+                .w_full()
+                .padding(12.)
+                .gap(10.)
+                .radius(9.)
+                .fill(color(RAISED))
+                .border(1., color(LINE_STRONG))
+                .child(permission_row(
+                    "mobile-create",
+                    "允许手机新建会话",
+                    "默认沿用 Agent 自身配置，可能已有较高权限。",
+                    true,
+                    create,
+                    ACCENT_BRIGHT,
+                    |s| s.remote.set_can_create(!s.remote.can_create()),
+                ))
+                .child(el().w_full().h(1.).fill(color(LINE_STRONG)))
+                .child(permission_row(
+                    "mobile-full",
+                    "完全权限",
+                    "开启后，新会话可能跳过审批或沙盒，直接执行命令、修改文件。",
+                    create,
+                    state.remote.full_access(),
+                    CONFIRM,
+                    |s| s.remote.set_full_access(!s.remote.full_access()),
+                )),
+        )
+        .child(note("授权仅在本次配对中有效。更改开关不影响已启动的会话。"))
+}
+
 fn tailnet_status(status: Option<TailStatus>) -> El {
     let (title, hint) = match status {
         None => ("正在检测 Tailscale…", "正在核对电脑连接状态与本机地址。"),
@@ -310,6 +414,12 @@ pub(super) fn panel(state: &State) -> El {
         }
         Phase::Expired => content = content.child(note("请关闭连接，再重新开启以生成新的二维码。")),
     }
+    if matches!(
+        remote.phase,
+        Phase::Verify(_) | Phase::Online | Phase::Offline
+    ) {
+        content = content.child(permissions(state));
+    }
     if !matches!(remote.phase, Phase::Off) {
         actions = actions.child(button("mobile-stop", "关闭并撤销", false, |s, tx| {
             s.remote.stop();
@@ -333,6 +443,56 @@ pub(super) fn panel(state: &State) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creation_permissions_are_opt_in_and_full_access_requires_creation() {
+        for phase in [
+            Phase::Verify("123456".into()),
+            Phase::Online,
+            Phase::Offline,
+        ] {
+            let mut state = State::for_test();
+            state.settings_open = true;
+            state.remote.panel = true;
+            state.remote.phase = phase;
+            let mut rt = rune::Runtime::new(state, view, (900., 560.), rune::Env::new(true, 1.));
+            rt.frame(1. / 60.);
+            assert!(!rt.state.remote.can_create() && !rt.state.remote.full_access());
+            for (key, create, full) in [
+                ("mobile-full", false, false),
+                ("mobile-create", true, false),
+                ("mobile-full", true, true),
+                ("mobile-full", true, false),
+                ("mobile-full", true, true),
+                ("mobile-create", false, false),
+                ("mobile-create", true, false),
+            ] {
+                let ([x, y, w, h], _) = rt.presented(key).unwrap();
+                rt.pointer_down(x + w / 2., y + h / 2.);
+                rt.pointer_up(x + w / 2., y + h / 2.);
+                rt.frame(1. / 60.);
+                assert_eq!(rt.state.remote.can_create(), create);
+                assert_eq!(rt.state.remote.full_access(), full);
+                let ([x, y, w, h], _) = rt.presented("mobile-dialog").unwrap();
+                assert!(x >= 0. && y >= 0. && x + w <= 900. && y + h <= 560.);
+            }
+        }
+    }
+
+    #[test]
+    fn creation_permissions_stay_hidden_until_the_phone_requests_pairing() {
+        for phase in [Phase::Off, Phase::Scan("sample".into()), Phase::Expired] {
+            let mut state = State::for_test();
+            state.settings_open = true;
+            state.remote.panel = true;
+            state.remote.phase = phase;
+            let mut rt = rune::Runtime::new(state, view, (900., 560.), rune::Env::new(true, 1.));
+            rt.frame(1. / 60.);
+            assert!(rt.find("mobile-dialog").is_some());
+            assert!(rt.find("mobile-create").is_none());
+            assert!(rt.find("mobile-full").is_none());
+        }
+    }
 
     #[test]
     fn settings_opens_mobile_without_starting_a_listener() {
@@ -373,7 +533,9 @@ mod tests {
             ),
             ("scan", Phase::Scan("awok-mobile-layout-sample.".repeat(8))),
             ("verify", Phase::Verify("123456".into())),
+            ("verify-full", Phase::Verify("123456".into())),
             ("online", Phase::Online),
+            ("offline", Phase::Offline),
         ] {
             let mut state = State::for_test();
             state.settings_open = true;
@@ -414,6 +576,10 @@ mod tests {
                 );
             }
             state.remote.phase = phase;
+            if matches!(name, "verify-full" | "online" | "offline") {
+                state.remote.set_can_create(true);
+                state.remote.set_full_access(name != "online");
+            }
             let mut runtime =
                 rune::Runtime::new(state, view, (900., 560.), rune::Env::new(true, 1.));
             let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);

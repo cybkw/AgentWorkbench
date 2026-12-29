@@ -19,7 +19,7 @@ cargo build --release --locked
 
 点击项目根节点右侧的「＋」（或右键项目选择「新建终端…」），会弹出环形启动轮盘，仅展示本机已检测到的已集成 Agent CLI（Codex、Claude Code、Antigravity、OpenCode、Kimi Code）以及普通 PowerShell 终端（`>_`）。若所选 Agent 检测到多个本地配置账号（例如 Codex 的默认目录 `~/.codex` 与 `%USERPROFILE%\.codex-account-*`），点击后会进一步展开账号选择面板，按所选账号启动并在侧栏会话行与顶栏持续显示对应账号角标和胶囊标签；仅单账号时点击即直接启动。项目名称、路径与会话历史始终锁定为添加项目时的根目录；在项目内部子目录切换时，会记住最新的子目录作为默认启动位置。如果终端 `cd` 离开当前项目根目录（进入另一个项目或目录），终端顶部会提示当前位置并提供一键「迁入」或「添加并切到」按钮，仅将该终端切入目标项目而不影响原项目及其他终端。项目树会在名称前显示检测到的 Agent 的产品图标，支持 Codex、Claude Code、Antigravity、OpenCode 和 Kimi Code。蓝色像素方块动效表示正在执行任务，灰色实点表示本轮交互结束，橙色菱形表示等待人工确认。点击待确认提示可在项目树中依次定位对应的会话行。展开项目后，点击会话行即可切换 Agent 或 PowerShell 终端。
 
-AWok 打开的 Agent 终端默认使用各 CLI 的完全授权或自动批准模式，包括新建、交接、续接历史和 Codex 分叉。Codex 跳过工具审批与沙箱，Claude Code 和 Antigravity 跳过工具权限审批，OpenCode 和 Kimi Code 使用 `--auto`。OpenCode 仍执行显式拒绝规则。普通 PowerShell 使用常规启动方式。
+在电脑上新建、交接、续接历史和 Codex 分叉时，AWok 默认使用各 CLI 的完全授权或自动批准模式。Codex 跳过工具审批与沙箱，Claude Code 和 Antigravity 跳过工具权限审批，OpenCode 和 Kimi Code 使用 `--auto`。OpenCode 仍执行显式拒绝规则。普通 PowerShell 使用常规启动方式。手机新建会话有独立的权限开关。
 
 双击终端输出中带下划线的路径或 HTTP(S) 网址，即可用系统默认应用打开。相对路径先从当前会话的工作目录查找，再从项目根目录查找。`workflow/02-选题.md:34` 会打开对应的 Markdown 文件。带空格的路径可用引号或反引号包住。
 
@@ -128,17 +128,29 @@ AWok Mobile 需要 Android 8.0 及以上版本。电脑保留原来的 Agent 进
 4. 在手机上选择原会话。空闲时点「发送」，执行中看到「执行中可追问」时点「追问」。输入框会保留，等待回执时可写下一条，按钮恢复后就能发，无需等待上一轮完成。每条最多 4096 字节，仅限单行，不接受控制字符和以 `/`、`!`、`>` 开头的命令。
 5. 电脑保持运行、联网且不休眠，可最小化到托盘。手机回到前台会尝试重连。一次只配对一台手机，凭据仅存内存。手机进程退出、手动断开或临时证书过期（24 小时）后，请在电脑上点「关闭并撤销」，重新开启并配对。
 
+**手机新建会话**　需要桌面端 0.3.13 和 Android 0.3.0 或更高版本。在电脑「手机连接」核对数字时，或配对后，开启「允许手机新建会话」。手机工作台右上角点「新建会话」，搜索并选择已添加的项目，选择 Agent 及可用账号，核对后点「创建会话」。即使电脑上没有活跃会话也可以创建。启动位置沿用项目记住的工作目录。手机在识别到新会话后进入终端，电脑保留当前焦点。
+
+默认沿用 CLI 自身配置，它可能已经授予较高权限。只有在电脑上另行打开「完全权限」，才会附加桌面端的完全授权参数。这两个开关仅对本次配对生效，关闭开关不会降低已有会话的权限。手机无法指定任意路径、程序或启动参数。
+
+创建时断线，重连后只查询同一请求的结果。遇到登录或信任提示时请核对终端，必要时在电脑处理。「结束跟踪」只会关闭进度卡片。结果不明时，先核对现有会话再决定是否重新创建。
+
 **原生追问**　需要桌面端 0.3.12 和 Android 0.2.0 或更高版本。AWok 将追问写入原会话输入框，核对完整回显后提交一次回车，不加入工作台任务队列。当前轮次还是下一轮处理由 CLI 和它的设置决定。遇到审批、已有草稿、队列自动推进、会话变化或无法核对输入框时，先检查电脑终端。发送提示只说明已向终端写入，断线重连不会自动重发。旧版桌面端仍可空闲发送。
 
 扫码后若没有出现核对数字，先确认扫的是本次开启后生成的新码。跨网连接时，在手机 Tailscale 中确认电脑在线，检查网络访问策略及[其他 VPN 的路由冲突](https://tailscale.com/docs/reference/faq/other-vpns)。局域网连接时，检查访客网络、路由器设备隔离和网卡地址。两种模式都需确认 Windows 防火墙允许当前路径下的 AWok 接收入站连接。换模式或地址时，先「关闭并撤销」，再重新开启并扫码。
 
-**权限提醒**　手机能操作当前实例中所有活跃 Agent，包括完全授权会话。文本快照不保留颜色和全部选中效果，无法辨认审批选项时请回到电脑核对。设备遗失或不再需要时，立即在电脑上「关闭并撤销」。本版没有后台推送、远程新建会话或完整历史浏览。
+**权限提醒**　手机能操作当前实例中所有活跃 Agent，包括完全授权会话。文本快照不保留颜色和全部选中效果，无法辨认审批选项时请回到电脑核对。设备遗失或不再需要时，立即在电脑上「关闭并撤销」。本版没有后台推送或完整历史浏览。
 
-Android 构建需要 JDK 17 和 Android SDK 35。配置好本地 SDK 路径后，从仓库根目录运行以下命令。调试包位于 `android/app/build/outputs/apk/debug/app-debug.apk`。
+Android 默认交付已签名的 **Release APK**，仅在明确要求调试时打 Debug 包。Windows 上将 `JAVA_HOME` 指向 JDK 17，`ANDROID_HOME` 指向含 Build Tools 35.0.0 的 Android SDK 35。从仓库根目录运行以下命令。
 
 ```powershell
-.\android\gradlew.bat -p android :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+.\android\package-release.ps1
 ```
+
+脚本运行 Release 构建、单测和 Lint，检查包名与调试标志，签名后校验证书指纹与 APK 对齐。交付文件位于 `android/app/build/outputs/apk/release/AWok-Mobile-<版本号>-release.apk`。单独运行 Gradle 的 `assembleRelease` 只生成未签名的中间文件。
+
+明确要求调试包时，运行 `.\android\gradlew.bat -p android :app:assembleDebug`，产物位于 `android/app/build/outputs/apk/debug/AWok-Mobile-<版本号>-debug.apk`。两种文件名均使用 Android 的 `versionName`。
+
+专用签名库位于 `%USERPROFILE%\.android\awok-release\awok-release.p12`，口令由当前 Windows 账号通过 DPAPI 保护。换机或重装系统前，请在原账号下将签名库和可恢复的口令安全备份，勿放进仓库或安装包。首次从 Debug 版切换到 Release 版时，因签名不同需先卸载旧客户端。之后使用同一专用签名即可覆盖更新。
 
 ## 验证
 

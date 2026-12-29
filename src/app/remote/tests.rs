@@ -2,6 +2,205 @@ use super::*;
 
 const RID: &str = "00000000-0000-4000-8000-000000000001";
 
+#[test]
+fn launch_options_include_inactive_projects_and_only_advertised_accounts() {
+    let mut s = State::for_test();
+    s.catalog.projects = [("east", false), ("west", true)]
+        .map(|(group, pinned)| Project {
+            path: PathBuf::from(r"C:\private").join(group).join("demo"),
+            working_dir: None,
+            pinned,
+        })
+        .into();
+    s.launcher_discovery = Some((
+        Instant::now(),
+        LauncherDiscovery {
+            agents: vec![Agent::Codex, Agent::Claude],
+            accounts: vec![(
+                Agent::Codex,
+                vec![AgentAccount {
+                    id: "account-c".into(),
+                    label: "账号 C".into(),
+                    path_hint: "secret".into(),
+                    tag: None,
+                    badge: None,
+                    config_dir: Some(PathBuf::from(r"C:\secret\.codex-account-c")),
+                }],
+            )],
+            ..Default::default()
+        },
+    ));
+    assert_eq!(s.remote_launch_options()["ok"], false);
+    s.remote.set_can_create(true);
+    let options = s.remote_launch_options();
+    assert_eq!(options["ok"], true);
+    let projects = &options["projects"];
+    assert_eq!(projects[0]["name"], "demo");
+    assert_eq!(projects[0]["pinned"], true);
+    assert_ne!(projects[0]["hint"], projects[1]["hint"]);
+    assert_ne!(projects[0]["id"], projects[1]["id"]);
+    assert_eq!(options["agents"][0]["accounts"][0]["label"], "账号 C");
+    assert_eq!(options["agents"][1]["accounts"], json!([]));
+    assert!(!options.to_string().contains("secret"));
+    assert!(!options.to_string().contains("private"));
+    s.catalog.projects[1].pinned = false;
+    assert_eq!(
+        s.remote_launch_options()["projects"][1]["id"],
+        projects[0]["id"]
+    );
+    for p in &mut s.catalog.projects {
+        p.path = p.path.parent().unwrap().join("code").join("demo");
+    }
+    let nested = s.remote_launch_options();
+    assert_ne!(nested["projects"][0]["hint"], nested["projects"][1]["hint"]);
+    assert!(!nested.to_string().contains("private"));
+}
+
+fn new_session_fixture(full_access: bool) -> (State, Value) {
+    let mut s = State::for_test();
+    // Invalid Windows path keeps the real worker from ever invoking a real CLI.
+    let path = PathBuf::from(r"C:\<unavailable>\project");
+    s.catalog.projects.push(Project {
+        path,
+        working_dir: None,
+        pinned: true,
+    });
+    s.launcher_discovery = Some((
+        Instant::now(),
+        LauncherDiscovery {
+            agents: vec![Agent::Codex],
+            ..Default::default()
+        },
+    ));
+    s.remote.set_can_create(true);
+    s.remote.set_full_access(full_access);
+    let options = s.remote_launch_options();
+    let body = json!({"type":"createSession", "requestId":RID, "projectId":options["projects"][0]["id"],
+                      "agentId":"codex","accountId":"","fullAccess":full_access});
+    (s, body)
+}
+
+#[test]
+fn creation_is_bound_to_the_pc_choices_and_one_session_across_reconnects() {
+    let (mut s, body) = new_session_fixture(false);
+    let path = s.catalog.projects[0].path.clone();
+    for (field, value) in [
+        ("projectId", json!("0")),
+        ("agentId", json!("shell")),
+        ("accountId", json!("other")),
+        ("fullAccess", json!(true)),
+        ("cwd", json!(r"C:\other")),
+        ("command", json!("exit")),
+        ("requestId", json!("short")),
+    ] {
+        let mut invalid = body.clone();
+        invalid[field] = value;
+        assert_eq!(s.remote_creation(&invalid)["ok"], false, "{field}");
+    }
+    s.catalog.projects[0].working_dir = Some(path.join("sub"));
+    assert_eq!(s.remote_creation(&body)["ok"], false);
+    s.catalog.projects[0].working_dir = None;
+    s.remote.set_can_create(false);
+    assert_eq!(s.remote_creation(&body)["ok"], false);
+    assert_eq!(s.launching(), 0);
+    s.remote.set_can_create(true);
+    s.focus_on_launch = Some(999);
+    let result = s.remote_creation(&body);
+    assert_eq!(result["status"], "starting");
+    let id = result["id"].as_u64().unwrap();
+    assert_eq!(s.focus_on_launch, Some(999));
+    let check = json!({"type":"createStatus","requestId":RID});
+    assert_eq!(s.remote_creation(&check), result);
+    assert_eq!(s.remote_creation(&body), result);
+    let mut conflict = body.clone();
+    conflict["fullAccess"] = json!(true);
+    assert_eq!(s.remote_creation(&conflict)["ok"], false);
+    assert_eq!(s.launching(), 1);
+    let failed = s
+        .launch_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(failed.id, id);
+    assert!(failed.process.is_err());
+    s.finish_launch(failed, &mut Tx::default());
+    assert_eq!(s.remote_creation(&check)["status"], "failed");
+    assert_eq!(s.remote_creation(&body)["status"], "failed");
+    assert_eq!(s.launching(), 0);
+}
+
+#[test]
+fn revoked_mobile_launch_cannot_complete_under_a_later_grant() {
+    let (mut s, body) = new_session_fixture(true);
+    let path = s.catalog.projects[0].path.clone();
+    let id = s.remote_creation(&body)["id"].as_u64().unwrap();
+    s.remote.set_full_access(false);
+    s.remote.set_full_access(true);
+    s.finish_launch(
+        LaunchResult {
+            id,
+            size: (80, 24),
+            cwd: path,
+            process: Ok(TerminalSession::from_test_events(mpsc::channel().1)),
+        },
+        &mut Tx::default(),
+    );
+    assert!(s.sessions.is_empty());
+    assert_eq!(s.remote_creation(&body)["status"], "failed");
+    assert_eq!(s.launching(), 0);
+}
+
+#[test]
+fn new_session_waits_for_an_input_or_approval_and_preserves_local_selection() {
+    let (mut s, body) = new_session_fixture(false);
+    let path = s.catalog.projects[0].path.clone();
+    let old = s.add_session_for_test(0, path.clone(), None);
+    s.select_project_session_for_test(0, old);
+    let id = s.remote_creation(&body)["id"].as_u64().unwrap();
+    let check = json!({"type":"createStatus","requestId":RID});
+    s.finish_launch(
+        LaunchResult {
+            id,
+            size: (80, 24),
+            cwd: path,
+            process: Ok(TerminalSession::from_test_events(mpsc::channel().1)),
+        },
+        &mut Tx::default(),
+    );
+    assert_eq!(s.remote_creation(&check)["status"], "starting");
+    let created = s.session_mut(id).unwrap();
+    created.display.process(b"OpenAI Codex\r\n");
+    created.detected = Some(Agent::Codex);
+    created.observe_agent();
+    assert_eq!(s.remote_creation(&check)["status"], "starting");
+    s.set_handover_agent_for_test(id, Agent::Codex, Status::Blocked);
+    assert_eq!(s.remote_creation(&check)["status"], "attention");
+    s.set_handover_agent_for_test(id, Agent::Codex, Status::Ready);
+    assert_eq!(s.remote_creation(&check)["status"], "ready");
+    assert_eq!(s.remote_state(Some(id))["id"], id);
+    assert_eq!(s.selected_session().unwrap().id, old);
+    s.remote.set_can_create(false);
+    assert_eq!(s.remote_creation(&check)["status"], "ready");
+}
+
+#[test]
+fn mobile_launch_rights_are_opt_in_and_scoped_to_one_pairing() {
+    let mut s = State::for_test();
+    let state = s.remote_state(None);
+    assert_eq!(state["canCreate"], false);
+    assert_eq!(state["fullAccess"], false);
+    s.remote.set_full_access(true);
+    s.remote.set_can_create(true);
+    assert_eq!(s.remote_state(None)["fullAccess"], false);
+    s.remote.set_full_access(true);
+    assert_eq!(s.remote_state(None)["canCreate"], true);
+    assert_eq!(s.remote_state(None)["fullAccess"], true);
+    s.remote.set_can_create(false);
+    s.remote.set_can_create(true);
+    assert_eq!(s.remote_state(None)["fullAccess"], false);
+    s.remote.stop();
+    assert_eq!(s.remote_state(None)["canCreate"], false);
+}
+
 fn tail_adapter(ip: Ipv4Addr, link: Link) -> Address {
     Address {
         ip,
